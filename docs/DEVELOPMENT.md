@@ -127,6 +127,28 @@ own dialers removed: `internal/routeros` opens every API connection itself —
 dial policy, timeouts, pinned TLS — and hands it to the library. See that
 directory's README for the local changes; `make test` runs its tests too.)
 
+### Host pings on a dev machine
+
+Plain internet targets and client watches ping from the backend's own host
+(`internal/icmpprobe`) over unprivileged ICMP "ping" sockets — no capability,
+no `setcap`, no root. The kernel allows them to the groups in
+`net.ipv4.ping_group_range` (one range for IPv4 and IPv6); most desktops
+allow every group already:
+
+```bash
+cat /proc/sys/net/ipv4/ping_group_range     # "0 2147483647": nothing to do
+# "1 0" (nobody): allow your group until the next reboot …
+sudo sysctl -w net.ipv4.ping_group_range="$(id -g) $(id -g)"
+# … and persist it in a file of /etc/sysctl.d/ if you want to keep it
+```
+
+Linux only (elsewhere a host-sourced target records "not supported"). With
+`MIKROTIK_NMS_POLLERS=off` nothing is pinged; with `local` a target must also
+lie in `MIKROTIK_NMS_PROBE_CIDRS` (default everywhere —
+`MIKROTIK_NMS_PROBE_CIDRS=127.0.0.0/8` keeps a dev backend's pings on the
+machine). The prober's loopback tests skip where ping sockets are not
+permitted; the call-plan harness uses a fake prober and sends no ICMP.
+
 ## 4. Build / test / lint
 
 | Target | Runs |
