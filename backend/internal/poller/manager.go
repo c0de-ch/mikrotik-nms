@@ -74,7 +74,8 @@ type Manager struct {
 	// lastBuild is when the topology loop last rebuilt the link graph.
 	lastBuild time.Time
 	// jobs runs what needs no device or UDP I/O — the hourly rollup
-	// (rollup) — on every instance, polling or not (wireCentralJobs).
+	// (rollup), retention — on every instance, polling or not
+	// (wireCentralJobs).
 	jobs   *centraljobs.Scheduler
 	rollup *centraljobs.PortRollup
 	// Test seams, all optional: runner is the topology loop's device link
@@ -209,17 +210,16 @@ func (m *Manager) ClientRefresh() *ClientRefresher {
 	return m.clients
 }
 
-// Start launches the background loops. Database-only jobs — the central jobs
-// (the hourly rollup) and retention — run on every instance; everything that
-// reaches a device or binds UDP runs only with MIKROTIK_NMS_POLLERS=local, so
-// an instance started against a copy of the production database still shows
+// Start launches the background loops. The central jobs — the hourly
+// rollup, retention — run on every instance; everything that reaches a
+// device or binds UDP runs only with MIKROTIK_NMS_POLLERS=local, so an
+// instance started against a copy of the production database still shows
 // and maintains its history without contacting a single device.
 func (m *Manager) Start() {
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
 
 	go m.jobs.Run(ctx)
-	go m.retentionLoop(ctx)
 
 	if !m.cfg.PollersEnabled() {
 		log.Println("poller: device polling is off (MIKROTIK_NMS_POLLERS=off) — only database maintenance runs")
@@ -988,102 +988,96 @@ func (m *Manager) safeCheckFirmware(ctx context.Context) {
 	}
 }
 
-func (m *Manager) retentionLoop(ctx context.Context) {
-	ticker := time.NewTicker(m.cfg.RetentionInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			// Read every cycle: the retention_days setting, or the env
-			// variable when one is set.
-			days := RetentionDays(m.db, m.cfg)
-			cutoff := time.Now().AddDate(0, 0, -days)
-			if n, err := queries.DeleteOldTrafficSamples(m.db, cutoff); err != nil {
-				log.Printf("poller retention: traffic: %v", err)
-			} else if n > 0 {
-				log.Printf("poller retention: deleted %d old traffic samples", n)
-			}
-
-			m.sweepNeighbors(time.Now())
-
-			wifiCutoff := time.Now().AddDate(0, 0, -days)
-			if n, err := queries.DeleteOldWifiHistory(m.db, wifiCutoff); err != nil {
-				log.Printf("poller retention: wifi history: %v", err)
-			} else if n > 0 {
-				log.Printf("poller retention: deleted %d old wifi history entries", n)
-			}
-
-			if n, err := queries.DeleteOldClientHistory(m.db, wifiCutoff); err != nil {
-				log.Printf("poller retention: client history: %v", err)
-			} else if n > 0 {
-				log.Printf("poller retention: deleted %d old client history entries", n)
-			}
-
-			if n, err := queries.DeleteOldLoopEvents(m.db, wifiCutoff); err != nil {
-				log.Printf("poller retention: loop events: %v", err)
-			} else if n > 0 {
-				log.Printf("poller retention: deleted %d old loop events", n)
-			}
-
-			if n, err := queries.DeleteOldPingSamples(m.db, wifiCutoff); err != nil {
-				log.Printf("poller retention: ping samples: %v", err)
-			} else if n > 0 {
-				log.Printf("poller retention: deleted %d old ping samples", n)
-			}
-
-			if n, err := queries.DeleteOldClientSignalSamples(m.db, wifiCutoff); err != nil {
-				log.Printf("poller retention: client signal samples: %v", err)
-			} else if n > 0 {
-				log.Printf("poller retention: deleted %d old client signal samples", n)
-			}
-
-			// Speed samples (~4 rows/day) and traceroute runs are sparse series
-			// and the UI offers a 30d trend, so keep them at least 90 days
-			// regardless of the general retention setting.
-			speedDays := days
-			if speedDays < 90 {
-				speedDays = 90
-			}
-			speedCutoff := time.Now().AddDate(0, 0, -speedDays)
-			if n, err := queries.DeleteOldSpeedSamples(m.db, speedCutoff); err != nil {
-				log.Printf("poller retention: speed samples: %v", err)
-			} else if n > 0 {
-				log.Printf("poller retention: deleted %d old speed samples", n)
-			}
-
-			if n, err := queries.DeleteOldTracerouteRuns(m.db, speedCutoff); err != nil {
-				log.Printf("poller retention: traceroute runs: %v", err)
-			} else if n > 0 {
-				log.Printf("poller retention: deleted %d old traceroute runs", n)
-			}
-
-			if n, err := queries.DeleteStaleMACLookups(m.db, wifiCutoff); err != nil {
-				log.Printf("poller retention: mac lookup: %v", err)
-			} else if n > 0 {
-				log.Printf("poller retention: deleted %d stale mac-lookup entries", n)
-			}
-
-			// Backstop the request-reset handler's lazy cleanup: sweep reset
-			// tokens whose expiry passed over 24h ago.
-			resetCutoff := time.Now().Add(-24 * time.Hour)
-			if n, err := queries.DeleteExpiredResetTokens(m.db, resetCutoff); err != nil {
-				log.Printf("poller retention: reset tokens: %v", err)
-			} else if n > 0 {
-				log.Printf("poller retention: deleted %d expired reset tokens", n)
-			}
-
-			sweepPortStats(m.db, time.Now())
-			sweepDeviceLoad(m.db, time.Now())
-			sweepAudit(m.db, time.Now())
-
-			flow.Sweep(m.db, time.Now())
-
-			m.reclaimSpace()
-		}
+// retentionPass is the central retention job: every
+// MIKROTIK_NMS_RETENTION_INTERVAL on every instance, polling or not. Every
+// cutoff counts back from now, the scheduler's clock.
+func (m *Manager) retentionPass(_ context.Context, now time.Time) error {
+	// Read every cycle: the retention_days setting, or the env
+	// variable when one is set.
+	days := RetentionDays(m.db, m.cfg)
+	cutoff := now.AddDate(0, 0, -days)
+	if n, err := queries.DeleteOldTrafficSamples(m.db, cutoff); err != nil {
+		log.Printf("poller retention: traffic: %v", err)
+	} else if n > 0 {
+		log.Printf("poller retention: deleted %d old traffic samples", n)
 	}
+
+	m.sweepNeighbors(now)
+
+	wifiCutoff := now.AddDate(0, 0, -days)
+	if n, err := queries.DeleteOldWifiHistory(m.db, wifiCutoff); err != nil {
+		log.Printf("poller retention: wifi history: %v", err)
+	} else if n > 0 {
+		log.Printf("poller retention: deleted %d old wifi history entries", n)
+	}
+
+	if n, err := queries.DeleteOldClientHistory(m.db, wifiCutoff); err != nil {
+		log.Printf("poller retention: client history: %v", err)
+	} else if n > 0 {
+		log.Printf("poller retention: deleted %d old client history entries", n)
+	}
+
+	if n, err := queries.DeleteOldLoopEvents(m.db, wifiCutoff); err != nil {
+		log.Printf("poller retention: loop events: %v", err)
+	} else if n > 0 {
+		log.Printf("poller retention: deleted %d old loop events", n)
+	}
+
+	if n, err := queries.DeleteOldPingSamples(m.db, wifiCutoff); err != nil {
+		log.Printf("poller retention: ping samples: %v", err)
+	} else if n > 0 {
+		log.Printf("poller retention: deleted %d old ping samples", n)
+	}
+
+	if n, err := queries.DeleteOldClientSignalSamples(m.db, wifiCutoff); err != nil {
+		log.Printf("poller retention: client signal samples: %v", err)
+	} else if n > 0 {
+		log.Printf("poller retention: deleted %d old client signal samples", n)
+	}
+
+	// Speed samples (~4 rows/day) and traceroute runs are sparse series
+	// and the UI offers a 30d trend, so keep them at least 90 days
+	// regardless of the general retention setting.
+	speedDays := days
+	if speedDays < 90 {
+		speedDays = 90
+	}
+	speedCutoff := now.AddDate(0, 0, -speedDays)
+	if n, err := queries.DeleteOldSpeedSamples(m.db, speedCutoff); err != nil {
+		log.Printf("poller retention: speed samples: %v", err)
+	} else if n > 0 {
+		log.Printf("poller retention: deleted %d old speed samples", n)
+	}
+
+	if n, err := queries.DeleteOldTracerouteRuns(m.db, speedCutoff); err != nil {
+		log.Printf("poller retention: traceroute runs: %v", err)
+	} else if n > 0 {
+		log.Printf("poller retention: deleted %d old traceroute runs", n)
+	}
+
+	if n, err := queries.DeleteStaleMACLookups(m.db, wifiCutoff); err != nil {
+		log.Printf("poller retention: mac lookup: %v", err)
+	} else if n > 0 {
+		log.Printf("poller retention: deleted %d stale mac-lookup entries", n)
+	}
+
+	// Backstop the request-reset handler's lazy cleanup: sweep reset
+	// tokens whose expiry passed over 24h ago.
+	resetCutoff := now.Add(-24 * time.Hour)
+	if n, err := queries.DeleteExpiredResetTokens(m.db, resetCutoff); err != nil {
+		log.Printf("poller retention: reset tokens: %v", err)
+	} else if n > 0 {
+		log.Printf("poller retention: deleted %d expired reset tokens", n)
+	}
+
+	sweepPortStats(m.db, now)
+	sweepDeviceLoad(m.db, now)
+	sweepAudit(m.db, now)
+
+	flow.Sweep(m.db, now)
+
+	m.reclaimSpace(now)
+	return nil
 }
 
 // neighborRetention is how long a neighbor row a device no longer reports is
@@ -1152,11 +1146,10 @@ func sweepPortStats(db *sql.DB, now time.Time) {
 // reclaimSpace bounds the WAL on every sweep and compacts the database file
 // roughly once a day. DELETEs alone never return freed pages to the OS, so the
 // file would otherwise only ever grow.
-func (m *Manager) reclaimSpace() {
+func (m *Manager) reclaimSpace(now time.Time) {
 	if _, err := m.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
 		log.Printf("poller retention: wal checkpoint: %v", err)
 	}
-	now := time.Now()
 	if now.Sub(m.lastVacuum) < 24*time.Hour {
 		return
 	}

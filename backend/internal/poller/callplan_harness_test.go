@@ -307,12 +307,11 @@ func (h *callPlan) neighborRows(d *planDevice) []map[string]string {
 // wiring, and gives each its place on the simulated clock: the start delay,
 // the tick and the sleep of its run function. The central jobs are in: the
 // scheduler NewManager built, stepped on the simulated clock. What Start does
-// that is left out: the retention job, the firmware release feed and the
-// alert engine (database or internet only, they send a device nothing), the
-// live traffic stream, speed tests and the flow collector (on demand or off
-// in this scenario). TestCallPlanWiringIsPinned fails when Start or one of
-// the run functions changes, so the two are kept alike by hand but not by
-// luck.
+// that is left out: the firmware release feed and the alert engine (internet
+// or database only, they send a device nothing), the live traffic stream,
+// speed tests and the flow collector (on demand or off in this scenario).
+// TestCallPlanWiringIsPinned fails when Start or one of the run functions
+// changes, so the two are kept alike by hand but not by luck.
 func (h *callPlan) wire() {
 	cfg := &config.Config{
 		Pollers:        config.PollersLocal,
@@ -390,8 +389,9 @@ func (h *callPlan) wire() {
 		return t.Add(min(max(wake.Sub(t), floor), ceil))
 	}
 	// Start launches the central jobs first: their Begin (the rollup's
-	// catch-up) at once, then each timed job on its grid; the rollup is
-	// driven by the counters loop below, whose flush triggers it.
+	// catch-up) at once, then each timed job on its grid — here retention;
+	// the rollup is driven by the counters loop below, whose flush triggers
+	// it.
 	h.add("central", 0, func(t time.Time) time.Time {
 		if next := m.jobs.Step(ctx, t); next.After(t) {
 			return next

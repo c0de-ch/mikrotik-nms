@@ -3,7 +3,6 @@
 ctx, cancel := context.WithCancel(context.Background())
 m.cancel = cancel
 go m.jobs.Run(ctx)
-go m.retentionLoop(ctx)
 if !m.cfg.PollersEnabled() {
 log.Println("poller: device polling is off (MIKROTIK_NMS_POLLERS=off) — only database maintenance runs")
 return
