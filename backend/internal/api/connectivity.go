@@ -18,12 +18,18 @@ import (
 )
 
 // enrichedPingTarget is a PingTarget plus display-only context: the probing
-// device's name, the client hostname (client kind), and the newest sample.
+// device's name, the client hostname (client kind), the newest sample, and
+// where it pings from — the stored choice is probe_from, what applies
+// effective_probe_from (a source address or interface needs a device), with
+// a sentence saying why. device_id/device_name stay the stored device of a
+// host-sourced target, kept for switching back.
 type enrichedPingTarget struct {
 	queries.PingTarget
-	DeviceName string              `json:"device_name"`
-	HostName   string              `json:"host_name"`
-	LastSample *queries.PingSample `json:"last_sample"`
+	DeviceName         string              `json:"device_name"`
+	HostName           string              `json:"host_name"`
+	LastSample         *queries.PingSample `json:"last_sample"`
+	EffectiveProbeFrom string              `json:"effective_probe_from"`
+	ProbeFromReason    string              `json:"probe_from_reason"`
 }
 
 // clientTimelineResponse correlates everything the NMS knows about one client
@@ -80,9 +86,11 @@ func (s *Server) enrichPingTargets(targets []queries.PingTarget) []enrichedPingT
 	out := make([]enrichedPingTarget, 0, len(targets))
 	for _, t := range targets {
 		e := enrichedPingTarget{
-			PingTarget: t,
-			DeviceName: deviceNames[t.DeviceID],
-			LastSample: latest[t.ID],
+			PingTarget:         t,
+			DeviceName:         deviceNames[t.DeviceID],
+			LastSample:         latest[t.ID],
+			EffectiveProbeFrom: t.EffectiveProbeFrom(),
+			ProbeFromReason:    probeFromReason(t, deviceNames[t.DeviceID]),
 		}
 		if t.Kind == "client" {
 			if lookup, ok := macLookups[t.MACAddress]; ok {
@@ -119,6 +127,9 @@ func (s *Server) handleCreatePingTarget(w http.ResponseWriter, r *http.Request) 
 		DeviceID     string `json:"device_id"`
 		SrcAddress   string `json:"src_address"`
 		SrcInterface string `json:"src_interface"`
+		// ProbeFrom: "host" or "device"; omitted = the device when a source
+		// address or interface is set, else the host.
+		ProbeFrom string `json:"probe_from"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
@@ -134,9 +145,23 @@ func (s *Server) handleCreatePingTarget(w http.ResponseWriter, r *http.Request) 
 		SrcAddress:   strings.TrimSpace(req.SrcAddress),
 		SrcInterface: strings.TrimSpace(req.SrcInterface),
 		Enabled:      true,
+		ProbeFrom:    strings.TrimSpace(req.ProbeFrom),
 	}
 	if t.SrcAddress != "" && net.ParseIP(t.SrcAddress) == nil {
 		writeError(w, http.StatusBadRequest, "src_address must be a valid IP address")
+		return
+	}
+	switch {
+	case t.ProbeFrom == "" && t.HasProbeSource():
+		t.ProbeFrom = queries.ProbeFromDevice
+	case t.ProbeFrom == "":
+		t.ProbeFrom = queries.ProbeFromHost
+	case !queries.ValidProbeFrom(t.ProbeFrom):
+		writeError(w, http.StatusBadRequest, `probe_from must be "host" or "device"`)
+		return
+	}
+	if t.ProbeFrom == queries.ProbeFromHost && t.HasProbeSource() {
+		writeError(w, http.StatusUnprocessableEntity, errSourceNeedsDevice)
 		return
 	}
 
@@ -150,8 +175,10 @@ func (s *Server) handleCreatePingTarget(w http.ResponseWriter, r *http.Request) 
 			writeError(w, http.StatusBadRequest, "address must be an IP address (v4 or v6) or a hostname")
 			return
 		}
-		if t.DeviceID == "" {
-			writeError(w, http.StatusBadRequest, "device_id is required for internet targets")
+		// A host-sourced target needs no device; one that pings from a
+		// device has to name it.
+		if t.EffectiveProbeFrom() == queries.ProbeFromDevice && t.DeviceID == "" {
+			writeError(w, http.StatusBadRequest, "device_id is required for an internet target that pings from a device")
 			return
 		}
 	case "client":
@@ -212,12 +239,14 @@ func (s *Server) handleUpdatePingTarget(w http.ResponseWriter, r *http.Request) 
 		SrcAddress   *string `json:"src_address"`
 		SrcInterface *string `json:"src_interface"`
 		Enabled      *bool   `json:"enabled"`
+		ProbeFrom    *string `json:"probe_from"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 
+	before := t.EffectiveProbeFrom()
 	if req.Address != nil {
 		t.Address = strings.TrimSpace(*req.Address)
 	}
@@ -240,6 +269,22 @@ func (s *Server) handleUpdatePingTarget(w http.ResponseWriter, r *http.Request) 
 	if req.Enabled != nil {
 		t.Enabled = *req.Enabled
 	}
+	switch {
+	case req.ProbeFrom != nil:
+		t.ProbeFrom = strings.TrimSpace(*req.ProbeFrom)
+		if !queries.ValidProbeFrom(t.ProbeFrom) {
+			writeError(w, http.StatusBadRequest, `probe_from must be "host" or "device"`)
+			return
+		}
+	case t.HasProbeSource():
+		// As on create: a source address or interface needs a device.
+		t.ProbeFrom = queries.ProbeFromDevice
+	}
+	if t.ProbeFrom == queries.ProbeFromHost && t.HasProbeSource() {
+		writeError(w, http.StatusUnprocessableEntity, errSourceNeedsDevice)
+		return
+	}
+	after := t.EffectiveProbeFrom()
 	if t.SrcAddress != "" && net.ParseIP(t.SrcAddress) == nil {
 		writeError(w, http.StatusBadRequest, "src_address must be a valid IP address")
 		return
@@ -254,16 +299,25 @@ func (s *Server) handleUpdatePingTarget(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "address must be an IP address (v4 or v6) or a hostname")
 		return
 	}
-	// Mirror the create-time invariant: an internet target without a probing
-	// device can never run and would only accumulate error samples.
-	if t.Kind == "internet" && t.DeviceID == "" {
-		writeError(w, http.StatusBadRequest, "device_id is required for internet targets")
+	// Mirror the create-time invariant: an internet target that pings from
+	// a device but names none can never run and would only accumulate error
+	// samples.
+	if t.Kind == "internet" && after == queries.ProbeFromDevice && t.DeviceID == "" {
+		writeError(w, http.StatusBadRequest, "device_id is required for an internet target that pings from a device")
 		return
 	}
 	// Moving the probe to another device is choosing a probe source again
-	// (clearing it on a watch lets the watch follow its client).
-	if movedTo != "" && !s.checkProbeSource(w, movedTo) {
-		return
+	// (clearing it on a watch lets the watch follow its client), and so is
+	// setting a host-sourced target back to its device.
+	switch {
+	case movedTo != "":
+		if !s.checkProbeSource(w, movedTo) {
+			return
+		}
+	case before == queries.ProbeFromHost && after == queries.ProbeFromDevice && t.DeviceID != "":
+		if !s.checkProbeSource(w, t.DeviceID) {
+			return
+		}
 	}
 
 	if err := queries.UpdatePingTarget(s.db, t); err != nil {
@@ -310,7 +364,7 @@ func (s *Server) connectivityPingCount() int {
 // on the same device, but even queued behind one full burst the total stays
 // well inside the server's 15s write timeout. Pre-probe failures (unresolvable
 // client, offline device, no API connection) return 409 instead of recording a
-// sample.
+// sample. A host-sourced target's burst runs from the NMS host (runHostPing).
 func (s *Server) handleRunPingTarget(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	t, err := queries.GetPingTarget(s.db, id)
@@ -320,6 +374,10 @@ func (s *Server) handleRunPingTarget(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "failed to get ping target")
+		return
+	}
+	if t.EffectiveProbeFrom() == queries.ProbeFromHost {
+		s.runHostPing(w, r, t)
 		return
 	}
 
@@ -366,9 +424,10 @@ func (s *Server) handleRunPingTarget(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sample := &queries.PingSample{
-		TargetID: t.ID,
-		DeviceID: deviceID,
-		Address:  address,
+		TargetID:  t.ID,
+		DeviceID:  deviceID,
+		Address:   address,
+		ProbeFrom: queries.ProbeFromDevice,
 	}
 	res, err := routeros.RunPing(client, routeros.PingOptions{
 		Address:    address,
@@ -458,7 +517,8 @@ const tracerouteRunTimeout = 45 * time.Second
 // past CommandTimeout. The result is persisted and broadcast on
 // "connectivity.traceroute". The run guard shared with the auto-traceroute
 // poller yields 409 for concurrent runs against the same target, and the
-// global API run-slot cap yields 409 when too many run-nows are in flight.
+// global API run-slot cap yields 409 when too many run-nows are in flight. A
+// host-sourced target is traced from the NMS host (runHostTraceroute).
 func (s *Server) handleRunTraceroute(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	t, err := queries.GetPingTarget(s.db, id)
@@ -472,6 +532,11 @@ func (s *Server) handleRunTraceroute(w http.ResponseWriter, r *http.Request) {
 	}
 	if t.Kind == "client" {
 		writeError(w, http.StatusBadRequest, "traceroute is only available for internet targets")
+		return
+	}
+	// Traced from where it pings from.
+	if t.EffectiveProbeFrom() == queries.ProbeFromHost {
+		s.runHostTraceroute(w, r, t)
 		return
 	}
 	if t.DeviceID == "" {
@@ -515,7 +580,7 @@ func (s *Server) handleRunTraceroute(w http.ResponseWriter, r *http.Request) {
 			}
 		}()
 
-		run := &queries.TracerouteRun{TargetID: t.ID, Address: t.Address}
+		run := &queries.TracerouteRun{TargetID: t.ID, Address: t.Address, ProbeFrom: queries.ProbeFromDevice, DeviceID: dev.ID}
 		client, err := routeros.DialOnce(poller.DialTarget(*dev), dev.Username, dev.PasswordEnc)
 		if err != nil {
 			run.Error = err.Error()

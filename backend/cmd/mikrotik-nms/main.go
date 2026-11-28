@@ -183,7 +183,8 @@ func main() {
 		return out
 	})
 
-	router := api.NewRouter(db, hub, cfg, pool, nil, pollerMgr.PortStats(), flows, pollerMgr.Cadence(), pollerMgr.ClientRefresh(), pollerMgr.Audit())
+	router := api.NewRouter(db, hub, cfg, pool, nil, pollerMgr.PortStats(), flows, pollerMgr.Cadence(), pollerMgr.ClientRefresh(), pollerMgr.Audit(),
+		pollerMgr.HostProbe())
 
 	srv := &http.Server{
 		Addr:         cfg.Listen,

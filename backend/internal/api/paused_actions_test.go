@@ -35,7 +35,7 @@ func TestOnDemandActionsRefusePausedDevice(t *testing.T) {
 		}
 	}
 	fake.Dial(t, pool, "sw")
-	if err := queries.CreatePingTarget(db, &queries.PingTarget{ID: "pt", Kind: "internet", Address: "198.51.100.7", DeviceID: "sw", Enabled: true}); err != nil {
+	if err := queries.CreatePingTarget(db, &queries.PingTarget{ID: "pt", Kind: "internet", Address: "198.51.100.7", DeviceID: "sw", ProbeFrom: queries.ProbeFromDevice, Enabled: true}); err != nil {
 		t.Fatal(err)
 	}
 	if err := queries.CreateSpeedTest(db, &queries.SpeedTest{ID: "st", DeviceID: "sw", URL: "http://198.51.100.8/100MB.bin", Enabled: true}); err != nil {
