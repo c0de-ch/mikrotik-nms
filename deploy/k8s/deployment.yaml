@@ -18,6 +18,14 @@ spec:
         app: mikrotik-nms
         component: backend
     spec:
+      # Host pings (client watches, internet targets) use unprivileged ICMP
+      # ping sockets. net.ipv4.ping_group_range is a namespaced, "safe" sysctl
+      # (allowed by default since Kubernetes 1.18). The image runs as root
+      # (gid 0); with a runAsGroup, put that gid here.
+      securityContext:
+        sysctls:
+          - name: net.ipv4.ping_group_range
+            value: "0 0"
       containers:
         - name: backend
           # Published by .github/workflows/docker.yml. Replace the org/repo

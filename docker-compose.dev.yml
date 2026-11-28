@@ -23,7 +23,12 @@ services:
       # subnet(s) of the (lab) devices it may reach.
       - MIKROTIK_NMS_POLLERS=${POLLERS:-off}
       - MIKROTIK_NMS_ALLOWED_TARGET_CIDRS=${ALLOWED_TARGET_CIDRS:-}
+      - MIKROTIK_NMS_PROBE_CIDRS=${PROBE_CIDRS:-}
       - MIKROTIK_NMS_FLOW_LISTEN=${FLOW_LISTEN:-}
+    # Host pings use unprivileged ICMP ping sockets: let the backend's group
+    # (root, gid 0, in this image) open them. Details in docker-compose.yml.
+    sysctls:
+      net.ipv4.ping_group_range: "0 0"
     command: ["mikrotik-nms"]
 
   frontend:

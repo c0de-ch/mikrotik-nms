@@ -29,11 +29,22 @@ services:
       # empty), off does no device or UDP I/O at all.
       - MIKROTIK_NMS_POLLERS=${POLLERS:-local}
       - MIKROTIK_NMS_ALLOWED_TARGET_CIDRS=${ALLOWED_TARGET_CIDRS:-}
+      # Where the backend's own ICMP pings may go (empty = everywhere).
+      - MIKROTIK_NMS_PROBE_CIDRS=${PROBE_CIDRS:-}
       - MIKROTIK_NMS_FLOW_LISTEN=${FLOW_LISTEN:-}
       - MIKROTIK_NMS_JWT_SECRET=${JWT_SECRET:-change-me-in-production}
       # Required with POLLERS=local: device passwords are never stored
       # unencrypted, and the backend refuses to start without a key.
       - MIKROTIK_NMS_ENCRYPTION_KEY=${ENCRYPTION_KEY:-}
+    # Host pings (client watches, internet targets) use unprivileged ICMP
+    # ping sockets; this namespaced sysctl names the groups allowed to open
+    # them. The image runs as root (gid 0) — with `user:`, put that gid here.
+    # Docker already allows every group by default; this makes sure the
+    # backend's group is allowed on any runtime (only the backend runs in
+    # this network namespace). Remove it with `network_mode: host` (net.*
+    # sysctls are refused there; the host's own value then applies).
+    sysctls:
+      net.ipv4.ping_group_range: "0 0"
     healthcheck:
       test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:8080/api/v1/health"]
       interval: 30s
