@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -216,5 +217,68 @@ func TestClientInactivityFollowsTheSlowestReader(t *testing.T) {
 	}
 	if active() {
 		t.Fatal("client_inactive_after_seconds=1800 must win over the cadence rule")
+	}
+}
+
+// A client that left the network keeps an entry in ARP tables, and every
+// read of it refreshes the cache: the list still reports it inactive, last
+// seen when a bridge table last listed it, and its watch's run-now refuses
+// to ping the address it left behind.
+func TestAClientThatLeftIsInactiveSinceItWasThereAndNotProbed(t *testing.T) {
+	routeros.SetDialPolicy(nil)
+	db := newTestDB(t)
+	if err := queries.CreateDevice(db, &queries.Device{ID: "sw", Identity: "sw", Address: "198.51.100.2", Username: "u", APIPort: 8728, Status: "online"}); err != nil {
+		t.Fatal(err)
+	}
+	const mac, other = "02:00:00:00:00:0A", "02:00:00:00:00:0B"
+	arp := func() {
+		t.Helper()
+		if err := queries.UpsertMACLookup(db, &queries.MACLookup{MACAddress: mac, IPAddress: "192.0.2.10", Source: "arp"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dump := func(at time.Time, macs ...string) {
+		t.Helper()
+		hosts := make([]queries.PortHost, len(macs))
+		for i, m := range macs {
+			hosts[i] = queries.PortHost{InterfaceName: "ether7", MACAddress: m}
+		}
+		if err := queries.UpsertPortHosts(db, "sw", hosts, at); err != nil {
+			t.Fatal(err)
+		}
+		if err := queries.MarkSeenInBridgeTable(db, "sw", at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	left := now.Add(-3 * time.Hour)
+	arp()
+	dump(left, mac, other)
+	dump(now.Add(-time.Minute), other)
+	arp()
+
+	s := &Server{db: db}
+	_, body := doClients(t, clientsRouter(s), http.MethodGet, "/clients")
+	if len(body.Clients) != 1 || body.Clients[0].Active || body.Clients[0].LastSeen != left.Format(time.RFC3339) {
+		t.Errorf("clients = %+v, want the one inactive, last seen %s", body.Clients, left.Format(time.RFC3339))
+	}
+
+	if err := queries.CreatePingTarget(db, &queries.PingTarget{ID: "watch", Kind: "client", MACAddress: mac, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	r := chi.NewRouter()
+	r.Post("/connectivity/targets/{id}/run", s.handleRunPingTarget)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/connectivity/targets/watch/run", nil))
+	want := "cannot probe client: client is not on the network, last seen " + left.Format("2006-01-02 15:04 UTC")
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), want) {
+		t.Errorf("run-now: %d %s, want 409 %q", rec.Code, rec.Body.String(), want)
+	}
+
+	// Listed again: active, and seen now.
+	dump(now, mac, other)
+	_, body = doClients(t, clientsRouter(s), http.MethodGet, "/clients")
+	if len(body.Clients) != 1 || !body.Clients[0].Active || body.Clients[0].LastSeen == left.Format(time.RFC3339) {
+		t.Errorf("clients once back = %+v, want it active", body.Clients)
 	}
 }

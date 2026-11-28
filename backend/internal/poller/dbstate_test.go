@@ -218,8 +218,10 @@ var dbTables = []dbTable{
 		writers: []string{
 			"ClientDiscoveryPoller.store → ingest.Sink.Emit → ingest.ApplyClientSeen → queries.UpsertMACLookup",
 			"WifiTracker.poll → queries.UpsertMACLookup",
+			"PortStatsCollector.collectDeviceHosts → queries.MarkSeenInBridgeTable (l2_seen_at, l2_seen_by)",
+			"WifiTracker.readController → queries.MarkSeenRegistered (l2_seen_at, l2_seen_by)",
 		},
-		times: map[string]dbClock{"updated_at": sqliteNow},
+		times: map[string]dbClock{"updated_at": sqliteNow, "l2_seen_at": simClock},
 	},
 	{
 		name:    "neighbors",

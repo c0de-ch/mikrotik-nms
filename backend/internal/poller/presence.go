@@ -1,0 +1,122 @@
+package poller
+
+import (
+	"database/sql"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/mikrotik-nms/backend/internal/database/queries"
+	"github.com/mikrotik-nms/backend/internal/devclass"
+)
+
+// Client presence. ARP entries and DHCP leases outlive a client that left —
+// RouterOS keeps them for days — and every read of one refreshes the
+// client's cache row, so the row's age says nothing about whether the client
+// is there. A bridge table or a wifi registration lists only what is there.
+// So a client those once listed, and have not for longer than the inactive
+// time, is away, whatever else still names it: the Clients page reports it
+// inactive and a watch stops pinging the address it left behind.
+
+// defaultClientInactiveAfter is the least time a cached client may go
+// without being re-seen before it is reported inactive, when the admin
+// hasn't configured client_inactive_after_seconds: far below the cache
+// retention, so a device that left (or a reservation on a disabled DHCP
+// server) drops off the active list promptly instead of lingering for days.
+const defaultClientInactiveAfter = 30 * time.Minute
+
+// clientReadMargin is added to two reads of the slowest ARP reader: a read
+// that runs a little late (jitter, a busy device) must not flip its clients
+// to inactive.
+const clientReadMargin = 10 * time.Minute
+
+// ClientInactiveAfter is how long a cached client may go unseen before it is
+// reported inactive: the client_inactive_after_seconds setting, else two
+// reads of the fleet's slowest ARP reader plus a margin (weak devices are
+// read every 30 minutes, so a fixed half hour would make their clients
+// flicker), never under defaultClientInactiveAfter. cs nil = the fleet-wide
+// schedule.
+func ClientInactiveAfter(db *sql.DB, cs CadenceSource, now time.Time) time.Duration {
+	if v, err := queries.GetSetting(db, "client_inactive_after_seconds"); err == nil {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+			return time.Duration(n) * time.Second
+		}
+	}
+	if cs == nil {
+		cs = newFleetCadence(db)
+	}
+	// The longest ARP cadence among the devices being polled right now.
+	devices, err := queries.ListDevices(db)
+	if err != nil {
+		return defaultClientInactiveAfter
+	}
+	var slowest time.Duration
+	for _, d := range devices {
+		if d.Status != "online" || cs.Paused(d, now) {
+			continue
+		}
+		slowest = max(slowest, cs.Interval(d, devclass.TierARP, now))
+	}
+	return max(defaultClientInactiveAfter, 2*slowest+clientReadMargin)
+}
+
+// Presence judges, as of one moment, which cached clients have left the
+// network.
+type Presence struct {
+	now     time.Time
+	cs      CadenceSource
+	after   time.Duration
+	devices map[string]queries.Device
+	dumps   map[string]time.Time // each device's newest bridge table dump
+}
+
+// LoadPresence reads what the judgement needs (database only). cs nil = the
+// fleet-wide schedule.
+func LoadPresence(db *sql.DB, cs CadenceSource, now time.Time) (*Presence, error) {
+	if cs == nil {
+		cs = newFleetCadence(db)
+	}
+	devices, err := queries.ListDevices(db)
+	if err != nil {
+		return nil, err
+	}
+	dumps, err := queries.LatestPortHostsDumps(db)
+	if err != nil {
+		return nil, err
+	}
+	p := &Presence{now: now, cs: cs, after: ClientInactiveAfter(db, cs, now),
+		devices: make(map[string]queries.Device, len(devices)), dumps: dumps}
+	for _, d := range devices {
+		p.devices[d.ID] = d
+	}
+	return p, nil
+}
+
+// Away reports whether m's client has left the network, and when it was last
+// on it. Absence is only concluded from what can show it:
+//
+//   - a client no bridge table or wifi registration ever listed (behind a
+//     routed link, say) is never away — there is nothing to miss it from;
+//   - the device that listed it last must still be read — online, not
+//     paused, its bridge table current. A switch that is down says nothing
+//     about who is behind it;
+//   - and that table must have been dumped later than the last sighting by
+//     more than the inactive time (never less than the window a dump's rows
+//     stay current), without anything having listed the client since.
+//
+// A nil Presence judges nothing.
+func (p *Presence) Away(m *queries.MACLookup) (since time.Time, away bool) {
+	if p == nil || m == nil || m.L2SeenAt.IsZero() {
+		return time.Time{}, false
+	}
+	dev, ok := p.devices[m.L2SeenBy]
+	if !ok || dev.Status != "online" || p.cs.Paused(dev, p.now) {
+		return time.Time{}, false
+	}
+	window := portHostsWindow(p.cs, dev, p.now)
+	dump, ok := p.dumps[dev.ID]
+	if !ok || p.now.Sub(dump) > window || dump.Sub(m.L2SeenAt) <= max(p.after, window) {
+		return time.Time{}, false
+	}
+	return m.L2SeenAt, true
+}

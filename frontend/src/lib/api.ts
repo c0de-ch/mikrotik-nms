@@ -2041,6 +2041,9 @@ export interface PingSample {
   // Where it was taken from; "" = recorded before host pings existed (the
   // device in device_id).
   probe_from: ProbeFrom | "";
+  // Set when a watch's client was away: nothing was pinged; when it was last
+  // on the network.
+  away_since?: string;
 }
 
 // GET /connectivity/prober: whether the NMS host may open ICMP ping sockets

@@ -358,6 +358,23 @@ func (s *Server) connectivityPingCount() int {
 	return count
 }
 
+// clientAway reports whether t is a watch whose client has left the network,
+// and when it was last on it.
+func (s *Server) clientAway(t *queries.PingTarget) (since time.Time, away bool) {
+	if t.Kind != "client" {
+		return time.Time{}, false
+	}
+	lookup, err := queries.GetMACLookup(s.db, t.MACAddress)
+	if err != nil {
+		return time.Time{}, false // the resolver says why
+	}
+	presence, err := poller.LoadPresence(s.db, s.cadenceSource(), time.Now())
+	if err != nil {
+		log.Printf("connectivity: client presence: %v", err)
+	}
+	return presence.Away(lookup)
+}
+
 // handleRunPingTarget runs one probe synchronously, persists + broadcasts the
 // sample, and returns it. The burst itself is ~2-3s worst case (count<=10 at
 // 0.2s spacing); the per-client mutex can add a wait if the poller is mid-burst
@@ -374,6 +391,12 @@ func (s *Server) handleRunPingTarget(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "failed to get ping target")
+		return
+	}
+	// A client that left is not pinged, from anywhere (poller.Presence).
+	if since, away := s.clientAway(t); away {
+		writeError(w, http.StatusConflict, "cannot probe client: "+poller.ClientAwayError+
+			", last seen "+since.UTC().Format("2006-01-02 15:04 UTC"))
 		return
 	}
 	if t.EffectiveProbeFrom() == queries.ProbeFromHost {

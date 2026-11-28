@@ -301,6 +301,7 @@ func (m *Manager) Start() {
 	go netHealth.Run(ctx)
 
 	connectivity := NewConnectivityPoller(m.db, m.pool, m.hub, defaultConnectivityInterval)
+	connectivity.UseCadence(m.cadence)
 	// A watched client's signal is what the wifi tracker last read of it.
 	connectivity.UseWifiReadings(wifiTracker)
 	// Plain internet targets and client watches ping from this host.
