@@ -37,6 +37,10 @@ type fakeConn struct {
 	sendErr func(n int) error
 	// beforeRecv runs at the start of every Recv (a test's cancel).
 	beforeRecv func()
+	// readLag: the reader gets to each event this long after the kernel
+	// took it in (an event's at), a process whose CPU is busy elsewhere; the
+	// clock moves there.
+	readLag time.Duration
 
 	mu     sync.Mutex
 	queue  []event
@@ -80,8 +84,8 @@ func (c *fakeConn) Recv(deadline time.Time) (event, error) {
 	if len(c.queue) > 0 && !c.queue[0].at.After(deadline) {
 		ev := c.queue[0]
 		c.queue = c.queue[1:]
-		if ev.at.After(c.clk.t) {
-			c.clk.t = ev.at
+		if read := ev.at.Add(c.readLag); read.After(c.clk.t) {
+			c.clk.t = read
 		}
 		return ev, nil
 	}
@@ -300,6 +304,44 @@ func TestCancelledBurstReturnsTheContextsError(t *testing.T) {
 	}
 }
 
+// A reply counts by when it came in, not by when the NMS got round to
+// reading it: a reader 1.5 s late (its CPU busy elsewhere) still sees every
+// reply in time, at its own RTT — also the replies still queued when the
+// reply window closed.
+func TestRepliesReadLateStillCount(t *testing.T) {
+	clk := &virtualClock{t: t0}
+	c := &fakeConn{clk: clk, readLag: 1500 * time.Millisecond,
+		respond: answerAll(0, map[int]time.Duration{0: ms(10), 1: ms(12), 2: ms(14)})}
+	out, err := burst(t, c, 3, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := out.result
+	if r.Received != 3 || out.late != 0 || !near(r.RTTMinMs, 10) || !near(r.RTTMaxMs, 14) {
+		t.Errorf("result = %+v (min %v max %v), %d late; want 3 of 3 at 10..14 ms", r, show(r.RTTMinMs), show(r.RTTMaxMs), out.late)
+	}
+}
+
+// After the window closes, what is queued is still read — but not an
+// endless stream: a flood of replies ends the burst all the same.
+func TestAFloodAfterTheWindowEndsTheBurst(t *testing.T) {
+	clk := &virtualClock{t: t0}
+	c := &fakeConn{clk: clk, readLag: 2 * time.Second, respond: func(seq uint16, payload []byte, _ int, at time.Time) []event {
+		flood := make([]event, 10*tailLimit)
+		for i := range flood {
+			flood[i] = reply(seq+1, payload, at, ms(1)) // to no probe of the burst
+		}
+		return flood
+	}}
+	out, err := burst(t, c, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.stray > tailLimit+1 || out.result.Received != 0 {
+		t.Errorf("%d strays read, received %d: want the burst to stop reading after %d", out.stray, out.result.Received, tailLimit)
+	}
+}
+
 // hopRouter is a router on the scripted path of a trace: TTL hop expires at
 // it, or the destination answers.
 func traceTo(path map[int]func(seq uint16, payload []byte, at time.Time) []event) func(uint16, []byte, int, time.Time) []event {
@@ -487,6 +529,30 @@ func TestTracerouteSendFailures(t *testing.T) {
 	if !errors.As(err, &se) || hops != nil {
 		t.Errorf("no probe sent: hops %v err %v, want no rows and a *SendError", hops, err)
 	}
+}
+
+// A traceroute read late keeps its hops: every answer queued in time counts,
+// at its own RTT, the destination's too.
+func TestTraceAnswersReadLateStillCount(t *testing.T) {
+	c := &fakeConn{clk: &virtualClock{t: t0}, readLag: 1500 * time.Millisecond,
+		respond: func(seq uint16, payload []byte, ttl int, at time.Time) []event {
+			switch ttl {
+			case 1:
+				return timeExceeded("192.0.2.1", ms(5))(seq, payload, at)
+			case 2:
+				return timeExceeded("198.51.100.1", ms(10))(seq, payload, at)
+			}
+			return destination(ms(15))(seq, payload, at)
+		}}
+	hops, err := trace(t, c, TraceMaxHops)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkHops(t, hops, []hopWant{
+		{"192.0.2.1", "", 1, 5},
+		{"198.51.100.1", "", 1, 10},
+		{testAddr.String(), "", 1, 15},
+	})
 }
 
 func TestHopOf(t *testing.T) {

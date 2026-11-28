@@ -3,11 +3,13 @@
 package icmpprobe
 
 import (
+	"encoding/binary"
 	"errors"
 	"net/netip"
 	"os"
 	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -82,5 +84,70 @@ func TestClassifyOpen(t *testing.T) {
 	other := open(syscall.EMFILE)
 	if err := classifyOpen(other, false); err != other {
 		t.Errorf("EMFILE = %v, want it unchanged", err)
+	}
+}
+
+// stamp is the SCM_TIMESTAMPNS control message of a datagram the kernel
+// took in at, as SO_TIMESTAMPNS_NEW lays it out.
+func stamp(at time.Time) []byte {
+	d := make([]byte, 16)
+	binary.NativeEndian.PutUint64(d[0:8], uint64(at.Unix()))
+	binary.NativeEndian.PutUint64(d[8:16], uint64(at.Nanosecond()))
+	return cmsg(unix.SOL_SOCKET, unix.SO_TIMESTAMPNS_NEW, d)
+}
+
+func TestKernelStamp(t *testing.T) {
+	at := time.Date(2026, 11, 28, 12, 0, 0, 123456789, time.UTC)
+	old64 := make([]byte, 16)
+	binary.NativeEndian.PutUint64(old64[0:8], uint64(at.Unix()))
+	binary.NativeEndian.PutUint64(old64[8:16], uint64(at.Nanosecond()))
+	old32 := make([]byte, 8)
+	binary.NativeEndian.PutUint32(old32[0:4], uint32(at.Unix()))
+	binary.NativeEndian.PutUint32(old32[4:8], uint32(at.Nanosecond()))
+	recvErr := cmsg(unix.SOL_IP, unix.IP_RECVERR, extErr(unix.SO_EE_ORIGIN_ICMP, 11, 0, netip.MustParseAddr("192.0.2.1")))
+	for _, c := range []struct {
+		name string
+		oob  []byte
+		want time.Time
+	}{
+		{"SO_TIMESTAMPNS_NEW", stamp(at), at},
+		{"SO_TIMESTAMPNS_OLD, 64-bit", cmsg(unix.SOL_SOCKET, unix.SO_TIMESTAMPNS_OLD, old64), at},
+		{"SO_TIMESTAMPNS_OLD, 32-bit", cmsg(unix.SOL_SOCKET, unix.SO_TIMESTAMPNS_OLD, old32), at},
+		{"after the error queue's message", append(append([]byte(nil), recvErr...), stamp(at)...), at},
+		{"a NEW stamp cut short", cmsg(unix.SOL_SOCKET, unix.SO_TIMESTAMPNS_NEW, old32), time.Time{}},
+		{"no stamp", recvErr, time.Time{}},
+		{"no control messages", nil, time.Time{}},
+		{"truncated", stamp(at)[:12], time.Time{}},
+	} {
+		if got := kernelStamp(c.oob); !got.Equal(c.want) {
+			t.Errorf("%s: kernelStamp = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// receivedAt moves the kernel's wall-clock stamp onto the monotonic clock
+// the engines time by — by the datagram's wait in the socket — and keeps the
+// read time where the stamp cannot be right.
+func TestReceivedAt(t *testing.T) {
+	read := time.Now()
+	opened := read.Add(-time.Second)
+	at := receivedAt(read, read.Round(0).Add(-5*time.Millisecond), opened)
+	if d := read.Sub(at); d != 5*time.Millisecond {
+		t.Errorf("a datagram stamped 5 ms before the read: received %v before it", d)
+	}
+	if at.Round(0) == at {
+		t.Error("the receive time lost its monotonic reading")
+	}
+	for _, c := range []struct {
+		name  string
+		stamp time.Time
+	}{
+		{"no stamp", time.Time{}},
+		{"stamped after the read (the wall clock stepped back)", read.Round(0).Add(time.Millisecond)},
+		{"stamped before the socket existed (the wall clock stepped on)", read.Round(0).Add(-2 * time.Second)},
+	} {
+		if got := receivedAt(read, c.stamp, opened); got != read {
+			t.Errorf("%s: %v, want the read time %v", c.name, got, read)
+		}
 	}
 }

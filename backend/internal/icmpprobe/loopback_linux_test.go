@@ -5,6 +5,7 @@ package icmpprobe
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"os"
 	"runtime"
 	"syscall"
@@ -55,6 +56,54 @@ func TestLoopbackPingAndTraceroute(t *testing.T) {
 			}
 			if st := p.State(); st.Status != StatusOK {
 				t.Errorf("State() = %+v after pinging, want ok", st)
+			}
+		})
+	}
+}
+
+// lateReader is a ping socket whose reader gets to it late: the NMS's
+// goroutines keep the CPU busy, and the one reading the socket waits its
+// turn.
+type lateReader struct {
+	conn
+	lag time.Duration
+}
+
+func (r *lateReader) Recv(deadline time.Time) (event, error) {
+	time.Sleep(r.lag)
+	return r.conn.Recv(deadline)
+}
+
+// readLate makes p's sockets real ones read lag late.
+func readLate(p *Prober, lag time.Duration) {
+	open := p.open
+	p.open = func(dst netip.Addr, recvErr bool) (conn, error) {
+		c, err := open(dst, recvErr)
+		if err != nil {
+			return nil, err
+		}
+		return &lateReader{conn: c, lag: lag}, nil
+	}
+}
+
+// A reply is timed when the kernel took it in (SO_TIMESTAMPNS), not when
+// the process read it: a reader 1.1 s late reports loopback's RTT, not its
+// own wait — and does not count the reply lost for coming after the second
+// a reply has.
+func TestLoopbackLateReaderKeepsTheRTT(t *testing.T) {
+	withPolicy(t, nil)
+	for _, target := range []string{"127.0.0.1", "::1"} {
+		t.Run(target, func(t *testing.T) {
+			t.Parallel()
+			p := New(Config{})
+			readLate(p, 1100*time.Millisecond)
+			res, err := p.Ping(context.Background(), PingRequest{Target: target, Count: 1})
+			skipUnlessPingable(t, err, target)
+			if err != nil {
+				t.Fatalf("Ping(%s): %v", target, err)
+			}
+			if res.Received != 1 || res.Late != 0 || res.RTTMaxMs == nil || *res.RTTMaxMs > 100 {
+				t.Errorf("Ping(%s) read 1.1 s late = %+v (rtt %v ms): want the reply, at loopback's RTT", target, res, show(res.RTTMaxMs))
 			}
 		})
 	}

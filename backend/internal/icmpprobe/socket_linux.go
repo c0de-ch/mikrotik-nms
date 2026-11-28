@@ -3,6 +3,7 @@
 package icmpprobe
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log"
@@ -25,7 +26,10 @@ import (
 // socket's (and the ICMPv6 checksum), delivers only the echo replies that
 // carry it, and — with IP_RECVERR / IPV6_RECVERR on — queues the ICMP errors
 // a probe drew on the socket's error queue, with the router that sent them.
-// This file is the only one that opens it (internal/fences).
+// With SO_TIMESTAMPNS on it stamps every datagram, reply or error, with the
+// time it took it in: an RTT is not stretched by how long a busy process
+// takes to read the socket. This file is the only one that opens it
+// (internal/fences).
 
 const (
 	// sendRetries: with the error queue on, an ICMP error the socket has
@@ -49,6 +53,7 @@ func openPingSocket(dst netip.Addr, recvErr bool) (conn, error) {
 	if v6 {
 		network, laddr = "udp6", "::"
 	}
+	opened := time.Now() // no datagram reaches the socket before it exists
 	pc, err := icmp.ListenPacket(network, laddr)
 	if err != nil {
 		return nil, classifyOpen(err, v6)
@@ -69,9 +74,15 @@ func openPingSocket(dst netip.Addr, recvErr bool) (conn, error) {
 		pc.Close()
 		return nil, err
 	}
-	c := &sockConn{pc: pc, uc: uc, raw: raw, dst: dst, v6: v6, recvErr: recvErr,
+	c := &sockConn{pc: pc, uc: uc, raw: raw, dst: dst, v6: v6, recvErr: recvErr, opened: opened,
 		buf: make([]byte, 1500), oob: make([]byte, 512)}
-	c.write = uc.WriteToUDPAddrPort
+	c.write, c.recv = uc.WriteToUDPAddrPort, unix.Recvmsg
+	// Receive timestamps: SO_TIMESTAMPNS_NEW (Linux 5.1) is a 64-bit
+	// timespec everywhere; the older option is the platform's timespec.
+	// Without either, a datagram is timed when it is read.
+	if c.setInt(unix.SOL_SOCKET, unix.SO_TIMESTAMPNS_NEW, 1) != nil {
+		_ = c.setInt(unix.SOL_SOCKET, unix.SO_TIMESTAMPNS_OLD, 1)
+	}
 	if recvErr {
 		level, opt := unix.SOL_IP, unix.IP_RECVERR
 		if v6 {
@@ -113,15 +124,18 @@ type sockConn struct {
 	dst     netip.Addr
 	v6      bool
 	recvErr bool
-	ttl     int // the TTL set on the socket; 0 = its default
+	ttl     int       // the TTL set on the socket; 0 = its default
+	opened  time.Time // just before the socket was opened
 	buf     []byte
 	oob     []byte
 	pending []event
 	// polling: the netpoller refused to wait on this socket once; Recv
 	// polls it by hand from then on.
 	polling bool
-	// write sends one datagram (a seam for the resend's tests).
+	// write sends one datagram, recv reads one (unix.Recvmsg): seams for
+	// the tests of the resend and of drain.
 	write     func(b []byte, addr netip.AddrPort) (int, error)
+	recv      func(fd int, p, oob []byte, flags int) (n, oobn, recvflags int, from unix.Sockaddr, err error)
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -223,33 +237,83 @@ func closedOr(err error) error {
 
 // drain reads every queued error and reply without blocking: the error
 // queue first (an entry there also fails the next normal read once — the
-// socket's pending error — which is skipped), then the normal queue.
+// socket's pending error — which is skipped), then the normal queue. Each
+// event is timed by its receive timestamp.
 func (c *sockConn) drain(fd int) {
 	if c.recvErr {
 		for range maxDrain {
-			n, oobn, _, _, err := unix.Recvmsg(fd, c.buf, c.oob, unix.MSG_ERRQUEUE|unix.MSG_DONTWAIT)
+			n, oobn, _, _, err := c.recv(fd, c.buf, c.oob, unix.MSG_ERRQUEUE|unix.MSG_DONTWAIT)
 			if err != nil {
 				break
 			}
+			read := time.Now()
 			if ev, ok := parseErrQueue(c.buf[:n], c.oob[:oobn], c.v6); ok {
-				ev.at = time.Now()
+				ev.at = receivedAt(read, kernelStamp(c.oob[:oobn]), c.opened)
 				c.pending = append(c.pending, ev)
 			}
 		}
 	}
 	for range maxDrain {
-		n, from, err := unix.Recvfrom(fd, c.buf, unix.MSG_DONTWAIT)
+		n, oobn, _, from, err := c.recv(fd, c.buf, c.oob, unix.MSG_DONTWAIT)
 		if err != nil {
 			if c.recvErr && isICMPErrno(err) {
 				continue
 			}
 			break
 		}
+		read := time.Now()
 		if ev, ok := parseReply(c.buf[:n], from, c.v6); ok {
-			ev.at = time.Now()
+			ev.at = receivedAt(read, kernelStamp(c.oob[:oobn]), c.opened)
 			c.pending = append(c.pending, ev)
 		}
 	}
+}
+
+// receivedAt is when the kernel took a datagram in, on the clock the
+// engines time by (time.Now's monotonic one): read, less how long the
+// datagram waited in the socket — read minus its receive timestamp, both
+// wall time. Without a stamp it is read; so it is when the wait comes out
+// negative or longer than the socket has existed: the wall clock was
+// stepped between the stamp and the read.
+func receivedAt(read, stamp, opened time.Time) time.Time {
+	if stamp.IsZero() {
+		return read
+	}
+	wait := read.Round(0).Sub(stamp)
+	if wait < 0 || wait > read.Sub(opened) {
+		return read
+	}
+	return read.Add(-wait)
+}
+
+// kernelStamp reads the receive timestamp of a datagram from its control
+// messages: SCM_TIMESTAMPNS (SO_TIMESTAMPNS_NEW: a 64-bit timespec;
+// SO_TIMESTAMPNS_OLD: the platform's, 64- or 32-bit), wall time. The zero
+// time when there is none.
+func kernelStamp(oob []byte) time.Time {
+	msgs, err := unix.ParseSocketControlMessage(oob)
+	if err != nil {
+		return time.Time{}
+	}
+	for _, m := range msgs {
+		if m.Header.Level != unix.SOL_SOCKET || (m.Header.Type != unix.SO_TIMESTAMPNS_NEW && m.Header.Type != unix.SO_TIMESTAMPNS_OLD) {
+			continue
+		}
+		var sec, nsec int64
+		switch d := m.Data; {
+		case len(d) >= 16:
+			sec, nsec = int64(binary.NativeEndian.Uint64(d[0:8])), int64(binary.NativeEndian.Uint64(d[8:16]))
+		case len(d) >= 8 && m.Header.Type == unix.SO_TIMESTAMPNS_OLD:
+			sec, nsec = int64(int32(binary.NativeEndian.Uint32(d[0:4]))), int64(int32(binary.NativeEndian.Uint32(d[4:8])))
+		default:
+			continue
+		}
+		if sec <= 0 || nsec < 0 || nsec >= 1e9 {
+			continue
+		}
+		return time.Unix(sec, nsec)
+	}
+	return time.Time{}
 }
 
 // Close closes the socket; a Recv waiting on it returns errClosed. Safe to

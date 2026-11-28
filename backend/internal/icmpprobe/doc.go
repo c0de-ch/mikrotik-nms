@@ -13,7 +13,10 @@
 // 200 ms apart, each answered within a second, reported as a
 // pingstats.Result. A traceroute sends one echo request per TTL on a socket
 // with IP_RECVERR / IPV6_RECVERR and reads each router's Time Exceeded from
-// the socket's error queue (MSG_ERRQUEUE, SO_EE_OFFENDER).
+// the socket's error queue (MSG_ERRQUEUE, SO_EE_OFFENDER). Replies and
+// errors are timed by the kernel's receive timestamps (SO_TIMESTAMPNS), as
+// a device times its own pings: a busy NMS that reads its socket late adds
+// nothing to an RTT.
 //
 // The fence is its own (SetPolicy), not the device fence: with polling off
 // nothing is sent and no name is resolved; a target must resolve into

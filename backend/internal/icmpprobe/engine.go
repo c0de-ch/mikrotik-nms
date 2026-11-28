@@ -34,6 +34,11 @@ const (
 	traceSpacing = 50 * time.Millisecond
 	// payloadLen is the size of the per-probe nonce, the echo's data.
 	payloadLen = 16
+	// tailLimit bounds the events read once the wait is over: what the
+	// socket still holds then is read — an event is timed by when the kernel
+	// took it in, so a reply a busy process reads late can still be on
+	// time — but no endless stream of them.
+	tailLimit = 128
 )
 
 // eventKind is what the socket gave back.
@@ -57,7 +62,9 @@ type event struct {
 	// from is the replier, or the router that sent the error
 	// (SO_EE_OFFENDER).
 	from netip.Addr
-	// at is when the socket handed it over.
+	// at is when the kernel took it in (the socket's receive timestamp, on
+	// the monotonic clock time.Now reads), else when the socket handed it
+	// over.
 	at                 time.Time
 	icmpType, icmpCode uint8
 	// status is the hop status of an error (hopStatus): "" for a Time
@@ -113,7 +120,10 @@ type pingOutcome struct {
 // runPing sends a burst on c and waits for its replies: count echo requests
 // PingInterval apart, each answered when its reply comes back within
 // ReplyTimeout. It returns as soon as every probe sent is answered, at the
-// latest ReplyTimeout after the last send: (count−1)·200 ms + 1 s.
+// latest ReplyTimeout after the last send: (count−1)·200 ms + 1 s — having
+// read what the socket holds by then (up to tailLimit events): a reply is
+// timed by when the kernel took it in, so one a busy process reads late
+// still counts.
 //
 // A probe that could not be sent counts as sent and lost, as ping does; when
 // none could be sent the burst did not run (*SendError). A cancelled ctx
@@ -128,6 +138,7 @@ func runPing(ctx context.Context, c conn, clk clock, spec pingSpec) (pingOutcome
 	var out pingOutcome
 	var firstErr error
 	sent, sentOKs, answered := 0, 0, 0
+	tail := 0 // events read after the wait was over
 	next := clk.Now()
 	var lastSent time.Time
 	for {
@@ -150,16 +161,25 @@ func runPing(ctx context.Context, c conn, clk clock, spec pingSpec) (pingOutcome
 			lastSent = clk.Now()
 			continue
 		}
-		if sent == n && (answered == sentOKs || !now.Before(lastSent.Add(ReplyTimeout))) {
+		if sent == n && answered == sentOKs {
 			break
 		}
 		deadline := lastSent.Add(ReplyTimeout)
 		if sent < n {
 			deadline = next
 		}
+		if sent == n && !now.Before(deadline) {
+			if tail == tailLimit {
+				break
+			}
+			tail++
+		}
 		ev, err := c.Recv(deadline)
 		if err != nil {
 			if errors.Is(err, errTimeout) {
+				if sent == n {
+					break // the wait is over, and nothing is left to read
+				}
 				continue
 			}
 			if cerr := ctx.Err(); cerr != nil {
@@ -255,7 +275,8 @@ type traceProbe struct {
 // echo reply answers probe k. Sending stops once the destination has
 // answered or a hop sent an error that ends the path (unreachable,
 // prohibited…); the run ends when every hop up to that one is answered, at
-// the latest TraceProbeTimeout after the last send. The rows are hops
+// the latest TraceProbeTimeout after the last send (what the socket holds
+// then still read, as in runPing). The rows are hops
 // 1..destination (or the hop that ended the path), else one per probe sent;
 // an unanswered hop is "timeout", as on RouterOS. The first answer to a
 // probe counts, a late one (after TraceProbeTimeout) does not. When no probe
@@ -265,6 +286,7 @@ func runTrace(ctx context.Context, c conn, clk clock, spec traceSpec) ([]Hop, er
 	probes := make([]traceProbe, n)
 	var firstErr error
 	sent, sentOKs := 0, 0
+	tail := 0              // events read after the wait was over
 	dest, terminal := 0, 0 // hop numbers, 0 = not known
 	limit := func() int {
 		switch {
@@ -302,16 +324,25 @@ func runTrace(ctx context.Context, c conn, clk clock, spec traceSpec) ([]Hop, er
 		if last > 0 && allAnswered(probes[:last]) {
 			break
 		}
-		if !sending && (sentOKs == 0 || !now.Before(lastSent.Add(TraceProbeTimeout))) {
+		if !sending && sentOKs == 0 {
 			break
 		}
 		deadline := lastSent.Add(TraceProbeTimeout)
 		if sending {
 			deadline = next
 		}
+		if !sending && !now.Before(deadline) {
+			if tail == tailLimit {
+				break
+			}
+			tail++
+		}
 		ev, err := c.Recv(deadline)
 		if err != nil {
 			if errors.Is(err, errTimeout) {
+				if !sending {
+					break // the wait is over, and nothing is left to read
+				}
 				continue
 			}
 			if cerr := ctx.Err(); cerr != nil {
