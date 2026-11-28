@@ -9,7 +9,8 @@ services:
       # .env. The collector identifies exporters by their UDP source IP:
       # - rootful Docker, default iptables: DNAT keeps it — just uncomment below.
       # - rootful with "iptables": false (userland proxy for all traffic): use
-      #   `network_mode: host` for the backend.
+      #   `network_mode: host` for the backend, and delete its `sysctls:` key
+      #   below (see there).
       # - rootless Docker: `network_mode: host` does NOT reach the real host.
       #   Keep this mapping and set DOCKERD_ROOTLESS_ROOTLESSKIT_PORT_DRIVER=slirp4netns
       #   in the rootless daemon's environment
@@ -41,8 +42,11 @@ services:
     # them. The image runs as root (gid 0) — with `user:`, put that gid here.
     # Docker already allows every group by default; this makes sure the
     # backend's group is allowed on any runtime (only the backend runs in
-    # this network namespace). Remove it with `network_mode: host` (net.*
-    # sysctls are refused there; the host's own value then applies).
+    # this network namespace). With `network_mode: host` delete this key:
+    # Docker refuses to start a container with a net.* sysctl in the host's
+    # network namespace. The host's own net.ipv4.ping_group_range then
+    # applies and must include gid 0 (most distributions allow every group,
+    # "0 2147483647").
     sysctls:
       net.ipv4.ping_group_range: "0 0"
     healthcheck:
