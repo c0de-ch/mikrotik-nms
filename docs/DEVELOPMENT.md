@@ -147,7 +147,13 @@ Linux only (elsewhere a host-sourced target records "not supported"). With
 lie in `MIKROTIK_NMS_PROBE_CIDRS` (default everywhere —
 `MIKROTIK_NMS_PROBE_CIDRS=127.0.0.0/8` keeps a dev backend's pings on the
 machine). The prober's loopback tests skip where ping sockets are not
-permitted; the call-plan harness uses a fake prober and sends no ICMP.
+permitted. `TestNetnsTraceroute` traces through two routers it builds from
+network namespaces, in a user namespace of its own (iproute2's `ip` needed,
+nothing leaves the machine); it skips where the kernel or an LSM refuses
+that — Ubuntu's `kernel.apparmor_restrict_unprivileged_userns=1` does, unless
+`go test` runs under a profile that allows it, as the go snap's does — so
+run it as root or in a rootless container there. The call-plan harness uses
+a fake prober and sends no ICMP.
 
 ## 4. Build / test / lint
 
