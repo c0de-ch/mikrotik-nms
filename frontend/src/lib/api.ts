@@ -511,6 +511,8 @@ export const api = {
         device_id?: string;
         src_address?: string;
         src_interface?: string;
+        // Omitted: a device when a source is set, else the NMS host.
+        probe_from?: ProbeFrom;
       },
     ) =>
       apiFetch<PingTarget>("/connectivity/targets", { method: "POST", token, body: JSON.stringify(data) }),
@@ -524,6 +526,7 @@ export const api = {
         enabled: boolean;
         src_address: string;
         src_interface: string;
+        probe_from: ProbeFrom;
       }>,
     ) =>
       apiFetch<PingTarget>(`/connectivity/targets/${id}`, { method: "PUT", token, body: JSON.stringify(data) }),
@@ -580,6 +583,9 @@ export const api = {
       const q = limit ? `?limit=${limit}` : "";
       return apiFetch<TracerouteRun[]>(`/connectivity/targets/${targetId}/traceroutes${q}`, { token });
     },
+    // Whether the NMS host can ping (its own ICMP prober), with the fix when
+    // it cannot.
+    prober: (token: string) => apiFetch<HostProberState>("/connectivity/prober", { token }),
   },
 
   // App settings
@@ -702,6 +708,8 @@ export interface SystemInfo {
   instance_id: string;
   pollers: "local" | "off";
   allowed_target_cidrs: string[];
+  // Where the NMS host's own pings may go (MIKROTIK_NMS_PROBE_CIDRS).
+  probe_cidrs: string[];
 }
 
 export interface Device {
@@ -1980,6 +1988,10 @@ export interface VLANLabel {
   updated_at: string;
 }
 
+// Where a target pings from: the NMS host's own ICMP prober, or a RouterOS
+// device (/ping over the API).
+export type ProbeFrom = "host" | "device";
+
 // Connectivity monitoring types. PingTarget is the *enriched* shape the API
 // returns: the stored target plus device_name / host_name / last_sample
 // joined in by the backend on every GET.
@@ -1989,22 +2001,29 @@ export interface PingTarget {
   address: string;
   mac_address: string;
   label: string;
+  // The stored device: the probing device of a device-sourced target, kept
+  // (for switching back) on a host-sourced one.
   device_id: string;
   enabled: boolean;
   // Optional probe source: when set, /ping (and traceroute) run with
   // =src-address= / =interface= so the probe leaves via a specific VLAN/ISP
-  // path instead of the default route. Empty string = unset.
+  // path instead of the default route. Empty string = unset. Only a device
+  // can do that: a target with either pings from its device.
   src_address: string;
   src_interface: string;
   created_at: string;
+  // The stored choice, and what applies (a source needs a device), with why.
+  probe_from: ProbeFrom;
+  effective_probe_from: ProbeFrom;
+  probe_from_reason: string;
   device_name: string;
   host_name: string;
   last_sample: PingSample | null;
 }
 
 // One probe result. error != "" means the probe could not run at all
-// (device offline / no API connection / no known IP); such samples have
-// sent=0 and null RTTs.
+// (device offline / no API connection / no known IP / the host may not
+// ping); such samples have sent=0 and null RTTs.
 export interface PingSample {
   id: number;
   target_id: string;
@@ -2019,6 +2038,22 @@ export interface PingSample {
   jitter_ms: number | null;
   error: string;
   recorded_at: string;
+  // Where it was taken from; "" = recorded before host pings existed (the
+  // device in device_id).
+  probe_from: ProbeFrom | "";
+}
+
+// GET /connectivity/prober: whether the NMS host may open ICMP ping sockets
+// (net.ipv4.ping_group_range), per family, with the fix in detail.
+export interface HostProberState {
+  status: "ok" | "not_permitted" | "unsupported" | "error" | "off";
+  ipv4: string;
+  ipv6: string;
+  detail: string;
+  gid: number;
+  ping_group_range: string;
+  probe_cidrs: string[];
+  checked_at: string;
 }
 
 // One IP address configured on a device, read live; vlan_id is set when the
@@ -2078,6 +2113,10 @@ export interface TracerouteRun {
   hops: TracerouteHop[];
   error: string;
   recorded_at: string;
+  // Where it was traced from: the NMS host, or the device in device_id; ""
+  // for a run stored before host pings existed (a device, not recorded).
+  probe_from: ProbeFrom | "";
+  device_id: string;
 }
 
 export interface ClientSignalSample {
