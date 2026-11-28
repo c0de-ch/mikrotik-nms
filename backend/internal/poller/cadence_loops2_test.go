@@ -406,7 +406,7 @@ func TestConnectivityAndSpeedTestsSkipPausedDevices(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, d := range []string{"held", "down"} {
-		if err := queries.CreatePingTarget(db, &queries.PingTarget{ID: "t-" + d, Kind: "internet", Address: "198.51.100.1", DeviceID: d, Enabled: true}); err != nil {
+		if err := queries.CreatePingTarget(db, &queries.PingTarget{ID: "t-" + d, Kind: "internet", Address: "198.51.100.1", DeviceID: d, ProbeFrom: queries.ProbeFromDevice, Enabled: true}); err != nil {
 			t.Fatal(err)
 		}
 		if err := queries.CreateSpeedTest(db, &queries.SpeedTest{ID: "s-" + d, DeviceID: d, URL: "http://198.51.100.1/x", Enabled: true}); err != nil {

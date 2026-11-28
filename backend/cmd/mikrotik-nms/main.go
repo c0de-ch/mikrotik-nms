@@ -16,6 +16,7 @@ import (
 	"github.com/mikrotik-nms/backend/internal/database"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/flow"
+	"github.com/mikrotik-nms/backend/internal/icmpprobe"
 	"github.com/mikrotik-nms/backend/internal/mailer"
 	"github.com/mikrotik-nms/backend/internal/poller"
 	"github.com/mikrotik-nms/backend/internal/routeros"
@@ -120,6 +121,10 @@ func main() {
 	// Installed before the manager and the router exist, so nothing can dial
 	// ahead of it.
 	routeros.SetDialPolicy(&routeros.DialPolicy{Enabled: cfg.PollersEnabled(), Allowed: cfg.AllowedTargetCIDRs})
+	// The host ICMP prober's own fence: nothing is pinged with polling off,
+	// and a target must resolve into MIKROTIK_NMS_PROBE_CIDRS — not the
+	// device allow-list, which would refuse every internet target.
+	icmpprobe.SetPolicy(&icmpprobe.Policy{Enabled: cfg.PollersEnabled(), Allowed: cfg.ProbeCIDRs})
 	// The client's questions to the database: which devices are weak (C1:
 	// longer deadlines), and where a TLS pin mismatch is recorded.
 	poller.InstallRouterOSHooks(db)
@@ -129,6 +134,7 @@ func main() {
 			n = len(devices)
 		}
 		log.Printf("pollers: local — polling %d devices, targets limited to %s", n, strings.Join(cfg.AllowedTargetCIDRStrings(), ","))
+		log.Printf("host pings: ICMP from this host, targets limited to %s", strings.Join(cfg.ProbeCIDRStrings(), ","))
 	} else {
 		log.Println("pollers: off (MIKROTIK_NMS_POLLERS=off — no device or UDP I/O)")
 	}
@@ -151,6 +157,14 @@ func main() {
 	}
 
 	pollerMgr := poller.NewManager(db, pool, hub, cfg)
+	// Say it once, loudly, when the host may not ping: its targets record
+	// samples naming the fix, and none falls back to a device. (Opens and
+	// closes one ping socket per family; sends nothing.)
+	if cfg.PollersEnabled() {
+		if st := pollerMgr.HostProbe().State(); st.Status != icmpprobe.StatusOK {
+			log.Printf("WARNING: host pings: %s: %s", st.Status, st.Detail)
+		}
+	}
 	go pollerMgr.Start()
 
 	// Flow collector counters → OTel gauges (read on each export cycle; a

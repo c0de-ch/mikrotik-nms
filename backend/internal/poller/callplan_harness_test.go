@@ -142,6 +142,9 @@ const (
 	// classifier is concerned (documentation range, not RFC 1918).
 	planInternetTarget = "198.51.100.53"
 	planWAN            = "198.51.100.1"
+	// planISPTarget is the per-path target's address: pinged out of the
+	// router's WAN port (a source interface), which only the router can do.
+	planISPTarget = "203.0.113.53"
 )
 
 // planDevice is a fleet member at run time.
@@ -172,6 +175,8 @@ type callPlan struct {
 	loops   []*planLoop
 	// hour is how long the plan covers (the liveness dials are counted in it).
 	hour time.Duration
+	// hostProbe is the NMS host's prober in the hour: a fake, no socket.
+	hostProbe *planHostProber
 }
 
 func (h *callPlan) device(id string) *planDevice {
@@ -265,11 +270,16 @@ func newCallPlan(t *testing.T) *callPlan {
 		}
 	}
 
-	// One internet target and one client watch, both probing from the router
-	// (the only kind of device the API lets a probe be put on).
+	// Three probes: an internet target and a client watch that ping from the
+	// NMS host — their stored device stays the router, as a target moved to
+	// the host on deploy keeps its device — and a per-path target with a
+	// source interface, which only a device can send, on the router (the only
+	// kind of device the API lets a probe be put on). None says where it
+	// pings from: CreatePingTarget's default decides (host, host, device).
 	for _, target := range []*queries.PingTarget{
 		{ID: "internet", Kind: "internet", Label: "internet", Address: planInternetTarget, DeviceID: "rtr", Enabled: true},
 		{ID: "watch", Kind: "client", Label: "laptop", MACAddress: planWatchedMAC, DeviceID: "rtr", Enabled: true},
+		{ID: "isp", Kind: "internet", Label: "isp path", Address: planISPTarget, DeviceID: "rtr", SrcInterface: "ether1", Enabled: true},
 	} {
 		if err := queries.CreatePingTarget(h.db, target); err != nil {
 			t.Fatalf("call plan: ping target %s: %v", target.ID, err)
@@ -343,6 +353,10 @@ func (h *callPlan) wire() {
 	m.audit.self = func(*queries.Device, time.Time) []netip.Addr {
 		return []netip.Addr{netip.MustParseAddr(hygienetest.NMSAddress)}
 	}
+	// The host's ICMP prober: a fake that answers on the simulated clock —
+	// no socket, nothing leaves the test.
+	h.hostProbe = &planHostProber{now: now}
+	m.hostProbe = h.hostProbe
 	// What Start does first: every command and pooled dial is counted against
 	// its device (device_minutes.nms_*) — here on the simulated clock.
 	routeros.SetObserver(simObserver{rec: m.load, now: now})
@@ -371,6 +385,7 @@ func (h *callPlan) wire() {
 
 	connectivity := NewConnectivityPoller(h.db, h.pool, hub, defaultConnectivityInterval)
 	connectivity.UseWifiReadings(wifi)
+	connectivity.UseHostProber(m.hostProbe)
 
 	// What the Run methods do before their first wake-up.
 	m.portStats.startupRollup()

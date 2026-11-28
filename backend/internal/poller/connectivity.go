@@ -23,17 +23,22 @@ const defaultConnectivityInterval = 30 * time.Second
 // (count × 1s interval) stays well under the /ping command's deadline.
 const defaultConnectivityPingCount = 5
 
-// ConnectivityPoller runs periodic ICMP probes FROM RouterOS devices (/ping
-// over the API) against the configured ping_targets, persisting loss/RTT/jitter
-// time series and broadcasting each sample on the "connectivity.sample" topic.
+// ConnectivityPoller runs periodic ICMP probes against the configured
+// ping_targets — from the NMS host's own prober for a target whose
+// EffectiveProbeFrom is "host" (the plain internet targets and the client
+// watches), FROM RouterOS devices (/ping over the API) for the rest —
+// persisting loss/RTT/jitter time series and broadcasting each sample on the
+// "connectivity.sample" topic.
 //
 // Per cycle:
 //  1. Resolve each enabled target to (probing device, address). Internet
 //     targets carry both; client targets resolve their current IP from
-//     mac_lookup (cached back into ping_targets.address).
+//     mac_lookup (cached back into ping_targets.address). A host-sourced
+//     target needs no device (hostTask).
 //  2. Group probes by probing device and run the groups concurrently — the
 //     per-client mutex in routeros.RunCommand serializes same-device commands
-//     anyway, so targets within a group run sequentially.
+//     anyway, so targets within a group run sequentially — and the host's
+//     beside them (probeFromHost).
 //  3. If any client target is watched, snapshot wifi signal readings for those
 //     MACs from the CAPsMAN/wifi registration tables (client_signal_samples).
 //
@@ -59,6 +64,9 @@ type ConnectivityPoller struct {
 	// taken from. Both belong to the poll goroutine.
 	wifi     WifiReadings
 	signalAt map[string]time.Time
+
+	// host is the NMS host's prober (UseHostProber).
+	host HostProber
 }
 
 // WifiReadings is the wifi tracker as the connectivity poller sees it: the
@@ -212,8 +220,10 @@ func (cp *ConnectivityPoller) poll(ctx context.Context) {
 		return false
 	}
 
-	// Resolve every target to (probing device, address), grouping by device.
+	// Resolve every target to (probing device, address), grouping by device;
+	// a host-sourced one needs no device.
 	groups := make(map[string][]probeTask)
+	var hostTasks []probeTask
 	watchedMACs := make(map[string]bool)
 	for _, t := range targets {
 		select {
@@ -221,12 +231,19 @@ func (cp *ConnectivityPoller) poll(ctx context.Context) {
 			return
 		default:
 		}
+		// Every watch's signal is recorded, wherever it pings from.
+		if t.Kind == "client" && t.MACAddress != "" {
+			watchedMACs[strings.ToUpper(t.MACAddress)] = true
+		}
+		if t.EffectiveProbeFrom() == queries.ProbeFromHost {
+			if task, ok := cp.hostTask(t); ok {
+				hostTasks = append(hostTasks, task)
+			}
+			continue
+		}
 
 		switch t.Kind {
 		case "client":
-			if t.MACAddress != "" {
-				watchedMACs[strings.ToUpper(t.MACAddress)] = true
-			}
 			devID, addr, _, reason := queries.ResolveClientProbe(cp.db, &t)
 			if addr != "" && addr != t.Address {
 				// Cache the freshly-resolved IP for the UI.
@@ -304,27 +321,41 @@ func (cp *ConnectivityPoller) poll(ctx context.Context) {
 					continue
 				}
 				cp.persistAndPublish(&queries.PingSample{
-					TargetID: task.target.ID,
-					DeviceID: devID,
-					Address:  task.address,
-					Sent:     res.Sent,
-					Received: res.Received,
-					LossPct:  res.LossPct,
-					RTTMinMs: res.RTTMinMs,
-					RTTAvgMs: res.RTTAvgMs,
-					RTTMaxMs: res.RTTMaxMs,
-					JitterMs: res.JitterMs,
+					TargetID:  task.target.ID,
+					DeviceID:  devID,
+					Address:   task.address,
+					Sent:      res.Sent,
+					Received:  res.Received,
+					LossPct:   res.LossPct,
+					RTTMinMs:  res.RTTMinMs,
+					RTTAvgMs:  res.RTTAvgMs,
+					RTTMaxMs:  res.RTTMaxMs,
+					JitterMs:  res.JitterMs,
+					ProbeFrom: queries.ProbeFromDevice,
 				})
 				// Auto-capture the path during a dropoff: an internet target whose
 				// probe RAN (error=="") but lost >= threshold gets an async
 				// traceroute, so the lossy route is recorded while it's happening.
 				if task.target.Kind != "client" && lossThreshold > 0 && res.LossPct >= lossThreshold {
 					if dev, ok := deviceByID[devID]; ok {
-						cp.maybeAutoTraceroute(task.target, dev)
+						cp.maybeAutoTraceroute(ctx, task.target, dev)
 					}
 				}
 			}
 		}(devID, tasks)
+	}
+	// The host's targets, beside the devices'.
+	if len(hostTasks) > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("connectivity: panic probing from the host: %v", r)
+				}
+			}()
+			cp.probeFromHost(ctx, hostTasks, count, lossThreshold)
+		}()
 	}
 	wg.Wait()
 
@@ -336,12 +367,13 @@ func (cp *ConnectivityPoller) poll(ctx context.Context) {
 // error set, no RTTs. Keeps the series honest about gaps.
 func (cp *ConnectivityPoller) recordError(t queries.PingTarget, deviceID, address, reason string) {
 	cp.persistAndPublish(&queries.PingSample{
-		TargetID: t.ID,
-		DeviceID: deviceID,
-		Address:  address,
-		Sent:     0,
-		Received: 0,
-		Error:    reason,
+		TargetID:  t.ID,
+		DeviceID:  deviceID,
+		Address:   address,
+		Sent:      0,
+		Received:  0,
+		Error:     reason,
+		ProbeFrom: t.EffectiveProbeFrom(),
 	})
 }
 
@@ -363,11 +395,13 @@ func (cp *ConnectivityPoller) persistAndPublish(s *queries.PingSample) {
 // shared TryBeginRun guard additionally keeps it from overlapping an API
 // run-now traceroute for the same target.
 //
-// The trace runs on a dedicated DialOnce connection: a 20-hop run against an
+// The trace runs where the target pings from: a host-sourced target's from
+// the host (HostTracerouteRun; dev is unused), a device-sourced one's on a
+// dedicated DialOnce connection to dev — a 20-hop run against an
 // unresponsive path takes up to ~45s, and on the pooled session every other
-// poller's command would wait behind it — past its own deadline. dev
-// comes from the cycle's ListDevices snapshot, credentials already decrypted.
-func (cp *ConnectivityPoller) maybeAutoTraceroute(t queries.PingTarget, dev queries.Device) {
+// poller's command would wait behind it, past its own deadline. dev comes
+// from the cycle's ListDevices snapshot, credentials already decrypted.
+func (cp *ConnectivityPoller) maybeAutoTraceroute(ctx context.Context, t queries.PingTarget, dev queries.Device) {
 	cp.traceMu.Lock()
 	if last, ok := cp.traceLastRun[t.ID]; ok && time.Since(last) < autoTracerouteCooldown {
 		cp.traceMu.Unlock()
@@ -399,9 +433,15 @@ func (cp *ConnectivityPoller) maybeAutoTraceroute(t queries.PingTarget, dev quer
 			}
 		}()
 
-		run := &queries.TracerouteRun{TargetID: t.ID, Address: t.Address}
-		client, err := routeros.DialOnce(DialTarget(dev), dev.Username, dev.PasswordEnc)
-		if err != nil {
+		run := &queries.TracerouteRun{TargetID: t.ID, Address: t.Address, ProbeFrom: queries.ProbeFromDevice, DeviceID: dev.ID}
+		if t.EffectiveProbeFrom() == queries.ProbeFromHost {
+			tctx, cancel := context.WithTimeout(ctx, tracerouteTimeout)
+			run, _ = HostTracerouteRun(tctx, cp.host, t)
+			cancel()
+			if run == nil {
+				return // shutting down
+			}
+		} else if client, err := routeros.DialOnce(DialTarget(dev), dev.Username, dev.PasswordEnc); err != nil {
 			run.Error = err.Error()
 		} else {
 			hops, err := routeros.Traceroute(client, t.Address, t.SrcAddress, t.SrcInterface, tracerouteTimeout)
