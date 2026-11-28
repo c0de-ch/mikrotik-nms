@@ -47,7 +47,7 @@ import { toast } from "sonner";
 
 type TargetStatus = "ok" | "degraded" | "down" | "away" | "nodata";
 
-// away_since: the watched client is not on the network -> "away" (gray).
+// away_since: the watched client is away and silent -> "away" (gray).
 // Any other error != "" means the probe could not run -> "no data" (gray).
 // 100% loss -> down (red). Any loss or avg RTT above 150 ms -> degraded.
 function statusOf(s: PingSample | null | undefined): TargetStatus {
@@ -71,7 +71,7 @@ function StatusBadge({ sample }: { sample: PingSample | null }) {
       return (
         <Badge
           className="bg-muted text-muted-foreground"
-          title="No switch or access point has listed the client since then, so nothing is pinged."
+          title="No switch or access point has listed the client since then, and it does not answer."
         >
           away since {formatDateTime(sample!.away_since!)}
         </Badge>
@@ -668,7 +668,7 @@ export default function ConnectivityPage() {
 
   // Failed probes (error != "") chart as loss 100 / rtt null so outages are
   // visible in the loss chart instead of silently missing — but not a client
-  // that is away: nothing was pinged, so the chart has a gap. Each point says
+  // that is away: that is not packet loss, so the chart has a gap. Each point says
   // where it was taken from: a target moved to the host measures another
   // path from then on.
   const chartData = useMemo(
@@ -1955,8 +1955,8 @@ export default function ConnectivityPage() {
 
               {latestPing?.away_since ? (
                 <p className="text-xs text-muted-foreground">
-                  Away: not on the network since {formatDateTime(latestPing.away_since)}. Pings resume once a switch or
-                  access point lists the client again.
+                  Away: no switch or access point has listed the client since {formatDateTime(latestPing.away_since)}, and
+                  it does not answer pings.
                 </p>
               ) : (
                 latestPing?.error && (

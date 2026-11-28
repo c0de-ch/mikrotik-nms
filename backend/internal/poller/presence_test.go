@@ -8,7 +8,10 @@ import (
 
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/devclass"
+	"github.com/mikrotik-nms/backend/internal/icmpprobe"
+	"github.com/mikrotik-nms/backend/internal/pingstats"
 	"github.com/mikrotik-nms/backend/internal/routeros"
+	"github.com/mikrotik-nms/backend/internal/routeros/routerostest"
 )
 
 const (
@@ -157,52 +160,93 @@ func TestPresenceWaitsBeforeConcludingAbsence(t *testing.T) {
 	}
 }
 
-// A watch whose client left is not pinged — neither from the host nor from a
-// device — however fresh its cache row is: the sample says the client is away
-// and since when. It is pinged again once a table lists it.
-func TestAWatchOfAClientThatLeftIsNotPinged(t *testing.T) {
-	db, cp, host, router, _ := connectivityFixture(t)
+// While its client is away a watch still pings — a quiet host may well
+// answer, and that counts — but silence is "away", not loss. An address
+// another client has been listed at since is left alone.
+func TestAWatchOfAnAwayClient(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	left := now.Add(-3 * time.Hour)
-	arpRead(t, db, leftMAC, "192.0.2.101")
-	dumpBridge(t, db, "sw", left, leftMAC, otherMAC)
-	dumpBridge(t, db, "sw", now.Add(-time.Minute), otherMAC)
-	arpRead(t, db, leftMAC, "192.0.2.101")
-	mustTarget(t, db, queries.PingTarget{ID: "fromhost", Kind: "client", MACAddress: leftMAC})
-	mustTarget(t, db, queries.PingTarget{ID: "fromrouter", Kind: "client", MACAddress: leftMAC, DeviceID: "rtr", ProbeFrom: queries.ProbeFromDevice})
-
-	cp.poll(context.Background())
-
-	if pings, _ := host.calls(); len(pings) != 0 {
-		t.Errorf("the host prober was asked %+v for a client that left", pings)
+	setup := func(t *testing.T) (*sql.DB, *ConnectivityPoller, *fakeHostProber, *routerostest.Device) {
+		t.Helper()
+		db, cp, host, router, _ := connectivityFixture(t)
+		arpRead(t, db, leftMAC, "192.0.2.101")
+		dumpBridge(t, db, "sw", left, leftMAC, otherMAC)
+		dumpBridge(t, db, "sw", now.Add(-time.Minute), otherMAC)
+		arpRead(t, db, leftMAC, "192.0.2.101") // the leftover entry
+		mustTarget(t, db, queries.PingTarget{ID: "fromhost", Kind: "client", MACAddress: leftMAC})
+		mustTarget(t, db, queries.PingTarget{ID: "fromrouter", Kind: "client", MACAddress: leftMAC, DeviceID: "rtr", ProbeFrom: queries.ProbeFromDevice})
+		return db, cp, host, router
 	}
-	if cmds := router.Commands(); len(cmds) != 0 {
-		t.Errorf("the router was sent %v for a client that left", cmds)
+	silence := func(host *fakeHostProber, router *routerostest.Device) {
+		host.ping = func(_ context.Context, req icmpprobe.PingRequest) (icmpprobe.PingResult, error) {
+			return icmpprobe.PingResult{Result: pingstats.Summarize(req.Count, nil)}, nil
+		}
+		router.SetReply("/ping", map[string]string{"seq": "0", "status": "timeout", "sent": "1", "received": "0", "packet-loss": "100"})
 	}
-	for id, from := range map[string]string{"fromhost": queries.ProbeFromHost, "fromrouter": queries.ProbeFromDevice} {
-		s := samplesOf(t, db, id)
-		if len(s) != 1 || s[0].Error != ClientAwayError || s[0].AwaySince == nil || !s[0].AwaySince.Equal(left) ||
-			s[0].Sent != 0 || s[0].Address != "192.0.2.101" || s[0].ProbeFrom != from || s[0].DeviceID != "" {
-			t.Errorf("%s: samples %+v, want one away sample since %v", id, s, left)
+	pinged := func(t *testing.T, host *fakeHostProber, router *routerostest.Device, times int) {
+		t.Helper()
+		if pings, _ := host.calls(); len(pings) != times {
+			t.Errorf("the host prober was asked %+v, want %d pings", pings, times)
+		}
+		if cmds := router.Commands(); len(cmds) != times {
+			t.Errorf("the router was sent %v, want %d pings", cmds, times)
+		}
+	}
+	latest := func(t *testing.T, db *sql.DB) map[string]*queries.PingSample {
+		t.Helper()
+		l, err := queries.GetLatestPingSamples(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	wantAway := func(t *testing.T, db *sql.DB) {
+		t.Helper()
+		for id, from := range map[string]string{"fromhost": queries.ProbeFromHost, "fromrouter": queries.ProbeFromDevice} {
+			s := latest(t, db)[id]
+			if s == nil || s.Error != ClientAwayError || s.AwaySince == nil || !s.AwaySince.Equal(left) ||
+				s.Sent != 0 || s.LossPct != 0 || s.Address != "192.0.2.101" || s.ProbeFrom != from {
+				t.Errorf("%s: latest sample %+v, want away since %v", id, s, left)
+			}
+		}
+	}
+	wantProbe := func(t *testing.T, db *sql.DB, received bool) {
+		t.Helper()
+		for _, id := range []string{"fromhost", "fromrouter"} {
+			s := latest(t, db)[id]
+			if s == nil || s.AwaySince != nil || s.Error != "" || s.Sent == 0 || (s.Received > 0) != received {
+				t.Errorf("%s: latest sample %+v, want a probe, answered %v", id, s, received)
+			}
 		}
 	}
 
-	dumpBridge(t, db, "sw", now, leftMAC, otherMAC)
-	cp.poll(context.Background())
-
-	if pings, _ := host.calls(); len(pings) != 1 || pings[0].Target != "192.0.2.101" {
-		t.Errorf("the host prober was asked %+v once the client was back", pings)
-	}
-	if cmds := router.Commands(); len(cmds) != 1 || cmds[0] != "/ping" {
-		t.Errorf("the router was sent %v once the client was back", cmds)
-	}
-	latest, err := queries.GetLatestPingSamples(db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, id := range []string{"fromhost", "fromrouter"} {
-		if s := latest[id]; s == nil || s.AwaySince != nil || s.Error != "" {
-			t.Errorf("%s: latest sample %+v, want a probe again", id, s)
-		}
-	}
+	t.Run("silence is away, not loss", func(t *testing.T) {
+		db, cp, host, router := setup(t)
+		silence(host, router)
+		cp.poll(context.Background())
+		pinged(t, host, router, 1)
+		wantAway(t, db)
+	})
+	t.Run("an answer counts: the client was only quiet", func(t *testing.T) {
+		db, cp, host, router := setup(t)
+		cp.poll(context.Background())
+		pinged(t, host, router, 1)
+		wantProbe(t, db, true)
+	})
+	t.Run("silence of a client that is not away is loss", func(t *testing.T) {
+		db, cp, host, router := setup(t)
+		silence(host, router)
+		dumpBridge(t, db, "sw", now, leftMAC, otherMAC)
+		cp.poll(context.Background())
+		pinged(t, host, router, 1)
+		wantProbe(t, db, false)
+	})
+	t.Run("an address another client has now is not pinged", func(t *testing.T) {
+		db, cp, host, router := setup(t)
+		arpRead(t, db, routedMAC, "192.0.2.101")
+		dumpBridge(t, db, "sw", now, routedMAC, otherMAC)
+		cp.poll(context.Background())
+		pinged(t, host, router, 0)
+		wantAway(t, db)
+	})
 }

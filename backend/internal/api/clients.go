@@ -24,9 +24,9 @@ type networkClient struct {
 	DeviceName string `json:"device_name"`
 	// Freshness: Active is false once the cache entry hasn't been refreshed
 	// within the inactivity window (a reservation on a now-disabled DHCP
-	// server, say) or the client is away (poller.Presence). LastSeen is the
-	// last refresh, for an away client when it was last on the network
-	// (RFC3339).
+	// server, say) or no bridge table or registration has listed the client
+	// for clientGoneAfter. LastSeen is the last refresh, for a client gone
+	// that way when it was last listed (RFC3339).
 	Active   bool   `json:"active"`
 	LastSeen string `json:"last_seen,omitempty"`
 	// Wifi-specific fields
@@ -140,6 +140,12 @@ func (s *Server) handleRefreshClients(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// clientGoneAfter is how long a client must have gone unlisted by every
+// bridge table and wifi registration before the list calls an away client
+// (poller.Presence) inactive. Far longer than a watch waits: the list cannot
+// ask the client, and a quiet host can go unlisted for hours.
+const clientGoneAfter = 24 * time.Hour
+
 // handleListClients serves the client list from the cache (mac_lookup) the
 // scheduled pollers keep — no device is contacted — with the age of its
 // newest entry and the state of the on-demand refresh. It answers both
@@ -170,7 +176,7 @@ func (s *Server) handleListClients(w http.ResponseWriter, r *http.Request) {
 		lastSeen := e.UpdatedAt
 		// An ARP entry or lease of a client that left keeps refreshing its
 		// row: such a client was last seen when it was last on the network.
-		if since, away := presence.Away(&e); away {
+		if since, away := presence.Away(&e); away && now.Sub(since) > clientGoneAfter {
 			isActive, lastSeen = false, since
 		}
 		if isActive {

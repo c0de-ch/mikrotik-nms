@@ -1085,7 +1085,7 @@ Channel/routerboard responses summarize per-device outcomes, e.g.
 
 | Method | Path | Role | Description |
 |---|---|---|---|
-| GET | `/clients` | any | The client list from the cache (`mac_lookup`) the scheduled pollers keep: deduped by MAC, DNS-enriched. Each carries `active` and `last_seen`; a client that has left the network (see **A client that is away**, under Connectivity) is `active: false` with `last_seen` when it was last on it, although ARP entries may still name it. **No device is contacted.** (This endpoint used to scan the whole fleet on every call; its `limit` and `timeout` parameters are ignored now.) |
+| GET | `/clients` | any | The client list from the cache (`mac_lookup`) the scheduled pollers keep: deduped by MAC, DNS-enriched. Each carries `active` and `last_seen`; a client no bridge table or wifi registration has listed for over 24 h (see **A client that is away**, under Connectivity) is `active: false` with `last_seen` when it was last listed, although ARP entries may still name it. **No device is contacted.** (This endpoint used to scan the whole fleet on every call; its `limit` and `timeout` parameters are ignored now.) |
 | GET | `/clients/cached` | any | The same response as `/clients`. |
 | POST | `/clients/refresh` | any | Start an on-demand refresh of the cache: the ARP, DHCP-lease and wifi-registration reads the pollers make anyway, pulled forward once. Rate-limited **fleet-wide to one per 5 minutes**, one at a time. Answers at once: `202 {refresh}`; `409 {error, refresh}` while one is running; `429 {error, refresh}` with a `Retry-After` header inside the interval; `503` with `MIKROTIK_NMS_POLLERS=off`. Poll the list until `refresh.running` is false. |
 | GET | `/debug/wifi` | any | Raw WiFi/CAPsMAN registration-table rows for one device. **Requires** query `device_id`. |
@@ -1157,15 +1157,21 @@ run-slot cap of a device's (`409`), and `400` for a client watch.
 its `device_id`.
 
 **A client that is away.** ARP entries and DHCP leases outlive a client that
-left, so a client is judged by the bridge tables and wifi registrations, which
-list only what is there. It is away when one of them once listed it, none has
-for longer than `client_inactive_after_seconds` (or its default; never less
-than three bridge-table reads of the device that listed it last), and that
-device is still being read. A client none ever listed (behind a routed link) is
-never away. A watch of an away client is not pinged: its sample has `sent: 0`,
-`error: "client is not on the network"` and `away_since` (when the client was
-last seen; absent on every other sample), and run-now answers
-`409 cannot probe client: …`. Pings resume once a table lists it again.
+left, so presence is judged by the bridge tables and wifi registrations, which
+list only what is there — though not all of it: a switch forgets a MAC after
+minutes of silence, so a quiet host can go unlisted for hours. A client is away
+when one of them once listed it, none has for longer than
+`client_inactive_after_seconds` (or its default; never less than three
+bridge-table reads of the device that listed it last), and that device is still
+being read. A client none ever listed (behind a routed link) is never away.
+
+A watch of an away client is **still pinged**: an answer is a sample like any
+other, and silence is an away sample — `sent: 0`,
+`error: "client is not on the network"`, `away_since` (when the client was last
+listed; absent on every other sample) — instead of loss. If another client has
+since been listed at its address it is not pinged at all (the same away sample;
+run-now answers `409`). The client list waits 24 h before it calls an away
+client inactive, since it asks the client nothing.
 
 **`GET /connectivity/prober`** → `{status, ipv4, ipv6, detail, gid,
 ping_group_range, probe_cidrs, checked_at}`; `status` is `ok`,

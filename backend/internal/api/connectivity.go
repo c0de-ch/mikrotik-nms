@@ -358,21 +358,21 @@ func (s *Server) connectivityPingCount() int {
 	return count
 }
 
-// clientAway reports whether t is a watch whose client has left the network,
-// and when it was last on it.
-func (s *Server) clientAway(t *queries.PingTarget) (since time.Time, away bool) {
+// watchAbsence is the absence a run-now of t goes by: none unless t is a
+// watch whose client is away (poller.Presence).
+func (s *Server) watchAbsence(t *queries.PingTarget) poller.Absence {
 	if t.Kind != "client" {
-		return time.Time{}, false
+		return poller.Absence{}
 	}
 	lookup, err := queries.GetMACLookup(s.db, t.MACAddress)
 	if err != nil {
-		return time.Time{}, false // the resolver says why
+		return poller.Absence{} // the resolver says why
 	}
 	presence, err := poller.LoadPresence(s.db, s.cadenceSource(), time.Now())
 	if err != nil {
 		log.Printf("connectivity: client presence: %v", err)
 	}
-	return presence.Away(lookup)
+	return presence.WatchAbsence(s.db, lookup)
 }
 
 // handleRunPingTarget runs one probe synchronously, persists + broadcasts the
@@ -393,14 +393,15 @@ func (s *Server) handleRunPingTarget(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to get ping target")
 		return
 	}
-	// A client that left is not pinged, from anywhere (poller.Presence).
-	if since, away := s.clientAway(t); away {
+	// An away client's address is pinged only while it is still its own.
+	absence := s.watchAbsence(t)
+	if absence.Reused {
 		writeError(w, http.StatusConflict, "cannot probe client: "+poller.ClientAwayError+
-			", last seen "+since.UTC().Format("2006-01-02 15:04 UTC"))
+			" (last seen "+absence.Since.UTC().Format("2006-01-02 15:04 UTC")+") and another client has its address now")
 		return
 	}
 	if t.EffectiveProbeFrom() == queries.ProbeFromHost {
-		s.runHostPing(w, r, t)
+		s.runHostPing(w, r, t, absence)
 		return
 	}
 
@@ -470,6 +471,7 @@ func (s *Server) handleRunPingTarget(w http.ResponseWriter, r *http.Request) {
 		sample.RTTMaxMs = res.RTTMaxMs
 		sample.JitterMs = res.JitterMs
 	}
+	absence.Mark(sample)
 
 	if err := queries.InsertPingSample(s.db, sample); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to save ping sample")

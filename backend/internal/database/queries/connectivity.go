@@ -99,9 +99,9 @@ type PingSample struct {
 	Error      string    `json:"error"`
 	RecordedAt time.Time `json:"recorded_at"`
 	ProbeFrom  string    `json:"probe_from"`
-	// AwaySince marks a watch's sample taken while its client was away:
-	// nothing was pinged, and this is when the client was last on the
-	// network. nil for every probe sample.
+	// AwaySince marks a watch's sample that is not a measurement because its
+	// client was away — it did not answer, or another client has its address:
+	// when it was last on the network. nil for every probe sample.
 	AwaySince *time.Time `json:"away_since,omitempty"`
 }
 

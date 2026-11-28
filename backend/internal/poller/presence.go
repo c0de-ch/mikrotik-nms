@@ -2,6 +2,7 @@ package poller
 
 import (
 	"database/sql"
+	"log"
 	"strconv"
 	"strings"
 	"time"
@@ -13,10 +14,17 @@ import (
 // Client presence. ARP entries and DHCP leases outlive a client that left —
 // RouterOS keeps them for days — and every read of one refreshes the
 // client's cache row, so the row's age says nothing about whether the client
-// is there. A bridge table or a wifi registration lists only what is there.
+// is there. A bridge table or a wifi registration lists only what is there,
+// but not all of it: a switch forgets a MAC after minutes of silence, and a
+// host that is quiet towards the network (a VM that talks to its neighbours
+// on the same hypervisor, a sleeping sensor) can go unlisted for hours.
+//
 // So a client those once listed, and have not for longer than the inactive
-// time, is away, whatever else still names it: the Clients page reports it
-// inactive and a watch stops pinging the address it left behind.
+// time, is away — a reason to read silence as absence, never proof that it
+// is gone. A watch still pings it: an answer counts, silence is "away" rather
+// than loss, and only an address another client has since been listed at is
+// left alone. The Clients page, which asks the client nothing, waits far
+// longer before it calls the client inactive.
 
 // defaultClientInactiveAfter is the least time a cached client may go
 // without being re-seen before it is reported inactive, when the admin
@@ -120,3 +128,49 @@ func (p *Presence) Away(m *queries.MACLookup) (since time.Time, away bool) {
 	}
 	return m.L2SeenAt, true
 }
+
+// Absence is what a watch goes by while its client is away.
+type Absence struct {
+	Since time.Time // when the client was last on the network; zero = it is not away
+	// Reused: another client has been listed at the address since, so it is
+	// not this client's to ping.
+	Reused  bool
+	Address string // the client's cached address
+}
+
+// WatchAbsence judges a watch's client, cached as m.
+func (p *Presence) WatchAbsence(db *sql.DB, m *queries.MACLookup) Absence {
+	since, away := p.Away(m)
+	if !away {
+		return Absence{}
+	}
+	reused := false
+	if m.IPAddress != "" {
+		var err error
+		if reused, err = queries.AddressListedSince(db, m.IPAddress, m.MACAddress, since); err != nil {
+			log.Printf("presence: who has the address: %v", err)
+		}
+	}
+	return Absence{Since: since, Reused: reused, Address: m.IPAddress}
+}
+
+// Away reports whether the client is away.
+func (a Absence) Away() bool { return !a.Since.IsZero() }
+
+// Mark turns the sample of an away client's unanswered probe into an away
+// sample: the client is not there, which is not packet loss. A probe that was
+// answered, or could not run, is left as it is, and so is every sample of a
+// client that is not away.
+func (a Absence) Mark(s *queries.PingSample) {
+	if !a.Away() || s.Error != "" || s.Received > 0 {
+		return
+	}
+	s.Sent, s.LossPct = 0, 0
+	s.RTTMinMs, s.RTTAvgMs, s.RTTMaxMs, s.JitterMs = nil, nil, nil, nil
+	since := a.Since
+	s.Error, s.AwaySince = ClientAwayError, &since
+}
+
+// ClientAwayError is the error of a watch's sample taken while its client was
+// away (its AwaySince says since when).
+const ClientAwayError = "client is not on the network"

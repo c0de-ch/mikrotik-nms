@@ -9,8 +9,8 @@
 ALTER TABLE mac_lookup ADD COLUMN l2_seen_at DATETIME;
 ALTER TABLE mac_lookup ADD COLUMN l2_seen_by TEXT;
 
--- A watch's sample taken while its client was away: nothing was pinged, and
--- this is when the client was last on the network. NULL = a probe sample.
+-- A watch's sample that is not a measurement because its client was away:
+-- when the client was last on the network. NULL = a probe sample.
 ALTER TABLE ping_samples ADD COLUMN away_since DATETIME;
 
 -- The bridge tables still stored say when a client that has already left was

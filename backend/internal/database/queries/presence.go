@@ -36,3 +36,14 @@ func MarkSeenRegistered(db *sql.DB, deviceID string, macs []string, seenAt time.
 		 WHERE mac_address IN (?`+strings.Repeat(`, ?`, len(macs)-1)+`)`, args...)
 	return err
 }
+
+// AddressListedSince reports whether a client other than mac, cached at the
+// address ip, was listed by a bridge table or a wifi registration after
+// since: the address has moved on to it.
+func AddressListedSince(db *sql.DB, ip, mac string, since time.Time) (bool, error) {
+	var listed bool
+	err := db.QueryRow(
+		`SELECT EXISTS(SELECT 1 FROM mac_lookup WHERE ip_address = ? AND mac_address <> ? AND l2_seen_at > ?)`,
+		ip, strings.ToUpper(mac), sqlTime(since)).Scan(&listed)
+	return listed, err
+}

@@ -83,7 +83,7 @@ func (s *Server) handleProberState(w http.ResponseWriter, r *http.Request) {
 // 403, storing nothing; every other outcome — a host that may not ping, a
 // name that does not resolve, no route — is the sample's error, answered
 // 200 like a device's trap.
-func (s *Server) runHostPing(w http.ResponseWriter, r *http.Request, t *queries.PingTarget) {
+func (s *Server) runHostPing(w http.ResponseWriter, r *http.Request, t *queries.PingTarget, absence poller.Absence) {
 	address := t.Address
 	if t.Kind == "client" {
 		addr, _, reason := queries.ResolveClientAddress(s.db, t)
@@ -106,6 +106,7 @@ func (s *Server) runHostPing(w http.ResponseWriter, r *http.Request, t *queries.
 	if writeProbePolicyError(w, err) || sample == nil {
 		return // refused, or the client went away
 	}
+	absence.Mark(sample)
 	if err := queries.InsertPingSample(s.db, sample); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to save ping sample")
 		return

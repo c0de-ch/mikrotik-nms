@@ -2041,8 +2041,8 @@ export interface PingSample {
   // Where it was taken from; "" = recorded before host pings existed (the
   // device in device_id).
   probe_from: ProbeFrom | "";
-  // Set when a watch's client was away: nothing was pinged; when it was last
-  // on the network.
+  // Set when a watch's client was away and did not answer (or another client
+  // has its address): when it was last on the network. Not a measurement.
   away_since?: string;
 }
 

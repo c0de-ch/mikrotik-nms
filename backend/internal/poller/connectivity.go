@@ -196,6 +196,7 @@ func (cp *ConnectivityPoller) safePoll(ctx context.Context) {
 type probeTask struct {
 	target  queries.PingTarget
 	address string
+	absence Absence // a watch's, while its client is away
 }
 
 func (cp *ConnectivityPoller) poll(ctx context.Context) {
@@ -244,13 +245,16 @@ func (cp *ConnectivityPoller) poll(ctx context.Context) {
 		if t.Kind == "client" && t.MACAddress != "" {
 			watchedMACs[strings.ToUpper(t.MACAddress)] = true
 		}
-		// A client that left is not pinged: the address it left behind is
-		// nobody's, or another machine's.
-		if cp.recordAway(t, presence) {
+		// A watch of an away client still pings, unless the address it left
+		// behind is another client's by now.
+		absence := cp.watchAbsence(t, presence)
+		if absence.Reused {
+			cp.recordReused(t, absence)
 			continue
 		}
 		if t.EffectiveProbeFrom() == queries.ProbeFromHost {
 			if task, ok := cp.hostTask(t); ok {
+				task.absence = absence
 				hostTasks = append(hostTasks, task)
 			}
 			continue
@@ -270,7 +274,7 @@ func (cp *ConnectivityPoller) poll(ctx context.Context) {
 				cp.recordError(t, devID, addr, reason)
 				continue
 			}
-			groups[devID] = append(groups[devID], probeTask{target: t, address: addr})
+			groups[devID] = append(groups[devID], probeTask{target: t, address: addr, absence: absence})
 
 		default: // "internet"
 			if t.DeviceID == "" {
@@ -334,7 +338,7 @@ func (cp *ConnectivityPoller) poll(ctx context.Context) {
 					cp.recordError(task.target, devID, task.address, err.Error())
 					continue
 				}
-				cp.persistAndPublish(&queries.PingSample{
+				sample := &queries.PingSample{
 					TargetID:  task.target.ID,
 					DeviceID:  devID,
 					Address:   task.address,
@@ -346,7 +350,9 @@ func (cp *ConnectivityPoller) poll(ctx context.Context) {
 					RTTMaxMs:  res.RTTMaxMs,
 					JitterMs:  res.JitterMs,
 					ProbeFrom: queries.ProbeFromDevice,
-				})
+				}
+				task.absence.Mark(sample)
+				cp.persistAndPublish(sample)
 				// Auto-capture the path during a dropoff: an internet target whose
 				// probe RAN (error=="") but lost >= threshold gets an async
 				// traceroute, so the lossy route is recorded while it's happening.
@@ -393,33 +399,31 @@ func (cp *ConnectivityPoller) presence(targets []queries.PingTarget, now time.Ti
 	return nil
 }
 
-// recordAway records an away watch's sample — no ping was sent — and reports
-// whether t is one.
-func (cp *ConnectivityPoller) recordAway(t queries.PingTarget, presence *Presence) bool {
+// watchAbsence is the absence t's probe goes by: none for an internet target
+// or a client the cache does not know (the resolver records why).
+func (cp *ConnectivityPoller) watchAbsence(t queries.PingTarget, presence *Presence) Absence {
 	if t.Kind != "client" {
-		return false
+		return Absence{}
 	}
 	lookup, err := queries.GetMACLookup(cp.db, t.MACAddress)
 	if err != nil {
-		return false // the resolver records why
+		return Absence{}
 	}
-	since, away := presence.Away(lookup)
-	if !away {
-		return false
-	}
+	return presence.WatchAbsence(cp.db, lookup)
+}
+
+// recordReused records the away sample of a watch whose address is another
+// client's now: nothing was pinged.
+func (cp *ConnectivityPoller) recordReused(t queries.PingTarget, absence Absence) {
+	since := absence.Since
 	cp.persistAndPublish(&queries.PingSample{
 		TargetID:  t.ID,
-		Address:   lookup.IPAddress,
+		Address:   absence.Address,
 		Error:     ClientAwayError,
 		ProbeFrom: t.EffectiveProbeFrom(),
 		AwaySince: &since,
 	})
-	return true
 }
-
-// ClientAwayError is the error of a watch's sample taken while its client was
-// away (its AwaySince says since when).
-const ClientAwayError = "client is not on the network"
 
 // recordError persists (and broadcasts) a probe-couldn't-run sample: sent=0,
 // error set, no RTTs. Keeps the series honest about gaps.
