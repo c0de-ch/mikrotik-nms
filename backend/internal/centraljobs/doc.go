@@ -19,5 +19,5 @@
 // job's error.
 //
 // The package reaches no device and no network: internal/fences pins what it
-// imports.
+// imports and what those packages link.
 package centraljobs
