@@ -81,6 +81,13 @@ type Manager struct {
 	jobs      *centraljobs.Scheduler
 	rollup    *centraljobs.PortRollup
 	lastGraph [2]int
+	// tickDevices is the device list of the topology tick that is
+	// triggering the topology pass, which judges the gateway attachment on
+	// it as it did when it ran inline at the end of the tick. Set and read
+	// only on the topology loop's goroutine, for the length of that Trigger;
+	// nil: the pass lists the devices itself (the scheduler's timed runs,
+	// polling off).
+	tickDevices *[]queries.Device
 	// Test seams, all optional: runner is the topology loop's device link
 	// (nil = no pooled connection; the pool when unset), now the clock of
 	// the per-device loops, infoRefresh the info refresh the info loop runs.
@@ -672,19 +679,27 @@ func (m *Manager) pollTopology(ctx context.Context) {
 	m.lastBuild = now
 
 	// The topology pass reads only the database: it is a central job, which
-	// this loop runs right after the reads it follows.
+	// this loop runs right after the reads it follows, on this tick's devices.
+	m.tickDevices = &devices
 	_ = m.jobs.Trigger(centraljobs.JobTopology, now)
+	m.tickDevices = nil
 }
 
 // topologyPass is the central topology job: the gateway attachment, IP
 // auto-follow's proposals and the link-graph rebuild, then the graph on
 // topology.update. It reads no device. The topology loop triggers it right
-// after its reads, once per MIKROTIK_NMS_TOPOLOGY_INTERVAL; with polling off
-// the scheduler runs it that often.
+// after its reads, once per MIKROTIK_NMS_TOPOLOGY_INTERVAL, and hands it the
+// tick's device list; with polling off the scheduler runs it that often (at
+// most once per tick), on the devices it lists.
 func (m *Manager) topologyPass(ctx context.Context, now time.Time) error {
-	devices, err := queries.ListDevices(m.db)
-	if err != nil {
-		return fmt.Errorf("list devices: %w", err)
+	var devices []queries.Device
+	if m.tickDevices != nil {
+		devices = *m.tickDevices
+	} else {
+		var err error
+		if devices, err = queries.ListDevices(m.db); err != nil {
+			return fmt.Errorf("list devices: %w", err)
+		}
 	}
 
 	// Gateway MACs (from the uplink rows) to look up in the devices' bridge

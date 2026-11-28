@@ -26,7 +26,8 @@ const (
 // each runs exactly where it ran before it moved, and the counters loop
 // waits for the rollup's catch-up before its first cycle, as it did when the
 // catch-up was its own; with polling off the scheduler runs both on its own
-// clock. Retention is on the scheduler's clock either way.
+// clock, the topology pass no more often than the topology loop's tick would.
+// Retention is on the scheduler's clock either way.
 func (m *Manager) wireCentralJobs() {
 	driven := m.cfg.PollersEnabled()
 
@@ -52,10 +53,13 @@ func (m *Manager) wireCentralJobs() {
 		Every: func(time.Time) time.Duration { return retention },
 	})
 	m.jobs.Add(centraljobs.Job{
-		Name:   centraljobs.JobTopology,
-		Run:    m.topologyPass,
-		First:  topologyFirstRun,
-		Every:  func(now time.Time) time.Duration { return m.floorOf(devclass.TierNeighbors, now) },
+		Name:  centraljobs.JobTopology,
+		Run:   m.topologyPass,
+		First: topologyFirstRun,
+		// The topology floor (MIKROTIK_NMS_TOPOLOGY_INTERVAL counts as set,
+		// unclamped), but never below the tick that bounds the topology loop
+		// with polling on.
+		Every:  func(now time.Time) time.Duration { return max(m.floorOf(devclass.TierNeighbors, now), pollerTick) },
 		Driven: driven,
 	})
 
