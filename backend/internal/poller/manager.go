@@ -3,6 +3,7 @@ package poller
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"log"
 	"runtime/debug"
 	"strconv"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/mikrotik-nms/backend/internal/alerts"
+	"github.com/mikrotik-nms/backend/internal/centraljobs"
 	"github.com/mikrotik-nms/backend/internal/config"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/devclass"
@@ -80,6 +82,20 @@ type Manager struct {
 	infoBusy sync.Map
 	// lastBuild is when the topology loop last rebuilt the link graph.
 	lastBuild time.Time
+	// jobs runs what needs no device or UDP I/O — the hourly rollup
+	// (rollup), retention, the topology pass — on every instance, polling or
+	// not (wireCentralJobs); lastGraph is the node and edge count the
+	// topology pass last logged.
+	jobs      *centraljobs.Scheduler
+	rollup    *centraljobs.PortRollup
+	lastGraph [2]int
+	// tickDevices is the device list of the topology tick that is
+	// triggering the topology pass, which judges the gateway attachment on
+	// it as it did when it ran inline at the end of the tick. Set and read
+	// only on the topology loop's goroutine, for the length of that Trigger;
+	// nil: the pass lists the devices itself (the scheduler's timed runs,
+	// polling off).
+	tickDevices *[]queries.Device
 	// Test seams, all optional: runner is the topology loop's device link
 	// (nil = no pooled connection; the pool when unset), now the clock of
 	// the per-device loops, infoRefresh the info refresh the info loop runs.
@@ -161,6 +177,9 @@ func NewManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cfg *config.Config
 	m.load = NewLoadRecorder(db)
 	m.load.SetLivenessSpan(3 * cfg.HealthInterval)
 	m.portStats.UseCoverageSink(m.load)
+	// The jobs that need no device: built here so the harness and the tests
+	// step the very scheduler Start runs.
+	m.wireCentralJobs()
 	m.cpu = NewCPUSampler(db, pool, hub, m.load, m.portStats)
 	m.cpu.UseCadence(m.cadence)
 	// The hygiene audit and the diagnose pass: they read the device's CPU
@@ -220,20 +239,20 @@ func (m *Manager) ClientRefresh() *ClientRefresher {
 	return m.clients
 }
 
-// Start launches the background loops. Database-only jobs — retention and
-// the port-stats hourly rollup — run on every instance; everything that
-// reaches a device or binds UDP runs only with MIKROTIK_NMS_POLLERS=local, so
-// an instance started against a copy of the production database still shows
-// and maintains its history without contacting a single device.
+// Start launches the background loops. The central jobs — the hourly
+// rollups, retention, the topology pass — run on every instance; everything
+// that reaches a device or binds UDP runs only with MIKROTIK_NMS_POLLERS=local,
+// so an instance started against a copy of the production database, or one
+// whose devices are polled elsewhere, still shows and maintains its history
+// without contacting a single device.
 func (m *Manager) Start() {
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
 
-	go m.retentionLoop(ctx)
+	go m.jobs.Run(ctx)
 
 	if !m.cfg.PollersEnabled() {
-		m.portStats.startupRollup()
-		log.Println("poller: device polling is off (MIKROTIK_NMS_POLLERS=off) — only database maintenance runs")
+		log.Println("poller: device polling is off (MIKROTIK_NMS_POLLERS=off) — only the central jobs run: rollups, retention, the topology pass")
 		return
 	}
 
@@ -623,8 +642,8 @@ func (m *Manager) safePollTopology(ctx context.Context) {
 // pollTopology is one tick of the topology loop: the neighbor (Tier 3d) and
 // default-route (Tier 3e) reads of every device for which they are due, then
 // — once per MIKROTIK_NMS_TOPOLOGY_INTERVAL, the loop's former cadence — the
-// gateway attachment, IP auto-follow and the link-graph rebuild, which read
-// only the database.
+// central topology pass (topologyPass: the gateway attachment, IP
+// auto-follow and the link-graph rebuild), which reads only the database.
 func (m *Manager) pollTopology(ctx context.Context) {
 	devices, err := queries.ListDevices(m.db)
 	if err != nil {
@@ -679,6 +698,30 @@ func (m *Manager) pollTopology(ctx context.Context) {
 	}
 	m.lastBuild = now
 
+	// The topology pass reads only the database: it is a central job, which
+	// this loop runs right after the reads it follows, on this tick's devices.
+	m.tickDevices = &devices
+	_ = m.jobs.Trigger(centraljobs.JobTopology, now)
+	m.tickDevices = nil
+}
+
+// topologyPass is the central topology job: the gateway attachment, IP
+// auto-follow's proposals and the link-graph rebuild, then the graph on
+// topology.update. It reads no device. The topology loop triggers it right
+// after its reads, once per MIKROTIK_NMS_TOPOLOGY_INTERVAL, and hands it the
+// tick's device list; with polling off the scheduler runs it that often (at
+// most once per tick), on the devices it lists.
+func (m *Manager) topologyPass(ctx context.Context, now time.Time) error {
+	var devices []queries.Device
+	if m.tickDevices != nil {
+		devices = *m.tickDevices
+	} else {
+		var err error
+		if devices, err = queries.ListDevices(m.db); err != nil {
+			return fmt.Errorf("list devices: %w", err)
+		}
+	}
+
 	// Gateway MACs (from the uplink rows) to look up in the devices' bridge
 	// FDBs — locates the switch+port a gateway is physically attached to
 	// instead of guessing.
@@ -693,14 +736,15 @@ func (m *Manager) pollTopology(ctx context.Context) {
 	// own neighbor cadence (egress rows by its route cadence).
 	graph, err := NewTopologyBuilder(m.db, m.cadence).Build()
 	if err != nil {
-		log.Printf("poller topology: build graph: %v", err)
-		return
+		return fmt.Errorf("build graph: %w", err)
 	}
 
 	m.hub.Publish("topology.update", graph)
-	if polled > 0 {
-		log.Printf("poller: topology discovery complete — %d nodes, %d edges", len(graph.Nodes), len(graph.Edges))
+	if n := [2]int{len(graph.Nodes), len(graph.Edges)}; n != m.lastGraph {
+		m.lastGraph = n
+		log.Printf("poller: topology — %d nodes, %d edges", n[0], n[1])
 	}
+	return nil
 }
 
 // collectNeighbors upserts the device's /ip/neighbor rows (Tier 3d).
@@ -1000,102 +1044,96 @@ func (m *Manager) safeCheckFirmware(ctx context.Context) {
 	}
 }
 
-func (m *Manager) retentionLoop(ctx context.Context) {
-	ticker := time.NewTicker(m.cfg.RetentionInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			// Read every cycle: the retention_days setting, or the env
-			// variable when one is set.
-			days := RetentionDays(m.db, m.cfg)
-			cutoff := time.Now().AddDate(0, 0, -days)
-			if n, err := queries.DeleteOldTrafficSamples(m.db, cutoff); err != nil {
-				log.Printf("poller retention: traffic: %v", err)
-			} else if n > 0 {
-				log.Printf("poller retention: deleted %d old traffic samples", n)
-			}
-
-			m.sweepNeighbors(time.Now())
-
-			wifiCutoff := time.Now().AddDate(0, 0, -days)
-			if n, err := queries.DeleteOldWifiHistory(m.db, wifiCutoff); err != nil {
-				log.Printf("poller retention: wifi history: %v", err)
-			} else if n > 0 {
-				log.Printf("poller retention: deleted %d old wifi history entries", n)
-			}
-
-			if n, err := queries.DeleteOldClientHistory(m.db, wifiCutoff); err != nil {
-				log.Printf("poller retention: client history: %v", err)
-			} else if n > 0 {
-				log.Printf("poller retention: deleted %d old client history entries", n)
-			}
-
-			if n, err := queries.DeleteOldLoopEvents(m.db, wifiCutoff); err != nil {
-				log.Printf("poller retention: loop events: %v", err)
-			} else if n > 0 {
-				log.Printf("poller retention: deleted %d old loop events", n)
-			}
-
-			if n, err := queries.DeleteOldPingSamples(m.db, wifiCutoff); err != nil {
-				log.Printf("poller retention: ping samples: %v", err)
-			} else if n > 0 {
-				log.Printf("poller retention: deleted %d old ping samples", n)
-			}
-
-			if n, err := queries.DeleteOldClientSignalSamples(m.db, wifiCutoff); err != nil {
-				log.Printf("poller retention: client signal samples: %v", err)
-			} else if n > 0 {
-				log.Printf("poller retention: deleted %d old client signal samples", n)
-			}
-
-			// Speed samples (~4 rows/day) and traceroute runs are sparse series
-			// and the UI offers a 30d trend, so keep them at least 90 days
-			// regardless of the general retention setting.
-			speedDays := days
-			if speedDays < 90 {
-				speedDays = 90
-			}
-			speedCutoff := time.Now().AddDate(0, 0, -speedDays)
-			if n, err := queries.DeleteOldSpeedSamples(m.db, speedCutoff); err != nil {
-				log.Printf("poller retention: speed samples: %v", err)
-			} else if n > 0 {
-				log.Printf("poller retention: deleted %d old speed samples", n)
-			}
-
-			if n, err := queries.DeleteOldTracerouteRuns(m.db, speedCutoff); err != nil {
-				log.Printf("poller retention: traceroute runs: %v", err)
-			} else if n > 0 {
-				log.Printf("poller retention: deleted %d old traceroute runs", n)
-			}
-
-			if n, err := queries.DeleteStaleMACLookups(m.db, wifiCutoff); err != nil {
-				log.Printf("poller retention: mac lookup: %v", err)
-			} else if n > 0 {
-				log.Printf("poller retention: deleted %d stale mac-lookup entries", n)
-			}
-
-			// Backstop the request-reset handler's lazy cleanup: sweep reset
-			// tokens whose expiry passed over 24h ago.
-			resetCutoff := time.Now().Add(-24 * time.Hour)
-			if n, err := queries.DeleteExpiredResetTokens(m.db, resetCutoff); err != nil {
-				log.Printf("poller retention: reset tokens: %v", err)
-			} else if n > 0 {
-				log.Printf("poller retention: deleted %d expired reset tokens", n)
-			}
-
-			sweepPortStats(m.db, time.Now())
-			sweepDeviceLoad(m.db, time.Now())
-			sweepAudit(m.db, time.Now())
-
-			flow.Sweep(m.db, time.Now())
-
-			m.reclaimSpace()
-		}
+// retentionPass is the central retention job: every
+// MIKROTIK_NMS_RETENTION_INTERVAL on every instance, polling or not. Every
+// cutoff counts back from now, the scheduler's clock.
+func (m *Manager) retentionPass(_ context.Context, now time.Time) error {
+	// Read every cycle: the retention_days setting, or the env
+	// variable when one is set.
+	days := RetentionDays(m.db, m.cfg)
+	cutoff := now.AddDate(0, 0, -days)
+	if n, err := queries.DeleteOldTrafficSamples(m.db, cutoff); err != nil {
+		log.Printf("poller retention: traffic: %v", err)
+	} else if n > 0 {
+		log.Printf("poller retention: deleted %d old traffic samples", n)
 	}
+
+	m.sweepNeighbors(now)
+
+	wifiCutoff := now.AddDate(0, 0, -days)
+	if n, err := queries.DeleteOldWifiHistory(m.db, wifiCutoff); err != nil {
+		log.Printf("poller retention: wifi history: %v", err)
+	} else if n > 0 {
+		log.Printf("poller retention: deleted %d old wifi history entries", n)
+	}
+
+	if n, err := queries.DeleteOldClientHistory(m.db, wifiCutoff); err != nil {
+		log.Printf("poller retention: client history: %v", err)
+	} else if n > 0 {
+		log.Printf("poller retention: deleted %d old client history entries", n)
+	}
+
+	if n, err := queries.DeleteOldLoopEvents(m.db, wifiCutoff); err != nil {
+		log.Printf("poller retention: loop events: %v", err)
+	} else if n > 0 {
+		log.Printf("poller retention: deleted %d old loop events", n)
+	}
+
+	if n, err := queries.DeleteOldPingSamples(m.db, wifiCutoff); err != nil {
+		log.Printf("poller retention: ping samples: %v", err)
+	} else if n > 0 {
+		log.Printf("poller retention: deleted %d old ping samples", n)
+	}
+
+	if n, err := queries.DeleteOldClientSignalSamples(m.db, wifiCutoff); err != nil {
+		log.Printf("poller retention: client signal samples: %v", err)
+	} else if n > 0 {
+		log.Printf("poller retention: deleted %d old client signal samples", n)
+	}
+
+	// Speed samples (~4 rows/day) and traceroute runs are sparse series
+	// and the UI offers a 30d trend, so keep them at least 90 days
+	// regardless of the general retention setting.
+	speedDays := days
+	if speedDays < 90 {
+		speedDays = 90
+	}
+	speedCutoff := now.AddDate(0, 0, -speedDays)
+	if n, err := queries.DeleteOldSpeedSamples(m.db, speedCutoff); err != nil {
+		log.Printf("poller retention: speed samples: %v", err)
+	} else if n > 0 {
+		log.Printf("poller retention: deleted %d old speed samples", n)
+	}
+
+	if n, err := queries.DeleteOldTracerouteRuns(m.db, speedCutoff); err != nil {
+		log.Printf("poller retention: traceroute runs: %v", err)
+	} else if n > 0 {
+		log.Printf("poller retention: deleted %d old traceroute runs", n)
+	}
+
+	if n, err := queries.DeleteStaleMACLookups(m.db, wifiCutoff); err != nil {
+		log.Printf("poller retention: mac lookup: %v", err)
+	} else if n > 0 {
+		log.Printf("poller retention: deleted %d stale mac-lookup entries", n)
+	}
+
+	// Backstop the request-reset handler's lazy cleanup: sweep reset
+	// tokens whose expiry passed over 24h ago.
+	resetCutoff := now.Add(-24 * time.Hour)
+	if n, err := queries.DeleteExpiredResetTokens(m.db, resetCutoff); err != nil {
+		log.Printf("poller retention: reset tokens: %v", err)
+	} else if n > 0 {
+		log.Printf("poller retention: deleted %d expired reset tokens", n)
+	}
+
+	sweepPortStats(m.db, now)
+	sweepDeviceLoad(m.db, now)
+	sweepAudit(m.db, now)
+
+	flow.Sweep(m.db, now)
+
+	m.reclaimSpace(now)
+	return nil
 }
 
 // neighborRetention is how long a neighbor row a device no longer reports is
@@ -1164,11 +1202,10 @@ func sweepPortStats(db *sql.DB, now time.Time) {
 // reclaimSpace bounds the WAL on every sweep and compacts the database file
 // roughly once a day. DELETEs alone never return freed pages to the OS, so the
 // file would otherwise only ever grow.
-func (m *Manager) reclaimSpace() {
+func (m *Manager) reclaimSpace(now time.Time) {
 	if _, err := m.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
 		log.Printf("poller retention: wal checkpoint: %v", err)
 	}
-	now := time.Now()
 	if now.Sub(m.lastVacuum) < 24*time.Hour {
 		return
 	}

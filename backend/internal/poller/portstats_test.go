@@ -170,7 +170,7 @@ func TestPortStatsFlushWritesAndRollsUp(t *testing.T) {
 
 	// Startup rollup marks the current hour as rolled.
 	c.now = func() time.Time { return at(10, 58, 30) }
-	c.startupRollup()
+	rollupFor(c)
 	if got := c.RolledThrough(); !got.Equal(at(10, 0, 0)) {
 		t.Fatalf("RolledThrough after startup = %v, want 10:00", got)
 	}
@@ -307,7 +307,7 @@ func TestPortStatsStartupRollupAfterLongDowntime(t *testing.T) {
 
 	c := NewPortStatsCollector(db, nil, nil)
 	c.now = func() time.Time { return at(10, 30, 0) } // 6 h later
-	c.startupRollup()
+	rollupFor(c)
 	hourly, err := queries.GetPortStatsSeries(db, queries.PortStats1h, "d1", "ether1", at(0, 0, 0), at(23, 0, 0))
 	if err != nil {
 		t.Fatal(err)
@@ -327,7 +327,7 @@ func TestPortStatsStartupRollupAfterLongDowntime(t *testing.T) {
 	}
 	c2 := NewPortStatsCollector(db2, nil, nil)
 	c2.now = func() time.Time { return at(10, 30, 0) }
-	c2.startupRollup()
+	rollupFor(c2)
 	hourly, _ = queries.GetPortStatsSeries(db2, queries.PortStats1h, "d1", "ether1", at(0, 0, 0).Add(-48*time.Hour), at(23, 0, 0))
 	if len(hourly) != 1 || !hourly[0].Bucket.Equal(at(12, 0, 0).Add(-24*time.Hour)) {
 		t.Errorf("hourly = %+v, want only the hour within 23 h", hourly)
@@ -341,7 +341,7 @@ func TestPortStatsRuntimeRollupAfterStall(t *testing.T) {
 	mustCreateDevice(t, db, &queries.Device{ID: "d1", Identity: "sw", Address: "192.168.60.10"})
 	c := NewPortStatsCollector(db, nil, nil)
 	c.now = func() time.Time { return at(10, 50, 0) }
-	c.startupRollup() // rolledThrough 10:00
+	rollupFor(c) // rolledThrough 10:00
 	c.flush(at(10, 50, 30))
 	var rows []queries.PortStatRow
 	for _, h := range []int{10, 11, 12} {

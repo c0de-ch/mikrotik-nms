@@ -104,11 +104,11 @@ that, use the normal login. New users are created from the **Users** page
 
 `MIKROTIK_NMS_POLLERS` defaults to **`off`**, and `make dev-backend` /
 `scripts/dev.sh` leave it there: the backend does no device or UDP I/O at all
-(no RouterOS dials, no flow socket), while retention and the hourly rollups
-keep running. A copied production database therefore shows its history and
-nothing else — the UI shows a "Polling is off on this instance" banner, and
-every on-demand device action (add-device test, discovery, run-now probes,
-firmware jobs) answers `503`.
+(no RouterOS dials, no flow socket), while the central jobs — the hourly
+rollups, retention and the topology pass — keep running. A copied production
+database therefore shows its history and nothing else — the UI shows a
+"Polling is off on this instance" banner, and every on-demand device action
+(add-device test, discovery, run-now probes, firmware jobs) answers `503`.
 
 To poll real **lab** devices from a checkout, opt in and name their subnets:
 

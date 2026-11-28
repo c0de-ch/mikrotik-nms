@@ -50,15 +50,6 @@ const (
 	// portHostsRetryDelay is how soon a device skipped for want of a pooled
 	// connection gets its FDB dump and stacking prints again (see hostsTick).
 	portHostsRetryDelay = noClientRetry
-	// portStatsStartupRollback is how many complete hours a startup always
-	// re-rolls into port_stats_1h.
-	portStatsStartupRollback = 3 * time.Hour
-	// portStatsMaxRollback bounds every re-roll of port_stats_1h. Never look
-	// back further: an older hour may only be partially present in
-	// port_stats_1m and would be overwritten with partial data. The sweep
-	// keeps at least one day of 1m rows (port_stats_1m_days >= 1), so every
-	// hour starting at or after floorHour(now)-23h is complete.
-	portStatsMaxRollback = 23 * time.Hour
 	// portStatsLogEvery rate-limits repeated per-device error logs.
 	portStatsLogEvery = 10 * time.Minute
 )
@@ -254,6 +245,12 @@ type PortStatsCollector struct {
 	reg       *ScheduleRegistry
 	// sink receives the device coverage of every flushed minute (nil = none).
 	sink CoverageSink
+	// The hourly rollup (UseRollup; nil = none wired): caughtUp returns once
+	// its startup catch-up is done, flushed is told the end of every flush
+	// (the rollup rolls an hour the flush crossed), rolled is how far it has
+	// got (RolledThrough).
+	caughtUp, flushed func(now time.Time)
+	rolled            func() time.Time
 
 	flushMu sync.Mutex // serializes flush (DB writes + rollup)
 
@@ -267,7 +264,6 @@ type PortStatsCollector struct {
 	devs           map[string]*deviceState
 	inFlight       map[string]bool
 	flushedThrough time.Time
-	rolledThrough  time.Time
 	lastLog        map[string]time.Time
 	// changed is set when the rates changed since the last publication: a
 	// counter reading landed, or rates expired. Devices read on their own
@@ -380,6 +376,17 @@ func (c *PortStatsCollector) UseCoverageSink(sink CoverageSink) {
 	c.sink = sink
 }
 
+// UseRollup wires the hourly rollup of what the collector flushes (the
+// centraljobs port rollup). caughtUp returns once the rollup's startup
+// catch-up is done — it runs it if nobody has yet — and Run calls it before
+// its first cycle, so the first flush comes after the catch-up, as when the
+// catch-up ran here; flushed is called at the end of every flush, on the
+// flush's goroutine, so an hour is rolled the moment the flush crosses it;
+// rolled is how far the rollup has got (RolledThrough). Call before Run.
+func (c *PortStatsCollector) UseRollup(caughtUp, flushed func(now time.Time), rolled func() time.Time) {
+	c.caughtUp, c.flushed, c.rolled = caughtUp, flushed, rolled
+}
+
 // fleetTierInterval is the schedule without a CadenceSource: Tier 0 at the
 // fleet-wide port_stats_interval, Tier 4a every ethernetInterval, nothing
 // else, and nothing while the device is paused.
@@ -451,29 +458,13 @@ func (c *PortStatsCollector) Run(ctx context.Context) {
 	}
 }
 
-// startupRollup re-rolls the complete hours since the newest hourly bucket
-// (at least the last portStatsStartupRollback, at most portStatsMaxRollback),
-// covering the hour the process stopped in when it was down for longer.
+// startupRollup waits for the hourly rollup's startup catch-up (UseRollup),
+// running it here if the scheduler has not got to it yet: the counters
+// loop's first flush, whose minutes the rollups read, comes after it.
 func (c *PortStatsCollector) startupRollup() {
-	hour := c.now().UTC().Truncate(time.Hour)
-	from := hour.Add(-portStatsMaxRollback)
-	if newest, ok, err := queries.LatestPortStatsBucket(c.db, queries.PortStats1h); err != nil {
-		log.Printf("poller portstats: newest hourly bucket: %v", err)
-	} else if ok && newest.After(from) {
-		from = newest
+	if c.caughtUp != nil {
+		c.caughtUp(c.now())
 	}
-	from = minTime(from, hour.Add(-portStatsStartupRollback))
-	if err := queries.RollupPortStats1h(c.db, from, hour); err != nil {
-		log.Printf("poller portstats: startup rollup: %v", err)
-	}
-	if err := queries.RollupDeviceHours(c.db, from, hour); err != nil {
-		log.Printf("poller portstats: startup rollup of device hours: %v", err)
-	}
-	c.mu.Lock()
-	if hour.After(c.rolledThrough) {
-		c.rolledThrough = hour
-	}
-	c.mu.Unlock()
 }
 
 func (c *PortStatsCollector) safeCycle(ctx context.Context, base time.Duration) (next time.Time) {
@@ -1104,9 +1095,10 @@ func (c *PortStatsCollector) flushBoundaryLocked(now time.Time) time.Time {
 // flush writes every accumulated minute before the flush boundary (now's
 // minute, or earlier while a device's open interval still credits one; see
 // flushBoundaryLocked) to port_stats_1m, hands the device coverage of those
-// minutes to the coverage sink, and advances FlushedThrough; crossing an hour
-// boundary rolls the hours before it into port_stats_1h and device_hours. On
-// a DB error the buckets are logged and dropped.
+// minutes to the coverage sink, advances FlushedThrough and tells the hourly
+// rollup (UseRollup), which rolls an hour the flush crossed into
+// port_stats_1h and device_hours. On a DB error the buckets are logged and
+// dropped.
 func (c *PortStatsCollector) flush(now time.Time) {
 	c.flushMu.Lock()
 	defer c.flushMu.Unlock()
@@ -1131,32 +1123,12 @@ func (c *PortStatsCollector) flush(now time.Time) {
 	if boundary.After(c.flushedThrough) {
 		c.flushedThrough = boundary
 	}
-	hour := c.flushedThrough.Truncate(time.Hour)
-	rollup := hour.After(c.rolledThrough)
-	// Re-roll the last two hours (a late reply may have been carried into
-	// the first) and every hour since the last rollup, so a stalled process
-	// whose watermark jumps several hours skips none — bounded like the
-	// startup re-roll.
-	from := hour.Add(-2 * time.Hour)
-	if !c.rolledThrough.IsZero() && c.rolledThrough.Before(from) {
-		from = maxTime(c.rolledThrough, hour.Add(-portStatsMaxRollback))
-	}
 	c.mu.Unlock()
-	if !rollup {
-		return
+	// After the minutes above, which the hourly rollups read: an hour this
+	// flush crossed is rolled now, still under flushMu.
+	if c.flushed != nil {
+		c.flushed(now)
 	}
-
-	if err := queries.RollupPortStats1h(c.db, from, hour); err != nil {
-		log.Printf("poller portstats: hourly rollup to %s: %v", hour.Format(time.RFC3339), err)
-	}
-	if err := queries.RollupDeviceHours(c.db, from, hour); err != nil {
-		log.Printf("poller portstats: hourly rollup of device hours to %s: %v", hour.Format(time.RFC3339), err)
-	}
-	c.mu.Lock()
-	if hour.After(c.rolledThrough) {
-		c.rolledThrough = hour
-	}
-	c.mu.Unlock()
 }
 
 // takeMinutesBefore removes the accumulated minutes before boundary and
@@ -1308,14 +1280,13 @@ func (c *PortStatsCollector) FlushedThrough() time.Time {
 }
 
 // RolledThrough is the exclusive end of the newest rolled hour (hour-aligned
-// UTC) in port_stats_1h. Zero before the first rollup.
+// UTC) in port_stats_1h: the hourly rollup's (UseRollup). Zero before the
+// first rollup, and without one.
 func (c *PortStatsCollector) RolledThrough() time.Time {
-	if c == nil {
+	if c == nil || c.rolled == nil {
 		return time.Time{}
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.rolledThrough
+	return c.rolled()
 }
 
 // hostsLoop runs each online device's FDB dump (Tier 3b) and stacking prints

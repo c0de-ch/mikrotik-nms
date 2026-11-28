@@ -2,10 +2,9 @@
 {
 ctx, cancel := context.WithCancel(context.Background())
 m.cancel = cancel
-go m.retentionLoop(ctx)
+go m.jobs.Run(ctx)
 if !m.cfg.PollersEnabled() {
-m.portStats.startupRollup()
-log.Println("poller: device polling is off (MIKROTIK_NMS_POLLERS=off) — only database maintenance runs")
+log.Println("poller: device polling is off (MIKROTIK_NMS_POLLERS=off) — only the central jobs run: rollups, retention, the topology pass")
 return
 }
 routeros.SetObserver(m.load)
@@ -49,6 +48,73 @@ m.hub.Publish(alerts.Topic, map[string]any{"at": time.Now().UTC().Format(time.RF
 }
 go alertEngine.Run(ctx.Done())
 log.Println("poller: started all pollers")
+}
+
+== (*Scheduler).Run in ../centraljobs/scheduler.go
+{
+for {
+lctx, err := s.leader.Lead(ctx)
+if err != nil {
+if ctx.Err() != nil {
+return
+}
+log.Printf("centraljobs: lead: %v — contending again in %v", err, s.leadRetry)
+if !sleepFor(ctx, s.leadRetry) {
+return
+}
+continue
+}
+l := s.begin(lctx, s.now())
+var wg sync.WaitGroup
+for _, e := range s.timed() {
+wg.Add(1)
+go func() {
+defer wg.Done()
+s.loop(l, e)
+}()
+}
+<-lctx.Done()
+wg.Wait()
+s.endLead()
+if ctx.Err() != nil {
+return
+}
+}
+}
+
+== (*Scheduler).loop in ../centraljobs/scheduler.go
+{
+for {
+next := s.nextOf(e)
+if next.IsZero() || !sleepUntil(l.ctx, next, s.now) {
+return
+}
+s.runTimed(l, e, s.now, s.now())
+}
+}
+
+== (*Scheduler).Step in ../centraljobs/scheduler.go
+{
+s.mu.Lock()
+l, started := s.lead, s.started
+s.mu.Unlock()
+if !started {
+lctx, err := s.leader.Lead(ctx)
+if err != nil {
+return time.Time{}
+}
+l = s.begin(lctx, now)
+}
+if !l.live() {
+return time.Time{}
+}
+clock := func() time.Time { return now }
+for _, e := range s.timed() {
+if next := s.nextOf(e); !next.IsZero() && !next.After(now) {
+s.runTimed(l, e, clock, now)
+}
+}
+return s.nextDue()
 }
 
 == (*Manager).healthLoop in manager.go

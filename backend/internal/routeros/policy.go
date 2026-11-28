@@ -28,6 +28,20 @@ type DialPolicy struct {
 	// empty list refuses every target — config refuses that combination at
 	// startup, and the check stays fail-closed should it ever get here.
 	Allowed []netip.Prefix
+	// OnRefuse, when set, is told of every device I/O the policy refuses:
+	// the target as the caller gave it ("" where there is none: MNDP
+	// discovery, the pre-check of an action) and the refusal. main sets
+	// none; a test that must prove nothing tried to reach a device makes it
+	// fail the test.
+	OnRefuse func(target string, err error)
+}
+
+// refused reports a refusal to p's OnRefuse and returns it.
+func (p *DialPolicy) refused(target string, err error) error {
+	if p.OnRefuse != nil {
+		p.OnRefuse(target, err)
+	}
+	return err
 }
 
 var dialPolicy atomic.Pointer[DialPolicy]
@@ -91,7 +105,7 @@ func describePrefixes(ps []netip.Prefix) string {
 // or ErrPollersOff.
 func PollingAllowed() error {
 	if p := dialPolicy.Load(); p != nil && !p.Enabled {
-		return ErrPollersOff
+		return p.refused("", ErrPollersOff)
 	}
 	return nil
 }
@@ -112,17 +126,20 @@ func CheckTarget(host string) error {
 		return nil
 	}
 	if !p.Enabled {
-		return ErrPollersOff
+		return p.refused(host, ErrPollersOff)
 	}
 	h := strings.TrimSpace(host)
 	if len(h) >= 2 && h[0] == '[' && h[len(h)-1] == ']' {
 		h = h[1 : len(h)-1]
 	}
 	if h == "" {
-		return &TargetNotAllowedError{Host: host, Allowed: p.Allowed}
+		return p.refused(host, &TargetNotAllowedError{Host: host, Allowed: p.Allowed})
 	}
 	if addr, err := netip.ParseAddr(h); err == nil {
-		return checkAddr(host, addr, p.Allowed)
+		if err := checkAddr(host, addr, p.Allowed); err != nil {
+			return p.refused(host, err)
+		}
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), resolveTimeout)
 	defer cancel()
@@ -135,7 +152,7 @@ func CheckTarget(host string) error {
 	}
 	for _, a := range addrs {
 		if err := checkAddr(host, a, p.Allowed); err != nil {
-			return err
+			return p.refused(host, err)
 		}
 	}
 	return nil
@@ -149,7 +166,7 @@ func CheckPrefix(cidr netip.Prefix) error {
 		return nil
 	}
 	if !p.Enabled {
-		return ErrPollersOff
+		return p.refused(cidr.String(), ErrPollersOff)
 	}
 	c := cidr.Masked()
 	if a := c.Addr(); a.Is4In6() && c.Bits() >= 96 {
@@ -160,7 +177,7 @@ func CheckPrefix(cidr netip.Prefix) error {
 			return nil
 		}
 	}
-	return &TargetNotAllowedError{Host: cidr.String(), Allowed: p.Allowed}
+	return p.refused(cidr.String(), &TargetNotAllowedError{Host: cidr.String(), Allowed: p.Allowed})
 }
 
 func checkAddr(host string, addr netip.Addr, allowed []netip.Prefix) error {

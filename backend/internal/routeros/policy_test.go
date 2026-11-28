@@ -193,3 +193,45 @@ func indexOf(s, sub string) int {
 	}
 	return -1
 }
+
+// OnRefuse hears every device I/O the policy refuses, with the target, and
+// nothing it lets through: a test's tripwire.
+func TestOnRefuseHearsEveryRefusal(t *testing.T) {
+	type refusal struct {
+		target string
+		err    error
+	}
+	var heard []refusal
+	note := func(target string, err error) { heard = append(heard, refusal{target, err}) }
+
+	withPolicy(t, &DialPolicy{Enabled: false, OnRefuse: note})
+	_ = CheckTarget("192.0.2.1")
+	_ = PollingAllowed()
+	_ = CheckPrefix(netip.MustParsePrefix("192.0.2.0/24"))
+	_, _ = NewPool().Dial("dev", Target{Address: "192.0.2.2", Port: 1}, "u", "p")
+	if len(heard) != 4 || heard[0].target != "192.0.2.1" || heard[1].target != "" || heard[2].target != "192.0.2.0/24" ||
+		heard[3].target != "192.0.2.2" {
+		t.Fatalf("polling off: heard %+v", heard)
+	}
+	for _, h := range heard {
+		if !errors.Is(h.err, ErrPollersOff) {
+			t.Errorf("refusal of %q: %v, want ErrPollersOff", h.target, h.err)
+		}
+	}
+
+	heard = nil
+	withPolicy(t, &DialPolicy{Enabled: true, Allowed: prefixes(t, "192.0.2.0/24"), OnRefuse: note})
+	if err := CheckTarget("192.0.2.7"); err != nil || len(heard) != 0 {
+		t.Fatalf("an allowed target: %v, heard %+v", err, heard)
+	}
+	_ = CheckTarget("198.51.100.7")
+	_ = CheckPrefix(netip.MustParsePrefix("198.51.100.0/24"))
+	if len(heard) != 2 || !errors.Is(heard[0].err, ErrTargetNotAllowed) || !errors.Is(heard[1].err, ErrTargetNotAllowed) {
+		t.Fatalf("outside the allow-list: heard %+v", heard)
+	}
+
+	withPolicy(t, &DialPolicy{Enabled: false}) // no tripwire: refusals stay quiet
+	if err := CheckTarget("192.0.2.1"); !errors.Is(err, ErrPollersOff) {
+		t.Fatalf("CheckTarget = %v", err)
+	}
+}

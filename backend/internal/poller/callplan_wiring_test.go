@@ -28,6 +28,11 @@ import (
 // call them; it calls what they call.
 var mirroredFuncs = []struct{ file, recv, name string }{
 	{"manager.go", "Manager", "Start"},
+	// Start launches the central jobs first, Run and loop on real time; the
+	// harness drives the same jobs through Step, pinned with them.
+	{"../centraljobs/scheduler.go", "Scheduler", "Run"},
+	{"../centraljobs/scheduler.go", "Scheduler", "loop"},
+	{"../centraljobs/scheduler.go", "Scheduler", "Step"},
 	{"manager.go", "Manager", "healthLoop"},
 	{"manager.go", "Manager", "infoLoop"},
 	{"manager.go", "Manager", "topologyLoop"},
