@@ -872,8 +872,9 @@ export default function SettingsPage() {
         <CardHeader>
           <CardTitle className="text-base">Connectivity monitoring</CardTitle>
           <p className="text-xs text-muted-foreground">
-            Ping probes for internet targets and watched clients, run from your RouterOS devices
-            (Connectivity page). Changes apply on the next poll cycle — no restart needed.
+            Ping probes for internet targets and watched clients, sent from the NMS host or, per
+            target, from a RouterOS device (Connectivity page). Changes apply on the next poll
+            cycle — no restart needed.
           </p>
         </CardHeader>
         <CardContent className="space-y-4">

@@ -315,8 +315,8 @@ the `flow_export_on_switch` alert (see [Flows](#flows)).
 While a pause is in force only the liveness ping reaches the device, and
 the on-demand actions that would contact it answer `409` with
 `{"error": "polling paused until <RFC 3339 time>"}` before any device I/O:
-the speed-test, ping and traceroute run-nows of a target it probes from,
-`GET /devices/{id}/addresses`, `POST /firmware/upgrade` / `channel` /
+the speed-test, ping and traceroute run-nows of a target that pings from it
+(a host-sourced target is not affected), `GET /devices/{id}/addresses`, `POST /firmware/upgrade` / `channel` /
 `routerboard` (refused when any listed device is paused; the message names
 it, and no job is created), and `GET /debug/wifi`. A firmware job already
 running when the pause starts is not interrupted. A granted live stream
@@ -1110,6 +1110,59 @@ paused or offline device, DHCP leases only where the class plan has them
 (C3), registration tables only from the menus the capability probe found (a
 switch is never asked for one) — plus the external lease sources (Kea,
 OPNsense).
+
+### Connectivity
+
+| Method | Path | Role | Description |
+|---|---|---|---|
+| GET | `/connectivity/targets` | any | Ping targets (kind `internet` or `client`), each with `device_name`, `host_name`, `last_sample`, and where it pings from (below). |
+| POST | `/connectivity/targets` | admin | Create one: `{kind, address \| mac_address, label?, device_id?, src_address?, src_interface?, probe_from?}`. |
+| PUT | `/connectivity/targets/{id}` | admin | Change any of `address`, `label`, `device_id`, `src_address`, `src_interface`, `enabled`, `probe_from`. |
+| DELETE | `/connectivity/targets/{id}` | admin | Delete a target and its samples. |
+| POST | `/connectivity/targets/{id}/run` | admin | One burst now; the stored sample (`200`). |
+| POST | `/connectivity/targets/{id}/traceroute` | admin | Start a traceroute of an internet target (`202`); the run arrives on WS `connectivity.traceroute`. |
+| GET | `/connectivity/targets/{id}/samples` | any | Samples, newest first (`from`, `to`, `limit`). |
+| GET | `/connectivity/targets/{id}/traceroutes` | any | Stored traceroute runs, newest first (`limit` ≤ 50). |
+| GET | `/connectivity/prober` | any | Whether the NMS host can ping (below). |
+
+**Where a target pings from.** `probe_from` is `"host"` — the NMS host's own
+ICMP prober, no device CPU — or `"device"` (`/ping` on a RouterOS device).
+Omitted on create, it is `"device"` when a source address or interface is
+set, else `"host"`. Responses add `effective_probe_from` (a source address or
+interface always needs a device) and `probe_from_reason`, a sentence for the
+page. A host-sourced target keeps its `device_id`, so setting it back to
+`"device"` restores that device. The rules:
+
+- `probe_from` other than `"host"`/`"device"`: `400`;
+- `"host"` with a source address or interface: `422` (the host cannot send
+  from a VLAN or a chosen source address — clear them);
+- an internet target that pings from a device without a `device_id`: `400`;
+- a device a target names on create or moves to, and the stored device of a
+  host-sourced target set back to `"device"`, must be a strong (C3) probe
+  source: `422` naming the device otherwise. A source added to a
+  host-sourced target makes it device-sourced, and the rule applies then.
+
+**Run-now and traceroute of a host-sourced target** run on the NMS host: no
+device is contacted, and a pause of the stored device does not apply. A
+watch's address comes from the client cache (`409 cannot probe client: …`
+without one). Polling off answers `503`, an address outside
+`MIKROTIK_NMS_PROBE_CIDRS` (after name resolution) `403`; nothing is stored
+then. Any other outcome is the stored sample's `error` with `200` — among
+them a host that may not open ping sockets (the text names the fix) — and
+nothing falls back to a device. The traceroute keeps the run guard and the
+run-slot cap of a device's (`409`), and `400` for a client watch.
+
+**Samples and runs** carry `probe_from` — `"host"` (`device_id` `""`),
+`"device"`, or `""` for rows from before host pings (a device) — and a run
+its `device_id`.
+
+**`GET /connectivity/prober`** → `{status, ipv4, ipv6, detail, gid,
+ping_group_range, probe_cidrs, checked_at}`; `status` is `ok`,
+`not_permitted` (the kernel refuses this process ping sockets:
+`net.ipv4.ping_group_range`, or a security profile), `unsupported`, `error`
+or `off` (polling off); `detail` says what to fix. It opens at most one
+socket per family a minute to find out, and sends nothing. `GET /system`
+adds `probe_cidrs`.
 
 ### Network Health (bridge / STP / loop detection)
 

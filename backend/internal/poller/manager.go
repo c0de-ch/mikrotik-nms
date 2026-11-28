@@ -64,6 +64,11 @@ type Manager struct {
 	// passes an admin asks for. Built in NewManager because main hands it to
 	// the API; its loop only runs with polling on.
 	audit *Auditor
+	// hostProbe is the NMS host's ICMP prober, which the plain internet
+	// targets and the client watches ping from (the connectivity loop, the
+	// API's run-nows). Built in NewManager because main hands it to the API;
+	// its fence is icmpprobe's policy (nothing is sent with polling off).
+	hostProbe HostProber
 	// inventory schedules Tier 6 (the info refresh) per device, topoClock
 	// the topology loop's neighbor and route reads; classes holds the class
 	// probe's pending changes (hysteresis).
@@ -166,6 +171,7 @@ func NewManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cfg *config.Config
 	m.audit.UseCadence(m.cadence)
 	m.audit.UseCollectorPort(flow.ListenPort(flowCfg.Listen))
 	m.flows.UseAcceptHook(m.audit.NoteExporterAccepted)
+	m.hostProbe = newHostProber()
 	return m
 }
 
@@ -173,6 +179,13 @@ func NewManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cfg *config.Config
 // the device page's "Audit now" and "Diagnose now".
 func (m *Manager) Audit() *Auditor {
 	return m.audit
+}
+
+// HostProbe returns the NMS host's ICMP prober (non-nil right after
+// NewManager) behind the host-sourced targets' run-nows and
+// GET /connectivity/prober.
+func (m *Manager) HostProbe() HostProber {
+	return m.hostProbe
 }
 
 // LatestCPU returns every device's latest quiet-window CPU sample with its
@@ -271,6 +284,8 @@ func (m *Manager) Start() {
 	connectivity := NewConnectivityPoller(m.db, m.pool, m.hub, defaultConnectivityInterval)
 	// A watched client's signal is what the wifi tracker last read of it.
 	connectivity.UseWifiReadings(wifiTracker)
+	// Plain internet targets and client watches ping from this host.
+	connectivity.UseHostProber(m.hostProbe)
 	go connectivity.Run(ctx)
 
 	speedTests := NewSpeedTestPoller(m.db, m.hub, defaultSpeedTestInterval)

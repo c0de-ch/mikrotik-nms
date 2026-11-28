@@ -35,6 +35,13 @@ type Config struct {
 	// device dial may resolve into. Required with Pollers=local (the process
 	// refuses to start otherwise); ignored while polling is off.
 	AllowedTargetCIDRs []netip.Prefix
+	// ProbeCIDRs is MIKROTIK_NMS_PROBE_CIDRS: where host pings and host
+	// traceroutes (internal/icmpprobe) may go, checked after name
+	// resolution. Default everything (DefaultProbeCIDRs): internet targets
+	// are the point. It is not the device fence — AllowedTargetCIDRs would
+	// refuse every internet target — and nothing is pinged while polling is
+	// off, whatever it says.
+	ProbeCIDRs []netip.Prefix
 
 	// TrustedProxies is MIKROTIK_NMS_TRUSTED_PROXIES: the reverse proxies
 	// (addresses or CIDRs) whose X-Forwarded-For header names the real
@@ -187,6 +194,19 @@ func Load() (*Config, error) {
 			"or set MIKROTIK_NMS_POLLERS=off for an instance that must never contact a device")
 	}
 
+	// The host prober's own allow-list: unset or empty is the default, a
+	// mistake is an error like the device fence's — and so is a value that
+	// names no prefix at all, which would refuse every host ping in silence.
+	probe, err := parseTargetCIDRs(envOr("MIKROTIK_NMS_PROBE_CIDRS", DefaultProbeCIDRs))
+	if err != nil {
+		return nil, fmt.Errorf("MIKROTIK_NMS_PROBE_CIDRS: %w", err)
+	}
+	if len(probe) == 0 {
+		return nil, fmt.Errorf("MIKROTIK_NMS_PROBE_CIDRS lists no prefix: unset it for the default (%s) "+
+			"or name the prefixes host pings may go to", DefaultProbeCIDRs)
+	}
+	cfg.ProbeCIDRs = probe
+
 	// Fail closed on device secrets: an instance that polls stores real
 	// device passwords, so it must be able to encrypt them.
 	if cfg.PollersEnabled() {
@@ -241,9 +261,23 @@ func (c *Config) AllowedTargetCIDRStrings() []string {
 	return out
 }
 
+// ProbeCIDRStrings renders the host prober's allow-list for logs and the API
+// (never nil).
+func (c *Config) ProbeCIDRStrings() []string {
+	out := make([]string, 0, len(c.ProbeCIDRs))
+	for _, p := range c.ProbeCIDRs {
+		out = append(out, p.String())
+	}
+	return out
+}
+
 // DefaultTrustedProxies is the MIKROTIK_NMS_TRUSTED_PROXIES default: a
 // reverse proxy on the same host.
 const DefaultTrustedProxies = "127.0.0.0/8,::1/128"
+
+// DefaultProbeCIDRs is the MIKROTIK_NMS_PROBE_CIDRS default: host pings may
+// go anywhere, as a device's /ping could.
+const DefaultProbeCIDRs = "0.0.0.0/0,::/0"
 
 // parseTargetCIDRs parses a CIDR list such as MIKROTIK_NMS_ALLOWED_TARGET_CIDRS: comma-separated
 // prefixes ("192.0.2.0/24, 2001:db8::/48"); a bare address stands for itself

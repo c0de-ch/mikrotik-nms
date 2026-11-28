@@ -33,8 +33,8 @@ links                        4 rows  Manager.pollTopology → topology.Builder.B
 mac_lookup                   9 rows  ClientDiscoveryPoller.store → ingest.Sink.Emit → ingest.ApplyClientSeen → queries.UpsertMACLookup
                                      WifiTracker.poll → queries.UpsertMACLookup
 neighbors                    8 rows  Manager.collectNeighbors (Tier 3d) → queries.UpsertNeighbor (stale rows: Manager.sweepNeighbors)
-ping_samples               244 rows  ConnectivityPoller.persistAndPublish → queries.InsertPingSample
-ping_targets                 2 rows  ConnectivityPoller.poll → queries.UpdatePingTargetAddress: a client watch's address
+ping_samples               366 rows  ConnectivityPoller.persistAndPublish (the device groups' /ping, probeFromHost's host bursts) → queries.InsertPingSample
+ping_targets                 3 rows  ConnectivityPoller.poll → queries.UpdatePingTargetAddress: a client watch's address
 port_hosts                 127 rows  PortStatsCollector.collectDeviceHosts (Tier 3b) → queries.UpsertPortHosts
 port_stats_1h               64 rows  PortStatsCollector.flush → queries.RollupPortStats1h (when the flush crosses an hour; PortStatsCollector.startupRollup at the start)
 port_stats_1m             3840 rows  PortStatsCollector.flush → queries.InsertPortStats1m
@@ -43,7 +43,7 @@ wifi_history                 5 rows  WifiTracker.emitFromSnapshot / handleLogEve
 ## Filled before the hour, not written in it (checked unchanged)
 
 app_settings                32 rows  the migrations' defaults and NewManager's AdoptIntervalSettings, before the hour; the loops only read it
-goose_db_version            35 rows  the migrations
+goose_db_version            36 rows  the migrations
 
 ## Empty after the hour
 
@@ -71,7 +71,7 @@ notification_channels    written only by the API
 password_reset_tokens    written only by the API
 speed_samples            the speed-test loop is not part of the hour, and no test is configured
 speed_tests              written only by the API
-traceroute_runs          a traceroute is captured on demand, or when an internet target loses at least traceroute_loss_threshold (off by default): every probe of the hour is answered
+traceroute_runs          a traceroute is captured on demand, or when an internet target — host- or device-sourced — loses at least traceroute_loss_threshold: every probe of the hour is answered
 traffic_samples          the on-demand live stream (TrafficManager) is not part of the hour: nobody subscribes
 upgrade_job_devices      firmware upgrades are an admin's action
 upgrade_jobs             firmware upgrades are an admin's action

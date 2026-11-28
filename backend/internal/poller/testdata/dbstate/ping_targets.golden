@@ -1,4 +1,4 @@
-# DB state after the fleet's hour: table ping_targets, 2 rows.
+# DB state after the fleet's hour: table ping_targets, 3 rows.
 #
 # Written by: ConnectivityPoller.poll → queries.UpdatePingTargetAddress: a client watch's address
 # The hour:   the call-plan fleet of 5 fake devices (callplan_harness_test.go), every scheduled loop,
@@ -11,7 +11,8 @@
 # Normalised (dbstate_test.go):
 #   REAL values with three decimals, strings quoted, NULL as NULL
 #   rows ordered by the primary key (id)
-#   left out, as only the harness's seed writes them (checked unchanged): kind, mac_address, label, device_id, enabled, created_at, src_address, src_interface
+#   left out, as only the harness's seed writes them (checked unchanged): kind, mac_address, label, device_id, enabled, created_at, src_address, src_interface, probe_from
 
 id="internet" address="198.51.100.53"
+id="isp" address="203.0.113.53"
 id="watch" address="192.0.2.101"
