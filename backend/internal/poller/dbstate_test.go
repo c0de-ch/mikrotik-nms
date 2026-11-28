@@ -209,7 +209,7 @@ var dbTables = []dbTable{
 	},
 	{
 		name:    "links",
-		writers: []string{"Manager.pollTopology → topology.Builder.Build → queries.UpsertLink (MarkStaleLinksDown, DeleteOldLinks)"},
+		writers: []string{"Manager.topologyPass (triggered by Manager.pollTopology) → topology.Builder.Build → queries.UpsertLink (MarkStaleLinksDown, DeleteOldLinks)"},
 		times:   map[string]dbClock{"last_seen": sqliteNow},
 		uuids:   []string{"id"},
 	},

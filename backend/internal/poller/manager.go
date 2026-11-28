@@ -3,6 +3,7 @@ package poller
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"log"
 	"runtime/debug"
 	"strconv"
@@ -74,10 +75,12 @@ type Manager struct {
 	// lastBuild is when the topology loop last rebuilt the link graph.
 	lastBuild time.Time
 	// jobs runs what needs no device or UDP I/O — the hourly rollup
-	// (rollup), retention — on every instance, polling or not
-	// (wireCentralJobs).
-	jobs   *centraljobs.Scheduler
-	rollup *centraljobs.PortRollup
+	// (rollup), retention, the topology pass — on every instance, polling or
+	// not (wireCentralJobs); lastGraph is the node and edge count the
+	// topology pass last logged.
+	jobs      *centraljobs.Scheduler
+	rollup    *centraljobs.PortRollup
+	lastGraph [2]int
 	// Test seams, all optional: runner is the topology loop's device link
 	// (nil = no pooled connection; the pool when unset), now the clock of
 	// the per-device loops, infoRefresh the info refresh the info loop runs.
@@ -211,10 +214,11 @@ func (m *Manager) ClientRefresh() *ClientRefresher {
 }
 
 // Start launches the background loops. The central jobs — the hourly
-// rollup, retention — run on every instance; everything that reaches a
-// device or binds UDP runs only with MIKROTIK_NMS_POLLERS=local, so an
-// instance started against a copy of the production database still shows
-// and maintains its history without contacting a single device.
+// rollups, retention, the topology pass — run on every instance; everything
+// that reaches a device or binds UDP runs only with MIKROTIK_NMS_POLLERS=local,
+// so an instance started against a copy of the production database, or one
+// whose devices are polled elsewhere, still shows and maintains its history
+// without contacting a single device.
 func (m *Manager) Start() {
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
@@ -222,7 +226,7 @@ func (m *Manager) Start() {
 	go m.jobs.Run(ctx)
 
 	if !m.cfg.PollersEnabled() {
-		log.Println("poller: device polling is off (MIKROTIK_NMS_POLLERS=off) — only database maintenance runs")
+		log.Println("poller: device polling is off (MIKROTIK_NMS_POLLERS=off) — only the central jobs run: rollups, retention, the topology pass")
 		return
 	}
 
@@ -611,8 +615,8 @@ func (m *Manager) safePollTopology(ctx context.Context) {
 // pollTopology is one tick of the topology loop: the neighbor (Tier 3d) and
 // default-route (Tier 3e) reads of every device for which they are due, then
 // — once per MIKROTIK_NMS_TOPOLOGY_INTERVAL, the loop's former cadence — the
-// gateway attachment, IP auto-follow and the link-graph rebuild, which read
-// only the database.
+// central topology pass (topologyPass: the gateway attachment, IP
+// auto-follow and the link-graph rebuild), which reads only the database.
 func (m *Manager) pollTopology(ctx context.Context) {
 	devices, err := queries.ListDevices(m.db)
 	if err != nil {
@@ -667,6 +671,22 @@ func (m *Manager) pollTopology(ctx context.Context) {
 	}
 	m.lastBuild = now
 
+	// The topology pass reads only the database: it is a central job, which
+	// this loop runs right after the reads it follows.
+	_ = m.jobs.Trigger(centraljobs.JobTopology, now)
+}
+
+// topologyPass is the central topology job: the gateway attachment, IP
+// auto-follow's proposals and the link-graph rebuild, then the graph on
+// topology.update. It reads no device. The topology loop triggers it right
+// after its reads, once per MIKROTIK_NMS_TOPOLOGY_INTERVAL; with polling off
+// the scheduler runs it that often.
+func (m *Manager) topologyPass(ctx context.Context, now time.Time) error {
+	devices, err := queries.ListDevices(m.db)
+	if err != nil {
+		return fmt.Errorf("list devices: %w", err)
+	}
+
 	// Gateway MACs (from the uplink rows) to look up in the devices' bridge
 	// FDBs — locates the switch+port a gateway is physically attached to
 	// instead of guessing.
@@ -681,14 +701,15 @@ func (m *Manager) pollTopology(ctx context.Context) {
 	// own neighbor cadence (egress rows by its route cadence).
 	graph, err := NewTopologyBuilder(m.db, m.cadence).Build()
 	if err != nil {
-		log.Printf("poller topology: build graph: %v", err)
-		return
+		return fmt.Errorf("build graph: %w", err)
 	}
 
 	m.hub.Publish("topology.update", graph)
-	if polled > 0 {
-		log.Printf("poller: topology discovery complete — %d nodes, %d edges", len(graph.Nodes), len(graph.Edges))
+	if n := [2]int{len(graph.Nodes), len(graph.Edges)}; n != m.lastGraph {
+		m.lastGraph = n
+		log.Printf("poller: topology — %d nodes, %d edges", n[0], n[1])
 	}
+	return nil
 }
 
 // collectNeighbors upserts the device's /ip/neighbor rows (Tier 3d).

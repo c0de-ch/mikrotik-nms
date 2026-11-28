@@ -5,19 +5,27 @@ import (
 	"time"
 
 	"github.com/mikrotik-nms/backend/internal/centraljobs"
+	"github.com/mikrotik-nms/backend/internal/devclass"
 )
 
-// retentionFallback is the retention period when
-// MIKROTIK_NMS_RETENTION_INTERVAL is not one: the configuration's default.
-const retentionFallback = time.Hour
+const (
+	// topologyFirstRun is when the first topology pass runs after the start
+	// with polling off — the topology loop's own start delay.
+	topologyFirstRun = 5 * time.Second
+	// retentionFallback is the retention period when
+	// MIKROTIK_NMS_RETENTION_INTERVAL is not one: the configuration's
+	// default.
+	retentionFallback = time.Hour
+)
 
 // wireCentralJobs builds the scheduler of the jobs that need no device or UDP
 // I/O (internal/centraljobs) and registers them: the hourly port and
-// device-hour rollup, and retention. Start runs it on every instance. With
-// polling on, the loop whose reads a job follows drives it — the port-stats
-// flush the rollup — so it runs exactly where it ran before it moved; with
-// polling off the scheduler runs it on its own clock. Retention is on the
-// scheduler's clock in both cases.
+// device-hour rollup, retention and the topology pass. Start runs it on every
+// instance. With polling on, the loops whose reads a job follows drive it —
+// the port-stats flush the rollup, the topology loop the topology pass — so
+// each runs exactly where it ran before it moved; with polling off the
+// scheduler runs both on its own clock. Retention is on the scheduler's clock
+// either way.
 func (m *Manager) wireCentralJobs() {
 	driven := m.cfg.PollersEnabled()
 
@@ -41,6 +49,13 @@ func (m *Manager) wireCentralJobs() {
 		Run:   m.retentionPass,
 		First: retention,
 		Every: func(time.Time) time.Duration { return retention },
+	})
+	m.jobs.Add(centraljobs.Job{
+		Name:   centraljobs.JobTopology,
+		Run:    m.topologyPass,
+		First:  topologyFirstRun,
+		Every:  func(now time.Time) time.Duration { return m.floorOf(devclass.TierNeighbors, now) },
+		Driven: driven,
 	})
 
 	m.portStats.UseRollup(func(now time.Time) {

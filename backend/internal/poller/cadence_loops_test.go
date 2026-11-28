@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mikrotik-nms/backend/internal/centraljobs"
 	"github.com/mikrotik-nms/backend/internal/config"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/devclass"
@@ -113,10 +114,13 @@ func TestPortStatsSnapshotStillExpiresWithoutPause(t *testing.T) {
 }
 
 // topoTestManager is a bare manager for the topology tick: real class
-// cadence, a fake clock, scripted devices and no stagger.
+// cadence, a fake clock, scripted devices and no stagger, and the central
+// jobs wired as on an instance that polls — the tick drives the topology
+// pass.
 func topoTestManager(t *testing.T, db *sql.DB, devices map[string]*fakeRunner) (*Manager, *testClock, *ScheduleRegistry) {
 	t.Helper()
-	cfg := &config.Config{TopologyInterval: time.Minute, NetworkHealthInterval: time.Minute}
+	cfg := &config.Config{Pollers: config.PollersLocal, TopologyInterval: time.Minute, NetworkHealthInterval: time.Minute,
+		RetentionInterval: time.Hour}
 	reg := NewScheduleRegistry()
 	clock := &testClock{t: at(12, 0, 0)}
 	m := &Manager{
@@ -133,6 +137,7 @@ func topoTestManager(t *testing.T, db *sql.DB, devices map[string]*fakeRunner) (
 		},
 	}
 	m.topoClock.phase, m.topoClock.spread = noJitter, noSpread
+	m.wireCentralJobs()
 	return m, clock, reg
 }
 
@@ -161,6 +166,8 @@ func TestTopologyTickPerClassCadenceAndPause(t *testing.T) {
 	runners := map[string]*fakeRunner{"r3": topoRunner(), "s1": topoRunner(), "held": topoRunner()}
 	m, clock, reg := topoTestManager(t, db, runners)
 	reads := func(id, cmd string) int { return runners[id].countCalls(cmd) }
+	graphs, rebuilds := 0, 0
+	m.hub.Listen("topology.update", func(any) { graphs++ })
 
 	steps := []struct {
 		at                 time.Duration
@@ -174,7 +181,11 @@ func TestTopologyTickPerClassCadenceAndPause(t *testing.T) {
 	}
 	for _, st := range steps {
 		clock.set(at(12, 0, 0).Add(st.at))
+		last := m.lastBuild
 		m.pollTopology(context.Background())
+		if !m.lastBuild.Equal(last) {
+			rebuilds++
+		}
 		if got := [4]int{reads("r3", "/ip/neighbor/print"), reads("r3", "/ip/route/print"), reads("s1", "/ip/neighbor/print"), reads("s1", "/ip/route/print")}; got != [4]int{st.r3n, st.r3r, st.s1n, st.s1r} {
 			t.Errorf("+%v: neighbor/route reads r3 %d/%d, s1 %d/%d; want %d/%d, %d/%d",
 				st.at, got[0], got[1], got[2], got[3], st.r3n, st.r3r, st.s1n, st.s1r)
@@ -191,6 +202,17 @@ func TestTopologyTickPerClassCadenceAndPause(t *testing.T) {
 	}
 	if !m.lastBuild.Equal(at(12, 5, 0)) {
 		t.Errorf("last graph rebuild at %v", m.lastBuild)
+	}
+	// Each rebuild is the central topology pass, which the tick triggers:
+	// once per floor interval, the graph published every time.
+	var passes int64
+	for _, st := range m.jobs.Status() {
+		if st.Name == centraljobs.JobTopology {
+			passes = st.Runs
+		}
+	}
+	if rebuilds != 4 || passes != int64(rebuilds) || graphs != rebuilds {
+		t.Errorf("rebuilds %d, topology passes %d, graphs published %d; want 4 of each", rebuilds, passes, graphs)
 	}
 }
 

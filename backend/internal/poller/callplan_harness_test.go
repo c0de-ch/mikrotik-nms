@@ -390,8 +390,8 @@ func (h *callPlan) wire() {
 	}
 	// Start launches the central jobs first: their Begin (the rollup's
 	// catch-up) at once, then each timed job on its grid — here retention;
-	// the rollup is driven by the counters loop below, whose flush triggers
-	// it.
+	// the rollup and the topology pass are driven by the counters and
+	// topology loops below, which trigger them.
 	h.add("central", 0, func(t time.Time) time.Time {
 		if next := m.jobs.Step(ctx, t); next.After(t) {
 			return next
