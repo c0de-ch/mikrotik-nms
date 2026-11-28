@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/mikrotik-nms/backend/internal/alerts"
+	"github.com/mikrotik-nms/backend/internal/centraljobs"
 	"github.com/mikrotik-nms/backend/internal/config"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/devclass"
@@ -72,6 +73,10 @@ type Manager struct {
 	infoBusy sync.Map
 	// lastBuild is when the topology loop last rebuilt the link graph.
 	lastBuild time.Time
+	// jobs runs what needs no device or UDP I/O — the hourly rollup
+	// (rollup) — on every instance, polling or not (wireCentralJobs).
+	jobs   *centraljobs.Scheduler
+	rollup *centraljobs.PortRollup
 	// Test seams, all optional: runner is the topology loop's device link
 	// (nil = no pooled connection; the pool when unset), now the clock of
 	// the per-device loops, infoRefresh the info refresh the info loop runs.
@@ -150,6 +155,9 @@ func NewManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cfg *config.Config
 	m.load = NewLoadRecorder(db)
 	m.load.SetLivenessSpan(3 * cfg.HealthInterval)
 	m.portStats.UseCoverageSink(m.load)
+	// The jobs that need no device: built here so the harness and the tests
+	// step the very scheduler Start runs.
+	m.wireCentralJobs()
 	m.cpu = NewCPUSampler(db, pool, hub, m.load, m.portStats)
 	m.cpu.UseCadence(m.cadence)
 	// The hygiene audit and the diagnose pass: they read the device's CPU
@@ -201,8 +209,8 @@ func (m *Manager) ClientRefresh() *ClientRefresher {
 	return m.clients
 }
 
-// Start launches the background loops. Database-only jobs — retention and
-// the port-stats hourly rollup — run on every instance; everything that
+// Start launches the background loops. Database-only jobs — the central jobs
+// (the hourly rollup) and retention — run on every instance; everything that
 // reaches a device or binds UDP runs only with MIKROTIK_NMS_POLLERS=local, so
 // an instance started against a copy of the production database still shows
 // and maintains its history without contacting a single device.
@@ -210,10 +218,10 @@ func (m *Manager) Start() {
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
 
+	go m.jobs.Run(ctx)
 	go m.retentionLoop(ctx)
 
 	if !m.cfg.PollersEnabled() {
-		m.portStats.startupRollup()
 		log.Println("poller: device polling is off (MIKROTIK_NMS_POLLERS=off) — only database maintenance runs")
 		return
 	}

@@ -18,7 +18,7 @@ device_audit                 5 rows  Auditor.storeSnapshot → queries.InsertDev
 device_audit_runs            5 rows  Auditor.begin → queries.InsertAuditRun
                                      Auditor.finish → queries.FinishAuditRun
 device_findings              4 rows  Auditor.storeFindings → queries.UpsertAuditFinding (and DeleteAuditFindingsExcept, ReleaseAuditFindings for what a pass no longer sees)
-device_hours                 5 rows  PortStatsCollector.flush → queries.RollupDeviceHours (when the flush crosses an hour; PortStatsCollector.startupRollup at the start)
+device_hours                 5 rows  centraljobs.PortRollup.Roll → queries.RollupDeviceHours (triggered by PortStatsCollector.flush; rolls when the flush crosses an hour; centraljobs.PortRollup.CatchUp at the start)
 device_minutes             300 rows  LoadRecorder.FlushMinutes (the port-stats collector's CoverageSink, from PortStatsCollector.flush) → queries.UpsertDeviceMinutes; fed by the collector's Tier 0 coverage, Manager.pollDevice → LoadRecorder.NoteLiveness, CPUSampler.sample / samplePost → LoadRecorder.AddSample / AddPostSample, and the routeros observer → LoadRecorder.Command / Session
 device_uplinks               5 rows  Manager.collectUplinks → queries.ReplaceDeviceUplinks (gateway-host rows: Manager.resolveGatewayHosts → queries.ReplaceGatewayHosts)
 devices                      5 rows  Manager.pollDevice (liveness) → queries.MarkDeviceOnline: status, last_seen, last_error
@@ -36,7 +36,7 @@ neighbors                    8 rows  Manager.collectNeighbors (Tier 3d) → quer
 ping_samples               244 rows  ConnectivityPoller.persistAndPublish → queries.InsertPingSample
 ping_targets                 2 rows  ConnectivityPoller.poll → queries.UpdatePingTargetAddress: a client watch's address
 port_hosts                 127 rows  PortStatsCollector.collectDeviceHosts (Tier 3b) → queries.UpsertPortHosts
-port_stats_1h               64 rows  PortStatsCollector.flush → queries.RollupPortStats1h (when the flush crosses an hour; PortStatsCollector.startupRollup at the start)
+port_stats_1h               64 rows  centraljobs.PortRollup.Roll → queries.RollupPortStats1h (triggered by PortStatsCollector.flush; rolls when the flush crosses an hour; centraljobs.PortRollup.CatchUp at the start)
 port_stats_1m             3840 rows  PortStatsCollector.flush → queries.InsertPortStats1m
 wifi_history                 5 rows  WifiTracker.emitFromSnapshot / handleLogEvent / emitLeave → queries.InsertWifiHistory
 

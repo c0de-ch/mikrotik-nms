@@ -156,8 +156,8 @@ var dbTables = []dbTable{
 	},
 	{
 		name: "device_hours",
-		writers: []string{"PortStatsCollector.flush → queries.RollupDeviceHours (when the flush crosses an hour; " +
-			"PortStatsCollector.startupRollup at the start)"},
+		writers: []string{"centraljobs.PortRollup.Roll → queries.RollupDeviceHours (triggered by PortStatsCollector.flush; " +
+			"rolls when the flush crosses an hour; centraljobs.PortRollup.CatchUp at the start)"},
 		times: map[string]dbClock{"bucket": simClock},
 	},
 	{
@@ -240,8 +240,8 @@ var dbTables = []dbTable{
 	},
 	{
 		name: "port_stats_1h",
-		writers: []string{"PortStatsCollector.flush → queries.RollupPortStats1h (when the flush crosses an hour; " +
-			"PortStatsCollector.startupRollup at the start)"},
+		writers: []string{"centraljobs.PortRollup.Roll → queries.RollupPortStats1h (triggered by PortStatsCollector.flush; " +
+			"rolls when the flush crosses an hour; centraljobs.PortRollup.CatchUp at the start)"},
 		times: map[string]dbClock{"bucket": simClock},
 	},
 	{

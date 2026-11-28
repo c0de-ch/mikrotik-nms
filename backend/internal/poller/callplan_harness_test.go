@@ -305,12 +305,14 @@ func (h *callPlan) neighborRows(d *planDevice) []map[string]string {
 
 // wire builds the manager and the loops Manager.Start builds, with the same
 // wiring, and gives each its place on the simulated clock: the start delay,
-// the tick and the sleep of its run function. What Start does that is left
-// out: the retention job, the firmware release feed and the alert engine
-// (database or internet only, they send a device nothing), the live traffic
-// stream, speed tests and the flow collector (on demand or off in this
-// scenario). TestCallPlanWiringIsPinned fails when Start or one of the run
-// functions changes, so the two are kept alike by hand but not by luck.
+// the tick and the sleep of its run function. The central jobs are in: the
+// scheduler NewManager built, stepped on the simulated clock. What Start does
+// that is left out: the retention job, the firmware release feed and the
+// alert engine (database or internet only, they send a device nothing), the
+// live traffic stream, speed tests and the flow collector (on demand or off
+// in this scenario). TestCallPlanWiringIsPinned fails when Start or one of
+// the run functions changes, so the two are kept alike by hand but not by
+// luck.
 func (h *callPlan) wire() {
 	cfg := &config.Config{
 		Pollers:        config.PollersLocal,
@@ -373,7 +375,6 @@ func (h *callPlan) wire() {
 	connectivity.UseWifiReadings(wifi)
 
 	// What the Run methods do before their first wake-up.
-	m.portStats.startupRollup()
 	wifi.restoreState()
 	if err := health.ports.RestoreFromDB(h.db); err != nil {
 		h.t.Fatalf("call plan: restore port state: %v", err)
@@ -388,6 +389,15 @@ func (h *callPlan) wire() {
 	until := func(wake, t time.Time, floor, ceil time.Duration) time.Time {
 		return t.Add(min(max(wake.Sub(t), floor), ceil))
 	}
+	// Start launches the central jobs first: their Begin (the rollup's
+	// catch-up) at once, then each timed job on its grid; the rollup is
+	// driven by the counters loop below, whose flush triggers it.
+	h.add("central", 0, func(t time.Time) time.Time {
+		if next := m.jobs.Step(ctx, t); next.After(t) {
+			return next
+		}
+		return t.Add(2 * h.hour) // nothing timed: past the end of the plan
+	})
 	h.add("cpu", cpuStartupDelay, func(t time.Time) time.Time {
 		return until(m.cpu.safeTick(t), t, 200*time.Millisecond, pollerTick)
 	})

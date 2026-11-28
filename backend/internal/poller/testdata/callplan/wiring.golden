@@ -2,9 +2,9 @@
 {
 ctx, cancel := context.WithCancel(context.Background())
 m.cancel = cancel
+go m.jobs.Run(ctx)
 go m.retentionLoop(ctx)
 if !m.cfg.PollersEnabled() {
-m.portStats.startupRollup()
 log.Println("poller: device polling is off (MIKROTIK_NMS_POLLERS=off) — only database maintenance runs")
 return
 }
@@ -49,6 +49,66 @@ m.hub.Publish(alerts.Topic, map[string]any{"at": time.Now().UTC().Format(time.RF
 }
 go alertEngine.Run(ctx.Done())
 log.Println("poller: started all pollers")
+}
+
+== (*Scheduler).Run in ../centraljobs/scheduler.go
+{
+for {
+lctx, err := s.leader.Lead(ctx)
+if err != nil {
+return
+}
+l := s.begin(lctx, s.now())
+var wg sync.WaitGroup
+for _, e := range s.timed() {
+wg.Add(1)
+go func() {
+defer wg.Done()
+s.loop(l, e)
+}()
+}
+<-lctx.Done()
+wg.Wait()
+s.endLead()
+if ctx.Err() != nil {
+return
+}
+}
+}
+
+== (*Scheduler).loop in ../centraljobs/scheduler.go
+{
+for {
+next := s.nextOf(e)
+if next.IsZero() || !sleepUntil(l.ctx, next, s.now) {
+return
+}
+s.runTimed(l, e, s.now, s.now())
+}
+}
+
+== (*Scheduler).Step in ../centraljobs/scheduler.go
+{
+s.mu.Lock()
+l, started := s.lead, s.started
+s.mu.Unlock()
+if !started {
+lctx, err := s.leader.Lead(ctx)
+if err != nil {
+return time.Time{}
+}
+l = s.begin(lctx, now)
+}
+if !l.live() {
+return time.Time{}
+}
+clock := func() time.Time { return now }
+for _, e := range s.timed() {
+if next := s.nextOf(e); !next.IsZero() && !next.After(now) {
+s.runTimed(l, e, clock, now)
+}
+}
+return s.nextDue()
 }
 
 == (*Manager).healthLoop in manager.go
@@ -110,7 +170,6 @@ return
 == (*PortStatsCollector).Run in portstats.go
 {
 go c.hostsLoop(ctx)
-c.startupRollup()
 if !sleepCtx(ctx, portStatsStartupDelay) {
 return
 }

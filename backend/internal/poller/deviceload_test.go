@@ -255,7 +255,7 @@ func TestCollectorCoverageBecomesDeviceMinutesAndHours(t *testing.T) {
 	const iv = 15 * time.Second
 
 	clock.set(at(10, 58, 5))
-	c.startupRollup()
+	rollupFor(c)
 	rx := int64(1000)
 	for ts := at(10, 58, 5); !ts.After(at(11, 1, 5)); ts = ts.Add(iv) {
 		clock.set(ts)
