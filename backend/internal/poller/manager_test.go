@@ -1,10 +1,12 @@
 package poller
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	"github.com/mikrotik-nms/backend/internal/database/queries"
+	"github.com/mikrotik-nms/backend/internal/edgeproto"
 	"github.com/mikrotik-nms/backend/internal/routeros"
 )
 
@@ -58,13 +60,15 @@ func TestInterSwitchPorts(t *testing.T) {
 	}
 }
 
-// The uplink pass asks the device for its default routes only: interface
+// The uplink read asks the device for its default routes only: interface
 // types and the running VPN tunnels come from the interface snapshot, or
 // from the interfaces table when there is none.
 func TestCollectUplinksReadsInterfaceSnapshot(t *testing.T) {
 	db := pollerTestDB(t)
 	mustCreateDevice(t, db, &queries.Device{ID: "r1", Identity: "router", Address: "192.0.2.1"})
-	m := &Manager{db: db, portStats: NewPortStatsCollector(db, nil, nil), cadence: newFleetCadence(db)}
+	portStats := NewPortStatsCollector(db, nil, nil)
+	reads := NewTopologyPoller(monolithSeams(db, nil, newFleetCadence(db), time.Now), portStats, nil)
+	router := edgeproto.DeviceSpec{ID: "r1", Name: "router"}
 	run := &fakeRunner{byCmd: map[string]fakeReply{
 		"/ip/route/print": rep(map[string]string{"active": "true", "gateway": "198.51.100.1", "immediate-gw": "198.51.100.1%ether1"}),
 	}}
@@ -85,17 +89,17 @@ func TestCollectUplinksReadsInterfaceSnapshot(t *testing.T) {
 	if err := queries.UpsertInterface(db, &queries.Interface{ID: "r1:ether1", DeviceID: "r1", Name: "ether1", Type: "ether", Running: true}); err != nil {
 		t.Fatal(err)
 	}
-	m.collectUplinks(queries.Device{ID: "r1", Identity: "router"}, run)
+	reads.readUplinks(context.Background(), router, run)
 	if got := byKind(); len(got["default-route"]) != 1 || got["default-route"][0].IfaceType != "ether" || len(got["vpn"]) != 0 {
 		t.Fatalf("uplinks from the table = %+v", got)
 	}
 
-	m.portStats.ingest("r1", []routeros.InterfaceStats{
+	portStats.ingest("r1", []routeros.InterfaceStats{
 		{Name: "ether1", Type: "ether", Running: true},
 		{Name: "wg0", Type: "wg", Running: true},
 		{Name: "wg1", Type: "wg", Running: true, Disabled: true},
 	}, time.Now().UTC(), 15*time.Second)
-	m.collectUplinks(queries.Device{ID: "r1", Identity: "router"}, run)
+	reads.readUplinks(context.Background(), router, run)
 	got := byKind()
 	if len(got["vpn"]) != 1 || got["vpn"][0].Interface != "wg0" || got["vpn"][0].IfaceType != "wg" {
 		t.Fatalf("vpn uplinks from the snapshot = %+v, want wg0 only", got["vpn"])

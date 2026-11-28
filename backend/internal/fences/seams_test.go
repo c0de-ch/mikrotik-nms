@@ -61,6 +61,7 @@ var seamWiring = map[string]string{
 // collectHalfCrossings says what none of them may do.
 var collectHalves = []string{
 	"internal/poller/client_discovery.go",
+	"internal/poller/topology_poller.go",
 }
 
 // collectHalfFieldTypes are the field types a collect-half type may have, as
@@ -77,6 +78,8 @@ var collectHalfFieldTypes = map[string]string{
 	"*tierClock":                 "the per-device tier schedule: in-memory slots, published to Schedule()",
 	"[]leasesource.Lease":        "the external lease servers' latest leases, kept between their fetches",
 	"func() []leasesource.Lease": "fetches the external lease servers' leases: how is the wiring's (Kea / OPNsense in the monolith)",
+	"InterfaceSnapshots": "each device's latest scheduled interface read, held in memory by the port-stats collector " +
+		"(DeviceSnapshot, its one method): it reads no database and sends no device anything",
 	// The one database read left in a collect half: the resolver reads the
 	// dns_servers table itself on an uncached lookup. It goes when the
 	// resolver takes its servers from the ConfigSource.
@@ -94,7 +97,7 @@ var collectHalfQueries = map[string]string{
 // the seams.
 var collectHalfForbidden = map[string]string{
 	"poolRunner":     "a pooled session of its own: a collect half's device link is the routeros.DeviceExec it is given",
-	"deviceRunner":   "the manager's pooled session: a collect half's device link is the routeros.DeviceExec it is given",
+	"deviceRunner":   "the port-stats collector's pooled session: a collect half's device link is the routeros.DeviceExec it is given",
 	"settingSeconds": "reads app_settings itself: a collect half reads its settings through ConfigSource.Setting",
 	"Manager":        "the manager holds the database and the pool: a collect half is built from its Seams and what the wiring hands it",
 }

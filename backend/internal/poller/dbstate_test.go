@@ -169,9 +169,10 @@ var dbTables = []dbTable{
 		times: map[string]dbClock{"bucket": simClock},
 	},
 	{
-		name:    "device_uplinks",
-		writers: []string{"Manager.collectUplinks → queries.ReplaceDeviceUplinks (gateway-host rows: Manager.resolveGatewayHosts → queries.ReplaceGatewayHosts)"},
-		times:   map[string]dbClock{"last_seen": sqliteNow},
+		name: "device_uplinks",
+		writers: []string{"TopologyPoller.readUplinks (Tier 3e) → ingest.Sink.Emit → ingest.ApplyUplinksSeen → " +
+			"queries.DeleteDeviceUplinks, InsertDeviceUplinks (gateway-host rows: Manager.resolveGatewayHosts → queries.ReplaceGatewayHosts)"},
+		times: map[string]dbClock{"last_seen": sqliteNow},
 	},
 	{
 		name: "devices",
@@ -224,9 +225,10 @@ var dbTables = []dbTable{
 		times: map[string]dbClock{"updated_at": sqliteNow, "l2_seen_at": simClock},
 	},
 	{
-		name:    "neighbors",
-		writers: []string{"Manager.collectNeighbors (Tier 3d) → queries.UpsertNeighbor (stale rows: Manager.sweepNeighbors)"},
-		times:   map[string]dbClock{"last_seen": sqliteNow},
+		name: "neighbors",
+		writers: []string{"TopologyPoller.readNeighbors (Tier 3d) → ingest.Sink.Emit → ingest.ApplyNeighborSeen → " +
+			"queries.UpsertNeighbor (stale rows: Manager.sweepNeighbors)"},
+		times: map[string]dbClock{"last_seen": sqliteNow},
 	},
 	{
 		name: "ping_samples",
@@ -329,7 +331,7 @@ var wallClockColumns = map[string]dbClock{
 	"bridge_status.last_polled":      sqliteNow, // queries.UpsertBridgeStatus
 	"bridge_vlans.last_polled":       sqliteNow, // queries.UpsertBridgeVLAN
 	"client_history.recorded_at":     sqliteNow, // queries.InsertClientHistory (the default)
-	"device_uplinks.last_seen":       sqliteNow, // queries.ReplaceDeviceUplinks
+	"device_uplinks.last_seen":       sqliteNow, // queries.InsertDeviceUplinks, ReplaceGatewayHosts
 	"devices.last_seen":              sqliteNow, // queries.MarkDeviceOnline, UpdateDeviceHealth
 	"devices.updated_at":             sqliteNow, // every queries.*Device* update
 	"firmware_status.last_checked":   sqliteNow, // queries.UpsertDeviceFirmware

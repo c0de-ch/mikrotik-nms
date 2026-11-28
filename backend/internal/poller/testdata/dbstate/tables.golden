@@ -20,7 +20,7 @@ device_audit_runs            5 rows  Auditor.begin → queries.InsertAuditRun
 device_findings              4 rows  Auditor.storeFindings → queries.UpsertAuditFinding (and DeleteAuditFindingsExcept, ReleaseAuditFindings for what a pass no longer sees)
 device_hours                 5 rows  centraljobs.PortRollup.Roll → queries.RollupDeviceHours (triggered by PortStatsCollector.flush; rolls when the flush crosses an hour; centraljobs.PortRollup.CatchUp at the start)
 device_minutes             300 rows  LoadRecorder.FlushMinutes (the port-stats collector's CoverageSink, from PortStatsCollector.flush) → queries.UpsertDeviceMinutes; fed by the collector's Tier 0 coverage, Manager.pollDevice → LoadRecorder.NoteLiveness, CPUSampler.sample / samplePost → LoadRecorder.AddSample / AddPostSample, and the routeros observer → LoadRecorder.Command / Session
-device_uplinks               5 rows  Manager.collectUplinks → queries.ReplaceDeviceUplinks (gateway-host rows: Manager.resolveGatewayHosts → queries.ReplaceGatewayHosts)
+device_uplinks               5 rows  TopologyPoller.readUplinks (Tier 3e) → ingest.Sink.Emit → ingest.ApplyUplinksSeen → queries.DeleteDeviceUplinks, InsertDeviceUplinks (gateway-host rows: Manager.resolveGatewayHosts → queries.ReplaceGatewayHosts)
 devices                      5 rows  Manager.pollDevice (liveness) → queries.MarkDeviceOnline: status, last_seen, last_error
                                      Manager.refreshDeviceInfo (Tier 6) → queries.UpdateDeviceHealth: cpu_load, memory, uptime, last_seen; queries.UpdateDeviceInfo: platform, board, ros_version, firmware_version, architecture
                                      Manager.probeClass → queries.SetDeviceClass: device_class, class_probed_at, cpu_count, cpu_mhz_max
@@ -34,7 +34,7 @@ mac_lookup                   9 rows  ClientDiscoveryPoller.store → ingest.Sink
                                      WifiTracker.poll → queries.UpsertMACLookup
                                      PortStatsCollector.collectDeviceHosts → queries.MarkSeenInBridgeTable (l2_seen_at, l2_seen_by)
                                      WifiTracker.readController → queries.MarkSeenRegistered (l2_seen_at, l2_seen_by)
-neighbors                    8 rows  Manager.collectNeighbors (Tier 3d) → queries.UpsertNeighbor (stale rows: Manager.sweepNeighbors)
+neighbors                    8 rows  TopologyPoller.readNeighbors (Tier 3d) → ingest.Sink.Emit → ingest.ApplyNeighborSeen → queries.UpsertNeighbor (stale rows: Manager.sweepNeighbors)
 ping_samples               366 rows  ConnectivityPoller.persistAndPublish (the device groups' /ping, probeFromHost's host bursts) → queries.InsertPingSample
 ping_targets                 3 rows  ConnectivityPoller.poll → queries.UpdatePingTargetAddress: a client watch's address
 port_hosts                 127 rows  PortStatsCollector.collectDeviceHosts (Tier 3b) → queries.UpsertPortHosts

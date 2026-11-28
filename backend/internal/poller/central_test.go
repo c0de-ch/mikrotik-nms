@@ -109,7 +109,7 @@ func TestTheTopologyPassJudgesTheTicksDevices(t *testing.T) {
 		}
 	}}
 	sw1 := topoRunner()
-	m.runner = func(id string) routeros.Runner {
+	m.topoReads.exec = execFunc(func(id string) routeros.Runner {
 		switch id {
 		case "r1":
 			return router
@@ -117,7 +117,7 @@ func TestTheTopologyPassJudgesTheTicksDevices(t *testing.T) {
 			return sw1
 		}
 		return nil
-	}
+	})
 
 	m.pollTopology(context.Background())
 	if n := r1.countCalls("/ip/route/print"); n != 1 {

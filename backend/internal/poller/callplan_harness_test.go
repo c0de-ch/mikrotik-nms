@@ -339,8 +339,8 @@ func (h *callPlan) wire() {
 	// plan shows the nominal cadences; devclass.Phase would shift each device
 	// by its own ±10 %), reads run inline instead of on a goroutine, and no
 	// real-time stagger between two devices of one topology tick.
-	m.now, m.stagger = now, 0
-	m.inventory.phase, m.topoClock.phase = noJitter, noJitter
+	m.now, m.topoReads.stagger = now, 0
+	m.inventory.phase, m.topoReads.clock.phase = noJitter, noJitter
 	m.portStats.now, m.portStats.phase, m.portStats.hostClock.phase = now, noJitter, noJitter
 	m.load.started = callPlanStart
 	m.cpu.now, m.cpu.phase, m.cpu.postClock.phase, m.cpu.spawn = now, noJitter, noJitter, inline
