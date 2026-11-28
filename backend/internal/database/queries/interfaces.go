@@ -33,7 +33,7 @@ func UpsertInterface(db *sql.DB, iface *Interface) error {
 	return err
 }
 
-func ListInterfacesByDevice(db *sql.DB, deviceID string) ([]Interface, error) {
+func ListInterfacesByDevice(db DBTX, deviceID string) ([]Interface, error) {
 	rows, err := db.Query(
 		`SELECT id, device_id, name, type, mac_address, mtu, running, disabled, comment, last_updated
 		 FROM interfaces WHERE device_id = ? ORDER BY name`, deviceID,

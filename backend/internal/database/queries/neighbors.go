@@ -20,7 +20,7 @@ type Neighbor struct {
 	LastSeen          time.Time `json:"last_seen"`
 }
 
-func UpsertNeighbor(db *sql.DB, n *Neighbor) error {
+func UpsertNeighbor(db DBTX, n *Neighbor) error {
 	_, err := db.Exec(
 		`INSERT INTO neighbors (id, device_id, local_interface, neighbor_address, neighbor_mac,
 		    neighbor_identity, neighbor_platform, neighbor_board, neighbor_version,

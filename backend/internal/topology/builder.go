@@ -342,16 +342,10 @@ func UplinkEdgeID(deviceID, iface, gateway string) string {
 	return "up:" + deviceID + ":" + iface + ":" + gateway
 }
 
-// vpnIfaceTypes are the /interface types drawn as VPN tunnels on the map.
-var vpnIfaceTypes = map[string]bool{
-	"wg": true, "wireguard": true, "eoip": true, "eoip-tunnel": true,
-	"gre": true, "gre-tunnel": true, "ipip": true, "vxlan": true,
-	"ovpn-out": true, "l2tp-out": true, "sstp-out": true, "pptp-out": true,
-	"zerotier": true,
-}
-
-// IsVPNIfaceType reports whether a RouterOS interface type is a VPN tunnel.
-func IsVPNIfaceType(t string) bool { return vpnIfaceTypes[strings.ToLower(t)] }
+// IsVPNIfaceType reports whether a RouterOS interface type is a VPN tunnel,
+// drawn as one on the map: queries.IsVPNIfaceType, which the apply half of
+// the topology reads picks the "vpn" egress rows by.
+func IsVPNIfaceType(t string) bool { return queries.IsVPNIfaceType(t) }
 
 // egressKind classifies a default route by what sits beyond it. Shared by the
 // map (appendUplinks) and the traffic role graph (path.go) so both agree on
