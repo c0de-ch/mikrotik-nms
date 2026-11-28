@@ -231,7 +231,7 @@ var dbTables = []dbTable{
 	{
 		name:     "ping_targets",
 		writers:  []string{"ConnectivityPoller.poll → queries.UpdatePingTargetAddress: a client watch's address"},
-		seedOnly: []string{"kind", "mac_address", "label", "device_id", "enabled", "created_at", "src_address", "src_interface"},
+		seedOnly: []string{"kind", "mac_address", "label", "device_id", "enabled", "created_at", "src_address", "src_interface", "probe_from"},
 	},
 	{
 		name:    "port_hosts",

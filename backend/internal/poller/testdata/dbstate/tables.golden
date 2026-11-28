@@ -43,7 +43,7 @@ wifi_history                 5 rows  WifiTracker.emitFromSnapshot / handleLogEve
 ## Filled before the hour, not written in it (checked unchanged)
 
 app_settings                32 rows  the migrations' defaults and NewManager's AdoptIntervalSettings, before the hour; the loops only read it
-goose_db_version            35 rows  the migrations
+goose_db_version            36 rows  the migrations
 
 ## Empty after the hour
 
