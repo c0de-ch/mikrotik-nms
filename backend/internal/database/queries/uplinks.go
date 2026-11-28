@@ -2,6 +2,7 @@ package queries
 
 import (
 	"database/sql"
+	"strings"
 	"time"
 )
 
@@ -18,9 +19,24 @@ type DeviceUplink struct {
 	LastSeen  time.Time `json:"last_seen"`
 }
 
+// vpnIfaceTypes are the /interface types that are VPN tunnels.
+var vpnIfaceTypes = map[string]bool{
+	"wg": true, "wireguard": true, "eoip": true, "eoip-tunnel": true,
+	"gre": true, "gre-tunnel": true, "ipip": true, "vxlan": true,
+	"ovpn-out": true, "l2tp-out": true, "sstp-out": true, "pptp-out": true,
+	"zerotier": true,
+}
+
+// IsVPNIfaceType reports whether a RouterOS interface type is a VPN tunnel: a
+// running, enabled one is a "vpn" egress row of its device (DeviceUplink),
+// and the map, the traffic views and the flow plan treat it as a tunnel.
+func IsVPNIfaceType(t string) bool { return vpnIfaceTypes[strings.ToLower(t)] }
+
 // ReplaceDeviceUplinks swaps the device's egress rows (default-route / vpn)
-// for the given set. kind='gateway-host' rows are owned by the fleet-wide
-// attachment pass (ReplaceGatewayHosts) and are left alone.
+// for the given set, in a transaction of its own. kind='gateway-host' rows
+// are owned by the fleet-wide attachment pass (ReplaceGatewayHosts) and are
+// left alone. A caller that has a transaction already uses
+// DeleteDeviceUplinks and InsertDeviceUplinks in it, as the apply half does.
 func ReplaceDeviceUplinks(db *sql.DB, deviceID string, ups []DeviceUplink) error {
 	tx, err := db.Begin()
 	if err != nil {
@@ -28,12 +44,30 @@ func ReplaceDeviceUplinks(db *sql.DB, deviceID string, ups []DeviceUplink) error
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.Exec(
-		`DELETE FROM device_uplinks WHERE device_id = ? AND kind IN ('default-route', 'vpn')`, deviceID); err != nil {
+	if err := DeleteDeviceUplinks(tx, deviceID); err != nil {
 		return err
 	}
+	if err := InsertDeviceUplinks(tx, ups); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// DeleteDeviceUplinks removes the device's egress rows (default-route / vpn),
+// not its gateway-host rows.
+func DeleteDeviceUplinks(db DBTX, deviceID string) error {
+	_, err := db.Exec(
+		`DELETE FROM device_uplinks WHERE device_id = ? AND kind IN ('default-route', 'vpn')`, deviceID)
+	return err
+}
+
+// InsertDeviceUplinks stores egress rows, last_seen CURRENT_TIMESTAMP, each
+// under the id device:kind:interface:gateway — a row of the same id is
+// replaced. It stops at the first row it cannot store: to replace a device's
+// rows, call DeleteDeviceUplinks and this in one transaction.
+func InsertDeviceUplinks(db DBTX, ups []DeviceUplink) error {
 	for _, u := range ups {
-		if _, err := tx.Exec(
+		if _, err := db.Exec(
 			`INSERT OR REPLACE INTO device_uplinks (id, device_id, kind, interface, iface_type, gateway_ip, last_seen)
 			 VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
 			u.DeviceID+":"+u.Kind+":"+u.Interface+":"+u.GatewayIP, u.DeviceID, u.Kind, u.Interface, u.IfaceType, u.GatewayIP,
@@ -41,7 +75,7 @@ func ReplaceDeviceUplinks(db *sql.DB, deviceID string, ups []DeviceUplink) error
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // DefaultUplinkWindow is how long an uplink row stays current when no

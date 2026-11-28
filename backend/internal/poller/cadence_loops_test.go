@@ -11,7 +11,6 @@ import (
 	"github.com/mikrotik-nms/backend/internal/config"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/devclass"
-	"github.com/mikrotik-nms/backend/internal/routeros"
 	"github.com/mikrotik-nms/backend/internal/ws"
 )
 
@@ -126,17 +125,14 @@ func topoTestManager(t *testing.T, db *sql.DB, devices map[string]*fakeRunner) (
 	m := &Manager{
 		db: db, hub: ws.NewHub(), cfg: cfg,
 		cadence:   NewCadence(db, cfg),
-		topoClock: newTierClock(reg),
 		portStats: NewPortStatsCollector(db, nil, nil),
 		now:       clock.now,
-		runner: func(id string) routeros.Runner {
-			if r, ok := devices[id]; ok {
-				return r
-			}
-			return nil
-		},
 	}
-	m.topoClock.phase, m.topoClock.spread = noJitter, noSpread
+	seams := monolithSeams(db, nil, m.cadence, m.clock)
+	seams.Exec = scriptedExec(devices)
+	m.topoReads = NewTopologyPoller(seams, m.portStats, m.clock)
+	m.topoReads.clock, m.topoReads.stagger = newTierClock(reg), 0
+	m.topoReads.clock.phase, m.topoReads.clock.spread = noJitter, noSpread
 	m.wireCentralJobs()
 	return m, clock, reg
 }

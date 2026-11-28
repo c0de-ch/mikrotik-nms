@@ -34,7 +34,7 @@ type Kind string
 
 // Kinds lists every kind there is.
 func Kinds() []Kind {
-	return []Kind{KindClientSeen}
+	return []Kind{KindClientSeen, KindNeighborSeen, KindUplinksSeen}
 }
 
 // Observation is one thing a collect half saw.

@@ -71,12 +71,13 @@ type Manager struct {
 	// API's run-nows). Built in NewManager because main hands it to the API;
 	// its fence is icmpprobe's policy (nothing is sent with polling off).
 	hostProbe HostProber
-	// inventory schedules Tier 6 (the info refresh) per device, topoClock
-	// the topology loop's neighbor and route reads; classes holds the class
-	// probe's pending changes (hysteresis).
+	// inventory schedules Tier 6 (the info refresh) per device; classes holds
+	// the class probe's pending changes (hysteresis).
 	inventory *tierClock
-	topoClock *tierClock
 	classes   *classGate
+	// topoReads is the topology loop's per-device reads, the collect half on
+	// the seams: the neighbors (Tier 3d) and the default routes (Tier 3e).
+	topoReads *TopologyPoller
 	// infoBusy guards against two concurrent info refreshes of one device
 	// (the info loop and the liveness poll's enrichment of a new device).
 	infoBusy sync.Map
@@ -96,23 +97,10 @@ type Manager struct {
 	// nil: the pass lists the devices itself (the scheduler's timed runs,
 	// polling off).
 	tickDevices *[]queries.Device
-	// Test seams, all optional: runner is the topology loop's device link
-	// (nil = no pooled connection; the pool when unset), now the clock of
-	// the per-device loops, infoRefresh the info refresh the info loop runs.
-	// stagger spaces the devices one topology tick reads (NewManager: a
-	// second).
-	runner      func(deviceID string) routeros.Runner
+	// Test seams, both optional: now is the clock of the per-device loops,
+	// infoRefresh the info refresh the info loop runs.
 	now         func() time.Time
 	infoRefresh func(dev queries.Device)
-	stagger     time.Duration
-}
-
-// deviceRunner is deviceID's device link for the topology loop.
-func (m *Manager) deviceRunner(deviceID string) routeros.Runner {
-	if m.runner != nil {
-		return m.runner(deviceID)
-	}
-	return poolRunner(m.pool, deviceID)
 }
 
 // clock is the loops' time.
@@ -152,14 +140,15 @@ func NewManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cfg *config.Config
 		cadence:   NewCadence(db, cfg),
 		floors:    newFloors(db, cfg),
 		inventory: newTierClock(Schedule()),
-		topoClock: newTierClock(Schedule()),
 		classes:   newClassGate(),
-		stagger:   time.Second,
 		caps:      NewCapabilityCache(),
 	}
 	// The seams of the loops split into collect and apply halves: their
 	// cadence and pause are this schedule's, judged on the loops' clock.
 	m.seams = monolithSeams(db, pool, m.cadence, m.clock)
+	// The topology loop's reads: the interface types and running tunnels come
+	// from the port-stats snapshot below, the loop's clock is the manager's.
+	m.topoReads = NewTopologyPoller(m.seams, m.portStats, m.clock)
 	m.clients = NewClientRefresher(db, pool, resolver.New(db), m.caps, m.cadence)
 	m.firmware = NewFirmwareChecker(db, hub)
 	// One schedule for every loop: the class cadences, floored by the
@@ -357,11 +346,11 @@ func (m *Manager) pollAllDevices(ctx context.Context) {
 		log.Printf("poller: list devices: %v", err)
 		return
 	}
-	// Deleted devices leave the schedule view and the per-device clocks.
+	// Deleted devices leave the schedule view and the manager's per-device
+	// clocks (the topology reads forget them on their own tick).
 	keep := deviceIDs(devices)
 	Schedule().Retain(keep)
 	m.inventory.retain(keep)
-	m.topoClock.retain(keep)
 	m.classes.forget(keep)
 
 	for _, dev := range devices {
@@ -641,10 +630,13 @@ func (m *Manager) safePollTopology(ctx context.Context) {
 }
 
 // pollTopology is one tick of the topology loop: the neighbor (Tier 3d) and
-// default-route (Tier 3e) reads of every device for which they are due, then
-// — once per MIKROTIK_NMS_TOPOLOGY_INTERVAL, the loop's former cadence — the
-// central topology pass (topologyPass: the gateway attachment, IP
-// auto-follow and the link-graph rebuild), which reads only the database.
+// default-route (Tier 3e) reads of every device for which they are due
+// (topoReads), then — once per MIKROTIK_NMS_TOPOLOGY_INTERVAL, the loop's
+// former cadence — the central topology pass (topologyPass: the gateway
+// attachment, IP auto-follow and the link-graph rebuild), which reads only
+// the database. The pass judges the devices as they stood before the tick's
+// reads, so the tick lists them first; the reads list theirs from their
+// ConfigSource.
 func (m *Manager) pollTopology(ctx context.Context) {
 	devices, err := queries.ListDevices(m.db)
 	if err != nil {
@@ -653,45 +645,8 @@ func (m *Manager) pollTopology(ctx context.Context) {
 	}
 
 	now := m.clock()
-	polled := 0
-	for _, dev := range devices {
-		if ctx.Err() != nil {
-			return
-		}
-		var nIv, rIv time.Duration
-		if dev.Status == "online" {
-			nIv = runInterval(m.cadence, dev, devclass.TierNeighbors, now)
-			rIv = runInterval(m.cadence, dev, devclass.TierRoutes, now)
-		}
-		nDue := m.topoClock.due(dev.ID, devclass.TierNeighbors, nIv, now)
-		rDue := m.topoClock.due(dev.ID, devclass.TierRoutes, rIv, now)
-		if !nDue && !rDue {
-			continue
-		}
-
-		run := m.deviceRunner(dev.ID)
-		if run == nil {
-			retry := now.Add(noClientRetry)
-			if nDue {
-				m.topoClock.retryAt(dev.ID, devclass.TierNeighbors, retry)
-			}
-			if rDue {
-				m.topoClock.retryAt(dev.ID, devclass.TierRoutes, retry)
-			}
-			continue
-		}
-		if polled > 0 {
-			time.Sleep(m.stagger) // stagger between devices
-		}
-		polled++
-		if nDue {
-			m.collectNeighbors(dev, run)
-			m.topoClock.ran(dev.ID, devclass.TierNeighbors, nIv, m.clock())
-		}
-		if rDue {
-			m.collectUplinks(dev, run)
-			m.topoClock.ran(dev.ID, devclass.TierRoutes, rIv, m.clock())
-		}
+	if !m.topoReads.poll(ctx) {
+		return
 	}
 
 	if !m.lastBuild.IsZero() && now.Sub(m.lastBuild) < m.floorOf(devclass.TierNeighbors, now) {
@@ -746,33 +701,6 @@ func (m *Manager) topologyPass(ctx context.Context, now time.Time) error {
 		log.Printf("poller: topology — %d nodes, %d edges", n[0], n[1])
 	}
 	return nil
-}
-
-// collectNeighbors upserts the device's /ip/neighbor rows (Tier 3d).
-func (m *Manager) collectNeighbors(dev queries.Device, run routeros.Runner) {
-	neighbors, err := routeros.ReadNeighbors(run)
-	if err != nil {
-		log.Printf("poller topology: get neighbors for %s: %v", dev.Identity, err)
-		return
-	}
-	for _, n := range neighbors {
-		if n.NeighborMAC == "" {
-			continue
-		}
-		_ = queries.UpsertNeighbor(m.db, &queries.Neighbor{
-			ID:                dev.ID + ":" + n.LocalInterface + ":" + n.NeighborMAC,
-			DeviceID:          dev.ID,
-			LocalInterface:    n.LocalInterface,
-			NeighborAddress:   n.NeighborAddress,
-			NeighborMAC:       n.NeighborMAC,
-			NeighborIdentity:  n.NeighborIdentity,
-			NeighborPlatform:  n.NeighborPlatform,
-			NeighborBoard:     n.NeighborBoard,
-			NeighborVersion:   n.NeighborVersion,
-			NeighborInterface: n.NeighborInterface,
-			DiscoveredBy:      n.DiscoveredBy,
-		})
-	}
 }
 
 // neighborWindowReads is how many of a device's own neighbor reads its rows
@@ -964,57 +892,6 @@ func interSwitchPorts(links []queries.Link) map[string]bool {
 		add(l.DeviceBID, l.InterfaceB)
 	}
 	return out
-}
-
-// collectUplinks refreshes the device's egress rows: its active IPv4 default
-// routes (one cheap /ip/route query) plus running VPN tunnel interfaces. The
-// interface types and running state come from the port-stats collector's
-// interface snapshot (at most a few counter intervals old), the interfaces
-// table only when there is none — no interface print of its own.
-func (m *Manager) collectUplinks(dev queries.Device, run routeros.Runner) {
-	routes, err := routeros.GetDefaultRoutes(run)
-	if err != nil {
-		// Keep the previous rows: a transient API failure must not flap the
-		// map's egress edges. Rows age out via the builder's freshness window
-		// once the device is genuinely unreachable.
-		log.Printf("poller topology: default routes for %s: %v", dev.Identity, err)
-		return
-	}
-
-	typeByName := make(map[string]string)
-	var vpnNames []string
-	add := func(name, typ string, running, disabled bool) {
-		typeByName[name] = typ
-		if running && !disabled && topology.IsVPNIfaceType(typ) {
-			vpnNames = append(vpnNames, name)
-		}
-	}
-	if rows, _, ok := m.portStats.DeviceSnapshot(dev.ID); ok {
-		for _, i := range rows {
-			add(i.Name, i.Type, i.Running, i.Disabled)
-		}
-	} else if cached, cerr := queries.ListInterfacesByDevice(m.db, dev.ID); cerr == nil {
-		for _, i := range cached {
-			add(i.Name, i.Type, i.Running, i.Disabled)
-		}
-	}
-
-	var ups []queries.DeviceUplink
-	for _, r := range routes {
-		ups = append(ups, queries.DeviceUplink{
-			DeviceID: dev.ID, Kind: "default-route",
-			Interface: r.Interface, IfaceType: typeByName[r.Interface], GatewayIP: r.Gateway,
-		})
-	}
-	for _, name := range vpnNames {
-		ups = append(ups, queries.DeviceUplink{
-			DeviceID: dev.ID, Kind: "vpn", Interface: name, IfaceType: typeByName[name],
-		})
-	}
-
-	if err := queries.ReplaceDeviceUplinks(m.db, dev.ID, ups); err != nil {
-		log.Printf("poller topology: store uplinks for %s: %v", dev.Identity, err)
-	}
 }
 
 // firmwareLoop keeps the release feed fresh: every hour it fetches the feed

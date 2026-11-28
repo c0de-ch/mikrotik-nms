@@ -49,6 +49,30 @@ func TestListDeviceUplinksKeepsPausedDevices(t *testing.T) {
 	}
 }
 
+// A replace that cannot store one of its rows changes nothing: the delete
+// and the inserts are one transaction.
+func TestReplaceDeviceUplinksReplacesWholeOrNot(t *testing.T) {
+	db := testDB(t)
+	seedPortStatsDevice(t, db, "1")
+	if err := ReplaceDeviceUplinks(db, "1", []DeviceUplink{{DeviceID: "1", Kind: "default-route", Interface: "ether1", GatewayIP: "198.51.100.1"}}); err != nil {
+		t.Fatal(err)
+	}
+	err := ReplaceDeviceUplinks(db, "1", []DeviceUplink{
+		{DeviceID: "1", Kind: "default-route", Interface: "ether2", GatewayIP: "198.51.100.2"},
+		{DeviceID: "gone", Kind: "vpn", Interface: "wg0"},
+	})
+	if err == nil {
+		t.Fatal("a row of a device that does not exist was stored")
+	}
+	ups, err := ListDeviceUplinks(db, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ups) != 1 || ups[0].Interface != "ether1" || ups[0].GatewayIP != "198.51.100.1" {
+		t.Errorf("rows after a failed replace = %+v, want the earlier one as it was", ups)
+	}
+}
+
 // Fresh uplinks are judged per device: each device's rows against its own
 // window, a paused device's rows at any age; a nil rule is the fixed default
 // window with the pause still honoured.
