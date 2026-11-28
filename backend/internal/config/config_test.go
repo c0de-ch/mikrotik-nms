@@ -324,6 +324,63 @@ func TestPollersAndTargetCIDRs(t *testing.T) {
 	}
 }
 
+// MIKROTIK_NMS_PROBE_CIDRS is where host pings may go: everything by
+// default — internet targets are the point — parsed like the device fence
+// (mistakes are startup errors), and independent of it.
+func TestProbeCIDRs(t *testing.T) {
+	t.Setenv("MIKROTIK_NMS_JWT_SECRET", "test-secret")
+	t.Setenv("MIKROTIK_NMS_POLLERS", "off")
+	t.Setenv("MIKROTIK_NMS_ALLOWED_TARGET_CIDRS", "")
+	t.Setenv("MIKROTIK_NMS_PROBE_CIDRS", "")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := strings.Join(cfg.ProbeCIDRStrings(), ","); got != "0.0.0.0/0,::/0" {
+		t.Errorf("default ProbeCIDRs = %s, want 0.0.0.0/0,::/0", got)
+	}
+	if got := (&Config{}).ProbeCIDRStrings(); got == nil || len(got) != 0 {
+		t.Errorf("ProbeCIDRStrings() of a zero Config = %#v, want an empty non-nil slice", got)
+	}
+
+	// Normalised as the device fence is: a bare address is itself, an
+	// IPv4-mapped prefix unmapped, duplicates once.
+	t.Setenv("MIKROTIK_NMS_PROBE_CIDRS", " 198.51.100.7, 192.0.2.9/24 ,192.0.2.0/24, ::ffff:203.0.113.0/120, 2001:db8::/32 ")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got, want := strings.Join(cfg.ProbeCIDRStrings(), ","), "198.51.100.7/32,192.0.2.0/24,203.0.113.0/24,2001:db8::/32"; got != want {
+		t.Errorf("ProbeCIDRs = %s, want %s", got, want)
+	}
+
+	// Not the device fence, in either direction: a device allow-list leaves
+	// the probe list at its default, and polling on does not narrow it.
+	t.Setenv("MIKROTIK_NMS_PROBE_CIDRS", "")
+	t.Setenv("MIKROTIK_NMS_POLLERS", "local")
+	t.Setenv("MIKROTIK_NMS_ALLOWED_TARGET_CIDRS", "192.0.2.0/24")
+	t.Setenv("MIKROTIK_NMS_ENCRYPTION_KEY", "unit-test-key")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := strings.Join(cfg.ProbeCIDRStrings(), ","); got != DefaultProbeCIDRs {
+		t.Errorf("ProbeCIDRs with a device fence = %s, want the default", got)
+	}
+	if got := strings.Join(cfg.AllowedTargetCIDRStrings(), ","); got != "192.0.2.0/24" {
+		t.Errorf("AllowedTargetCIDRs = %s, want 192.0.2.0/24 alone", got)
+	}
+
+	// Mistakes are errors naming the variable; so is a list without a prefix.
+	for _, bad := range []string{"0.0.0.0/33", "not-an-address", "192.0.2.0/24,oops", "::ffff:10.0.0.0/8", " , "} {
+		t.Setenv("MIKROTIK_NMS_PROBE_CIDRS", bad)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "MIKROTIK_NMS_PROBE_CIDRS") {
+			t.Errorf("Load with MIKROTIK_NMS_PROBE_CIDRS=%q: err = %v, want an error naming the variable", bad, err)
+		}
+	}
+}
+
 // An instance that polls stores real device passwords: it must have a key
 // to encrypt them with, and may not opt into plaintext storage. An instance
 // that polls nothing may run without a key.
