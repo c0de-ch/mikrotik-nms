@@ -417,3 +417,52 @@ func TestRunContendsAgainAfterALeadError(t *testing.T) {
 		t.Fatal("Run did not return after its context ended")
 	}
 }
+
+// Begun returns once a job's Begin has run in this leadership: it runs it
+// when it is owed, waits for the one the scheduler is running, and runs
+// nothing else — so a loop whose first writes must follow the catch-up can
+// wait for it, whoever gets there first.
+func TestBegunRunsOrWaitsForTheBegin(t *testing.T) {
+	var j journal
+	s := New(Always, func() time.Time { return t0 })
+	s.Add(Job{Name: "r", Begin: j.note("begin"), Run: j.note("run"), Driven: true})
+	if err := s.Begun("r", t0.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	s.Step(context.Background(), t0.Add(2*time.Second))
+	if err := s.Begun("r", t0.Add(3*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := j.String(), "begin@1s"; got != want {
+		t.Fatalf("runs = %s, want %s: Begun runs the owed Begin once and nothing else", got, want)
+	}
+	if err := s.Begun("nope", t0); err == nil {
+		t.Fatal("Begun of a job nobody added returned no error")
+	}
+
+	// The scheduler is running the Begin: Begun waits for it to end.
+	inBegin, release := make(chan struct{}), make(chan struct{})
+	s = New(Always, nil)
+	s.Add(Job{Name: "r", Begin: func(context.Context, time.Time) error { close(inBegin); <-release; return nil },
+		Run: func(context.Context, time.Time) error { return nil }, Driven: true})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go s.Run(ctx)
+	<-inBegin
+	begun := make(chan error, 1)
+	go func() { begun <- s.Begun("r", time.Now()) }()
+	select {
+	case err := <-begun:
+		t.Fatalf("Begun returned (%v) while the scheduler's Begin was still running", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case err := <-begun:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Begun did not return once the Begin ended")
+	}
+}

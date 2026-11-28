@@ -374,6 +374,7 @@ func (h *callPlan) wire() {
 	connectivity.UseWifiReadings(wifi)
 
 	// What the Run methods do before their first wake-up.
+	m.portStats.startupRollup()
 	wifi.restoreState()
 	if err := health.ports.RestoreFromDB(h.db); err != nil {
 		h.t.Fatalf("call plan: restore port state: %v", err)
@@ -388,10 +389,11 @@ func (h *callPlan) wire() {
 	until := func(wake, t time.Time, floor, ceil time.Duration) time.Time {
 		return t.Add(min(max(wake.Sub(t), floor), ceil))
 	}
-	// Start launches the central jobs first: their Begin (the rollup's
-	// catch-up) at once, then each timed job on its grid — here retention;
-	// the rollup and the topology pass are driven by the counters and
-	// topology loops below, which trigger them.
+	// Start launches the central jobs first: at once their Begin — the
+	// rollup's catch-up, which ran above, where the counters loop's Run
+	// waits for it — then each timed job on its grid, here retention; the
+	// rollup and the topology pass are driven by the counters and topology
+	// loops below, which trigger them.
 	h.add("central", 0, func(t time.Time) time.Time {
 		if next := m.jobs.Step(ctx, t); next.After(t) {
 			return next

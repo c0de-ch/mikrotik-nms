@@ -8,7 +8,8 @@
 // polls, when the loop whose reads it follows triggers it (Job.Driven,
 // Scheduler.Trigger): on that loop's goroutine, right after those reads,
 // exactly where it ran before it moved here. A job's Begin — its startup
-// catch-up — runs once per leadership, before the job's first run.
+// catch-up — runs once per leadership, before the job's first run; a loop
+// whose first writes must come after it waits for it (Scheduler.Begun).
 //
 // The scheduler runs jobs only while its Leader says this process leads.
 // Today there is one process per database (Always); a leader election plugs

@@ -430,11 +430,26 @@ func TestCentralJobsArePlannedAsWired(t *testing.T) {
 			noDeviceIO(t)
 			cfg := pollingOffConfig()
 			cfg.Pollers, cfg.TopologyInterval, cfg.FlowListen = mode, time.Minute, nil
-			m := NewManager(pollerTestDB(t), routeros.NewPool(), ws.NewHub(), cfg)
+			db := pollerTestDB(t)
+			// The minutes of an hour three before t0's, never rolled: only
+			// the start's catch-up reaches back that far (a flush re-rolls
+			// two hours).
+			mustCreateDevice(t, db, &queries.Device{ID: "d1", Identity: "d1", Address: "192.0.2.1"})
+			day := &pollingOffDay{t: t, db: db}
+			old := t0.Truncate(time.Hour).Add(-3 * time.Hour)
+			p, dm := day.minute("d1", old.Add(time.Minute))
+			day.insert([]queries.PortStatRow{p}, []queries.DeviceMinute{dm})
+			m := NewManager(db, routeros.NewPool(), ws.NewHub(), cfg)
 			clock := &testClock{t: t0}
 			m.now = clock.now
 			m.jobs.Step(context.Background(), t0)
 			st := jobStatus(m)
+			ph, err := queries.GetPortStatsSeries(db, queries.PortStats1h, "d1", "ether1", old, old.Add(time.Hour))
+			dh, derr := queries.ListDeviceHours(db, "d1", old, old.Add(time.Hour))
+			if err != nil || derr != nil || len(ph) != 1 || len(dh) != 1 || !m.PortStats().RolledThrough().Equal(t0.Truncate(time.Hour)) {
+				t.Errorf("after the start: hourly port rows %+v (%v), device hours %+v (%v), rolled through %v; "+
+					"want the hour three back caught up, through %v", ph, err, dh, derr, m.PortStats().RolledThrough(), t0.Truncate(time.Hour))
+			}
 			if mode == config.PollersLocal {
 				for _, name := range []string{centraljobs.JobPortRollup, centraljobs.JobTopology} {
 					if !st[name].Driven || !st[name].Next.IsZero() {

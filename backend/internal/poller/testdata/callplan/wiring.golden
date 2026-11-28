@@ -176,6 +176,7 @@ return
 == (*PortStatsCollector).Run in portstats.go
 {
 go c.hostsLoop(ctx)
+c.startupRollup()
 if !sleepCtx(ctx, portStatsStartupDelay) {
 return
 }

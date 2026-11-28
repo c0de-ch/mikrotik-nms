@@ -260,6 +260,33 @@ func (s *Scheduler) Trigger(name string, now time.Time) error {
 	return s.run(e, leadership{}, now, func() time.Time { return now })
 }
 
+// Begun returns once job name's Begin has run in this leadership: it runs it
+// at now on the caller's goroutine when it is still owed, and otherwise
+// waits for the run of the job that is going, if any — the Begin the
+// scheduler runs at the start of a leadership, say. It runs nothing else. A
+// loop whose first writes must come after a job's startup catch-up calls it
+// before them: the port-stats collector, before its first cycle. It returns
+// ErrNotLeading while this process does not lead, and the error of a Begin it
+// ran. A nil scheduler runs nothing.
+func (s *Scheduler) Begun(name string, now time.Time) error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	e := s.byName[name]
+	s.mu.Unlock()
+	if e == nil {
+		return fmt.Errorf("centraljobs: no job %q", name)
+	}
+	e.run.Lock()
+	defer e.run.Unlock()
+	cur := s.leadership()
+	if !cur.live() {
+		return ErrNotLeading
+	}
+	return s.beginOwed(cur, e, now, func() time.Time { return now })
+}
+
 // Status lists the jobs in the order they were added.
 func (s *Scheduler) Status() []JobStatus {
 	s.mu.Lock()
@@ -292,7 +319,7 @@ func (s *Scheduler) begin(lctx context.Context, now time.Time) leadership {
 	clock := func() time.Time { return now }
 	for _, e := range entries {
 		e.run.Lock()
-		s.beginOwed(l, e, now, clock)
+		_ = s.beginOwed(l, e, now, clock)
 		e.run.Unlock()
 	}
 	for _, e := range entries {
@@ -311,13 +338,14 @@ func (s *Scheduler) begin(lctx context.Context, now time.Time) leadership {
 	return l
 }
 
-// beginOwed runs e's Begin if it has not run in the leadership l. e.run held.
-func (s *Scheduler) beginOwed(l leadership, e *entry, now time.Time, clock func() time.Time) {
+// beginOwed runs e's Begin if it has not run in the leadership l, and
+// returns its error. e.run held.
+func (s *Scheduler) beginOwed(l leadership, e *entry, now time.Time, clock func() time.Time) error {
 	if e.Begin == nil || e.begun == l.gen {
-		return
+		return nil
 	}
 	e.begun = l.gen
-	_ = s.exec(l.ctx, e, e.Begin, now, clock, false)
+	return s.exec(l.ctx, e, e.Begin, now, clock, false)
 }
 
 // run is one run of e at start under its run lock, in the leadership l (the
@@ -330,7 +358,7 @@ func (s *Scheduler) run(e *entry, l leadership, start time.Time, clock func() ti
 	if !cur.live() || (l.ctx != nil && l.gen != cur.gen) {
 		return ErrNotLeading
 	}
-	s.beginOwed(cur, e, start, clock)
+	_ = s.beginOwed(cur, e, start, clock)
 	return s.exec(cur.ctx, e, e.Run, start, clock, true)
 }
 

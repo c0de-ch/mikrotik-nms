@@ -23,9 +23,10 @@ const (
 // device-hour rollup, retention and the topology pass. Start runs it on every
 // instance. With polling on, the loops whose reads a job follows drive it —
 // the port-stats flush the rollup, the topology loop the topology pass — so
-// each runs exactly where it ran before it moved; with polling off the
-// scheduler runs both on its own clock. Retention is on the scheduler's clock
-// either way.
+// each runs exactly where it ran before it moved, and the counters loop
+// waits for the rollup's catch-up before its first cycle, as it did when the
+// catch-up was its own; with polling off the scheduler runs both on its own
+// clock. Retention is on the scheduler's clock either way.
 func (m *Manager) wireCentralJobs() {
 	driven := m.cfg.PollersEnabled()
 
@@ -58,7 +59,15 @@ func (m *Manager) wireCentralJobs() {
 		Driven: driven,
 	})
 
-	m.portStats.UseRollup(func(now time.Time) {
-		_ = m.jobs.Trigger(centraljobs.JobPortRollup, now)
-	}, m.rollup.RolledThrough)
+	useRollup(m.portStats, m.jobs, m.rollup)
+}
+
+// useRollup hands c the rollup job of jobs: the catch-up its Run waits for,
+// the run each flush triggers, and how far the rollup got.
+func useRollup(c *PortStatsCollector, jobs *centraljobs.Scheduler, r *centraljobs.PortRollup) {
+	c.UseRollup(func(now time.Time) {
+		_ = jobs.Begun(centraljobs.JobPortRollup, now)
+	}, func(now time.Time) {
+		_ = jobs.Trigger(centraljobs.JobPortRollup, now)
+	}, r.RolledThrough)
 }

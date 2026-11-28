@@ -245,11 +245,12 @@ type PortStatsCollector struct {
 	reg       *ScheduleRegistry
 	// sink receives the device coverage of every flushed minute (nil = none).
 	sink CoverageSink
-	// flushed is told the end of every flush (UseRollup): the hourly rollup
-	// (centraljobs) rolls an hour the flush crossed; rolled is how far it
-	// has (RolledThrough). nil = no rollup wired.
-	flushed func(now time.Time)
-	rolled  func() time.Time
+	// The hourly rollup (UseRollup; nil = none wired): caughtUp returns once
+	// its startup catch-up is done, flushed is told the end of every flush
+	// (the rollup rolls an hour the flush crossed), rolled is how far it has
+	// got (RolledThrough).
+	caughtUp, flushed func(now time.Time)
+	rolled            func() time.Time
 
 	flushMu sync.Mutex // serializes flush (DB writes + rollup)
 
@@ -376,11 +377,14 @@ func (c *PortStatsCollector) UseCoverageSink(sink CoverageSink) {
 }
 
 // UseRollup wires the hourly rollup of what the collector flushes (the
-// centraljobs port rollup): flushed is called at the end of every flush, on
-// the flush's goroutine, so an hour is rolled the moment the flush crosses
-// it; rolled is how far the rollup has got (RolledThrough). Call before Run.
-func (c *PortStatsCollector) UseRollup(flushed func(now time.Time), rolled func() time.Time) {
-	c.flushed, c.rolled = flushed, rolled
+// centraljobs port rollup). caughtUp returns once the rollup's startup
+// catch-up is done — it runs it if nobody has yet — and Run calls it before
+// its first cycle, so the first flush comes after the catch-up, as when the
+// catch-up ran here; flushed is called at the end of every flush, on the
+// flush's goroutine, so an hour is rolled the moment the flush crosses it;
+// rolled is how far the rollup has got (RolledThrough). Call before Run.
+func (c *PortStatsCollector) UseRollup(caughtUp, flushed func(now time.Time), rolled func() time.Time) {
+	c.caughtUp, c.flushed, c.rolled = caughtUp, flushed, rolled
 }
 
 // fleetTierInterval is the schedule without a CadenceSource: Tier 0 at the
@@ -435,6 +439,8 @@ func PortHostsInterval(db *sql.DB) time.Duration {
 func (c *PortStatsCollector) Run(ctx context.Context) {
 	go c.hostsLoop(ctx)
 
+	c.startupRollup()
+
 	if !sleepCtx(ctx, portStatsStartupDelay) {
 		return
 	}
@@ -449,6 +455,15 @@ func (c *PortStatsCollector) Run(ctx context.Context) {
 		if !sleepCtx(ctx, wait) {
 			return
 		}
+	}
+}
+
+// startupRollup waits for the hourly rollup's startup catch-up (UseRollup),
+// running it here if the scheduler has not got to it yet: the counters
+// loop's first flush, whose minutes the rollups read, comes after it.
+func (c *PortStatsCollector) startupRollup() {
+	if c.caughtUp != nil {
+		c.caughtUp(c.now())
 	}
 }
 
