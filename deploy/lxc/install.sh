@@ -303,6 +303,18 @@ install -d -m 0755 -o "$SERVICE_USER" -g "$SERVICE_USER" "$INSTALL_PREFIX" "$INS
 install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$DATA_DIR"
 install -d -m 0750 -o root           -g "$SERVICE_USER" "$CONFIG_DIR"
 
+# ---- 5b. ping sockets for the service's group --------------------------------
+# Host pings (client watches, plain internet targets) use unprivileged ICMP
+# ping sockets: net.ipv4.ping_group_range must include the service's group.
+# Never narrows the range; a failure warns and the install goes on.
+if [[ -f "$SCRIPT_DIR/ping-sockets.sh" ]]; then
+    # shellcheck source=ping-sockets.sh
+    . "$SCRIPT_DIR/ping-sockets.sh"
+    allow_ping_sockets "$SERVICE_USER" || true
+else
+    warn "ping sockets: $SCRIPT_DIR/ping-sockets.sh is missing — host pings may report 'not permitted' (see docs/DEPLOYMENT.md)"
+fi
+
 # ---- 6. env file ------------------------------------------------------------
 
 # The device polling fence: the backend dials only inside
@@ -355,6 +367,11 @@ MIKROTIK_NMS_POLLERS=local
 # with this host's own subnets; adjust if the devices live elsewhere.
 MIKROTIK_NMS_ALLOWED_TARGET_CIDRS=${TARGET_CIDRS}
 
+# --- host pings (client watches, plain internet targets) ---
+# Where this host's own ICMP pings may go, checked after name resolution
+# (not the device fence above). Default everything; narrow it if wanted:
+# MIKROTIK_NMS_PROBE_CIDRS=0.0.0.0/0,::/0
+
 # --- frontend (Next.js standalone) ---
 PORT=3000
 HOSTNAME=127.0.0.1
@@ -387,6 +404,13 @@ fi
 if ! grep -Eq '^[#[:space:]]*MIKROTIK_NMS_FLOW_LISTEN=' "$ENV_FILE"; then
     printf '\n# --- flow collector (NetFlow v5/v9, IPFIX, sFlow over UDP) ---\n# Uncomment to accept flow exports (exporters must reach this host on udp/2055):\n# MIKROTIK_NMS_FLOW_LISTEN=:2055\n' >> "$ENV_FILE"
     log "added commented MIKROTIK_NMS_FLOW_LISTEN to $ENV_FILE (flow collector stays off until uncommented)"
+fi
+
+# The host pings' allow-list, discoverable on existing installs too; the
+# default (commented) lets them go anywhere. An existing line is left as is.
+if ! grep -Eq '^[#[:space:]]*MIKROTIK_NMS_PROBE_CIDRS=' "$ENV_FILE"; then
+    printf '\n# --- host pings (client watches, plain internet targets) ---\n# Where this host'"'"'s own ICMP pings may go (default everything); narrow it if wanted:\n# MIKROTIK_NMS_PROBE_CIDRS=0.0.0.0/0,::/0\n' >> "$ENV_FILE"
+    log "added commented MIKROTIK_NMS_PROBE_CIDRS to $ENV_FILE (host pings may go anywhere until narrowed)"
 fi
 
 # Existing installs predate the polling fence: add its keys once, with

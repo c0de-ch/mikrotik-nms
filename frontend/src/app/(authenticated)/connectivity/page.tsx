@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from "recharts";
-import { Globe, Loader2, Monitor, Pencil, Play, Plus, Radar, Trash2 } from "lucide-react";
+import { Globe, Loader2, Monitor, Pencil, Play, Plus, Radar, Router, Server, Trash2 } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -27,10 +27,12 @@ import {
   api,
   type Device,
   type DeviceAddress,
+  type HostProberState,
   type LoopEvent,
   type NetworkClient,
   type PingSample,
   type PingTarget,
+  type ProbeFrom,
   type SpeedSample,
   type SpeedTest,
   type TracerouteRun,
@@ -205,6 +207,42 @@ const quickAddTargets = [
   { label: "Google", address: "8.8.8.8" },
 ];
 
+// ProbeFromChoice picks where a target pings from: the NMS host's own ICMP
+// socket, or a RouterOS device (/ping over the API). A toggle pair like the
+// range buttons.
+function ProbeFromChoice({ value, onChange }: { value: ProbeFrom; onChange: (v: ProbeFrom) => void }) {
+  return (
+    <div className="flex flex-wrap gap-2" role="group" aria-label="Pings from">
+      <Button
+        type="button"
+        size="sm"
+        variant={value === "host" ? "default" : "outline"}
+        aria-pressed={value === "host"}
+        onClick={() => onChange("host")}
+      >
+        <Server className="mr-1.5 h-3.5 w-3.5" />
+        NMS host
+      </Button>
+      <Button
+        type="button"
+        size="sm"
+        variant={value === "device" ? "default" : "outline"}
+        aria-pressed={value === "device"}
+        onClick={() => onChange("device")}
+      >
+        <Router className="mr-1.5 h-3.5 w-3.5" />
+        A RouterOS device
+      </Button>
+    </div>
+  );
+}
+
+// proberBlocked: the NMS host cannot ping (its ping sockets are refused or
+// missing) — "off" is the instance's polling-off banner's to say.
+function proberBlocked(p: HostProberState | null): boolean {
+  return !!p && (p.status === "not_permitted" || p.status === "unsupported" || p.status === "error");
+}
+
 export default function ConnectivityPage() {
   const { token, user } = useAuth();
   const isAdmin = user?.role === "admin";
@@ -214,6 +252,8 @@ export default function ConnectivityPage() {
   const [clients, setClients] = useState<NetworkClient[]>([]);
   const [running, setRunning] = useState<Set<string>>(new Set());
   const [speedtests, setSpeedtests] = useState<SpeedTest[]>([]);
+  // Whether the NMS host can ping; null = not known (yet).
+  const [prober, setProber] = useState<HostProberState | null>(null);
 
   // Add / edit / delete dialog state
   const [addInternetOpen, setAddInternetOpen] = useState(false);
@@ -223,9 +263,16 @@ export default function ConnectivityPage() {
     device_id: "",
     src_interface: "",
     src_address: "",
+    probe_from: "host" as ProbeFrom,
   });
   const [watchOpen, setWatchOpen] = useState(false);
-  const [watchForm, setWatchForm] = useState({ mac: "", freeMac: "", label: "", device_id: "" });
+  const [watchForm, setWatchForm] = useState({
+    mac: "",
+    freeMac: "",
+    label: "",
+    device_id: "",
+    probe_from: "host" as ProbeFrom,
+  });
   const [editTarget, setEditTarget] = useState<PingTarget | null>(null);
   const [editForm, setEditForm] = useState({
     label: "",
@@ -234,6 +281,7 @@ export default function ConnectivityPage() {
     enabled: true,
     src_interface: "",
     src_address: "",
+    probe_from: "host" as ProbeFrom,
   });
   const [confirmDelete, setConfirmDelete] = useState<PingTarget | null>(null);
 
@@ -339,11 +387,17 @@ export default function ConnectivityPage() {
 
   const load = useCallback(() => {
     if (!token) return;
-    Promise.all([api.connectivity.targets(token), api.devices.list(token), api.connectivity.speedtests(token)])
-      .then(([t, d, st]) => {
+    Promise.all([
+      api.connectivity.targets(token),
+      api.devices.list(token),
+      api.connectivity.speedtests(token),
+      api.connectivity.prober(token).catch(() => null),
+    ])
+      .then(([t, d, st, p]) => {
         setTargets(t ?? []);
         setDevices(d ?? []);
         setSpeedtests(st ?? []);
+        setProber(p);
       })
       .catch(console.error);
   }, [token]);
@@ -365,10 +419,13 @@ export default function ConnectivityPage() {
 
   // Interface autocomplete for the source-interface input: refetch whenever
   // the device chosen in the add/edit internet-target dialog changes. Errors
-  // are ignored — the field stays a free-form text input either way.
+  // are ignored — the field stays a free-form text input either way. A
+  // target that pings from the host has no source box.
   const ifaceDeviceId = addInternetOpen
-    ? internetForm.device_id
-    : editTarget?.kind === "internet"
+    ? internetForm.probe_from === "device"
+      ? internetForm.device_id
+      : ""
+    : editTarget?.kind === "internet" && editForm.probe_from === "device"
       ? editForm.device_id
       : "";
   useEffect(() => {
@@ -582,16 +639,35 @@ export default function ConnectivityPage() {
     setDetailSpeed(st);
   };
 
+  // Where a sample or a traceroute was taken from, for the charts and the
+  // traceroute picker: the NMS host, its device by name, or "a device" (rows
+  // from before host pings, or a device since deleted).
+  const deviceNameOf = useCallback(
+    (id: string) => {
+      const d = devices.find((x) => x.id === id);
+      return d ? d.identity || d.address : "";
+    },
+    [devices],
+  );
+  const sourceOf = useCallback(
+    (s: { probe_from: ProbeFrom | ""; device_id: string }) =>
+      s.probe_from === "host" ? "NMS host" : deviceNameOf(s.device_id) || "a device",
+    [deviceNameOf],
+  );
+
   // Failed probes (error != "") chart as loss 100 / rtt null so outages are
-  // visible in the loss chart instead of silently missing.
+  // visible in the loss chart instead of silently missing. Each point says
+  // where it was taken from: a target moved to the host measures another
+  // path from then on.
   const chartData = useMemo(
     () =>
       detailPings.map((s) => ({
         time: timeLabel(s.recorded_at, range),
         rtt: s.error ? null : s.rtt_avg_ms,
         loss: s.error ? 100 : s.loss_pct,
+        from: sourceOf(s),
       })),
-    [detailPings, range],
+    [detailPings, range, sourceOf],
   );
 
   const signalData = useMemo(
@@ -692,6 +768,7 @@ export default function ConnectivityPage() {
       device_id: "",
       src_interface: "",
       src_address: "",
+      probe_from: "host",
     });
     setAddInternetOpen(true);
   };
@@ -703,18 +780,21 @@ export default function ConnectivityPage() {
       toast.error("Address is required");
       return;
     }
-    if (!internetForm.device_id) {
+    const fromDevice = internetForm.probe_from === "device";
+    if (fromDevice && !internetForm.device_id) {
       toast.error("Select the device that runs the probe");
       return;
     }
     try {
+      // The device and the source only go with a device-sourced target.
       await api.connectivity.createTarget(token, {
         kind: "internet",
         address: internetForm.address.trim(),
         label: internetForm.label.trim() || undefined,
-        device_id: internetForm.device_id,
-        src_interface: internetForm.src_interface.trim() || undefined,
-        src_address: internetForm.src_address.trim() || undefined,
+        probe_from: internetForm.probe_from,
+        device_id: fromDevice ? internetForm.device_id : undefined,
+        src_interface: fromDevice ? internetForm.src_interface.trim() || undefined : undefined,
+        src_address: fromDevice ? internetForm.src_address.trim() || undefined : undefined,
       });
       toast.success("Target added");
       setAddInternetOpen(false);
@@ -725,7 +805,7 @@ export default function ConnectivityPage() {
   };
 
   const openWatch = () => {
-    setWatchForm({ mac: "", freeMac: "", label: "", device_id: "" });
+    setWatchForm({ mac: "", freeMac: "", label: "", device_id: "", probe_from: "host" });
     setWatchOpen(true);
   };
 
@@ -746,7 +826,8 @@ export default function ConnectivityPage() {
         kind: "client",
         mac_address: mac,
         label: watchForm.label.trim() || undefined,
-        device_id: watchForm.device_id || undefined,
+        probe_from: watchForm.probe_from,
+        device_id: watchForm.probe_from === "device" ? watchForm.device_id || undefined : undefined,
       });
       toast.success("Client watch added");
       setWatchOpen(false);
@@ -757,6 +838,8 @@ export default function ConnectivityPage() {
   };
 
   const openEdit = (t: PingTarget) => {
+    // Prefilled with where it pings from now; a host-sourced target keeps
+    // its device, which the picker preselects when switched back.
     setEditForm({
       label: t.label,
       address: t.address,
@@ -764,6 +847,7 @@ export default function ConnectivityPage() {
       enabled: t.enabled,
       src_interface: t.src_interface,
       src_address: t.src_address,
+      probe_from: t.effective_probe_from ?? "host",
     });
     setEditTarget(t);
   };
@@ -771,12 +855,13 @@ export default function ConnectivityPage() {
   const submitEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!token || !editTarget) return;
+    const fromDevice = editForm.probe_from === "device";
     if (editTarget.kind === "internet") {
       if (!editForm.address.trim()) {
         toast.error("Address is required");
         return;
       }
-      if (!editForm.device_id) {
+      if (fromDevice && !editForm.device_id) {
         toast.error("Select the device that runs the probe");
         return;
       }
@@ -784,23 +869,28 @@ export default function ConnectivityPage() {
     try {
       const data: {
         label: string;
-        device_id: string;
         enabled: boolean;
+        probe_from: ProbeFrom;
+        device_id?: string;
         address?: string;
         src_interface?: string;
         src_address?: string;
       } = {
         label: editForm.label.trim(),
-        device_id: editForm.device_id,
         enabled: editForm.enabled,
+        probe_from: editForm.probe_from,
       };
+      // With the host chosen the device is left as stored: it is kept for
+      // switching back.
+      if (fromDevice) data.device_id = editForm.device_id;
       // For client targets the address is auto-resolved from mac_lookup;
       // never overwrite the cached value from the edit form.
       if (editTarget.kind === "internet") {
         data.address = editForm.address.trim();
-        // Empty string clears the probe source on the backend.
-        data.src_interface = editForm.src_interface.trim();
-        data.src_address = editForm.src_address.trim();
+        // Empty string clears the probe source on the backend — and the host
+        // cannot send from one.
+        data.src_interface = fromDevice ? editForm.src_interface.trim() : "";
+        data.src_address = fromDevice ? editForm.src_address.trim() : "";
       }
       await api.connectivity.updateTarget(token, editTarget.id, data);
       toast.success("Target updated");
@@ -1057,6 +1147,8 @@ export default function ConnectivityPage() {
   };
 
   const okCount = (list: PingTarget[]) => list.filter((t) => t.enabled && statusOf(t.last_sample) === "ok").length;
+  // Whether any enabled target pings from the host (the prober notice).
+  const hostTargetsEnabled = targets.some((t) => t.enabled && t.effective_probe_from === "host");
   const downNow = targets.filter((t) => t.enabled && statusOf(t.last_sample) === "down").length;
   const degradedNow = targets.filter((t) => t.enabled && statusOf(t.last_sample) === "degraded").length;
 
@@ -1076,13 +1168,21 @@ export default function ConnectivityPage() {
       : detailTarget.label || detailTarget.address
     : "";
 
-  // Shared cells: Probing device / Last RTT / Loss / Status / Updated.
-  const probingDeviceCell = (t: PingTarget) => (
-    <TableCell className="text-xs">
-      {t.device_name || (t.kind === "client" ? "auto" : "—")}
-      {t.device_id && weakSourceMark(t.device_id)}
-    </TableCell>
-  );
+  // Shared cells: Pings from / Last RTT / Loss / Status / Updated.
+  const pingsFromCell = (t: PingTarget) =>
+    t.effective_probe_from === "host" ? (
+      <TableCell className="text-xs" title={t.probe_from_reason}>
+        <span className="inline-flex items-center gap-1">
+          <Server className="h-3 w-3 text-muted-foreground" />
+          NMS host
+        </span>
+      </TableCell>
+    ) : (
+      <TableCell className="text-xs" title={t.probe_from_reason}>
+        {t.device_name || (t.kind === "client" ? "auto" : "—")}
+        {t.device_id && weakSourceMark(t.device_id)}
+      </TableCell>
+    );
   const rttCell = (t: PingTarget) => (
     <TableCell className="text-xs font-mono">{formatMs(t.last_sample?.rtt_avg_ms ?? null)}</TableCell>
   );
@@ -1140,7 +1240,7 @@ export default function ConnectivityPage() {
         <div>
           <h1 className="text-2xl font-bold">Connectivity</h1>
           <p className="text-sm text-muted-foreground">
-            Internet-path health and per-client reachability, probed from your RouterOS devices.
+            Internet-path health and per-client reachability, probed from the NMS host or your RouterOS devices.
           </p>
         </div>
         {isAdmin && (
@@ -1199,12 +1299,29 @@ export default function ConnectivityPage() {
         </Card>
       </div>
 
+      {/* The host may not ping: its targets record that, with the fix, and
+          nothing falls back to a device. */}
+      {prober && proberBlocked(prober) && hostTargetsEnabled && (
+        <Card>
+          <CardContent className="space-y-1 text-sm">
+            <p className="font-medium text-amber-700 dark:text-amber-400">
+              {prober.status === "not_permitted"
+                ? "Host pings are not permitted on the NMS host"
+                : "Host pings do not work on the NMS host"}
+            </p>
+            <p className="font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">{prober.detail}</p>
+            <p className="text-xs text-muted-foreground">Targets that ping from a device are not affected.</p>
+          </CardContent>
+        </Card>
+      )}
+
       {/* Internet targets */}
       <Card>
         <CardHeader>
           <CardTitle className="text-base">Internet targets</CardTitle>
           <p className="text-xs text-muted-foreground">
-            Fixed IPs / hostnames pinged from a chosen RouterOS device. Click a row for charts.
+            Fixed IPs / hostnames pinged from the NMS host, or from a router when a source VLAN or address is set. Click a
+            row for charts.
           </p>
         </CardHeader>
         <CardContent>
@@ -1236,7 +1353,7 @@ export default function ConnectivityPage() {
                 <TableRow>
                   <TableHead>Label</TableHead>
                   <TableHead>Address</TableHead>
-                  <TableHead>Probing device</TableHead>
+                  <TableHead>Pings from</TableHead>
                   <TableHead>Last RTT</TableHead>
                   <TableHead>Loss</TableHead>
                   <TableHead>Jitter</TableHead>
@@ -1263,7 +1380,7 @@ export default function ConnectivityPage() {
                         </div>
                       )}
                     </TableCell>
-                    {probingDeviceCell(t)}
+                    {pingsFromCell(t)}
                     {rttCell(t)}
                     {lossCell(t)}
                     <TableCell className="text-xs font-mono">{formatMs(t.last_sample?.jitter_ms ?? null)}</TableCell>
@@ -1283,8 +1400,8 @@ export default function ConnectivityPage() {
         <CardHeader>
           <CardTitle className="text-base">Watched clients</CardTitle>
           <p className="text-xs text-muted-foreground">
-            Clients followed by MAC — the current IP is resolved each cycle and pinged from the nearest
-            online device. Click a row for latency, signal and event history.
+            Clients followed by MAC — the current IP is resolved each cycle and pinged from the NMS host (or from a
+            device you choose). Click a row for latency, signal and event history.
           </p>
         </CardHeader>
         <CardContent>
@@ -1299,7 +1416,7 @@ export default function ConnectivityPage() {
                 <TableRow>
                   <TableHead>Client</TableHead>
                   <TableHead>Current IP</TableHead>
-                  <TableHead>Probing device</TableHead>
+                  <TableHead>Pings from</TableHead>
                   <TableHead>Last RTT</TableHead>
                   <TableHead>Loss</TableHead>
                   <TableHead>Status</TableHead>
@@ -1319,7 +1436,7 @@ export default function ConnectivityPage() {
                       <span className="ml-2 font-mono text-xs text-muted-foreground">{t.mac_address}</span>
                     </TableCell>
                     <TableCell className="font-mono text-xs">{t.address || "—"}</TableCell>
-                    {probingDeviceCell(t)}
+                    {pingsFromCell(t)}
                     {rttCell(t)}
                     {lossCell(t)}
                     {statusCell(t)}
@@ -1483,48 +1600,71 @@ export default function ConnectivityPage() {
                 />
               </div>
               <div className="space-y-2">
-                <Label>Probing device</Label>
-                <select
-                  className="flex h-8 w-full rounded-md border bg-transparent px-2 text-sm"
-                  value={internetForm.device_id}
-                  onChange={(e) => setInternetForm({ ...internetForm, device_id: e.target.value })}
-                  required
-                >
-                  <option value="">Select device…</option>
-                  {probeDeviceOptions(internetForm.device_id).map((d) => (
-                    <option key={d.id} value={d.id}>
-                      {probeDeviceLabel(d)}
-                    </option>
-                  ))}
-                </select>
-                <p className="text-xs text-muted-foreground">
-                  The RouterOS device that runs /ping. Only routers (class C3) are offered: a ping burst every cycle is CPU
-                  work for the device that sends it.
-                </p>
+                <Label>Pings from</Label>
+                <ProbeFromChoice
+                  value={internetForm.probe_from}
+                  onChange={(v) => setInternetForm({ ...internetForm, probe_from: v })}
+                />
               </div>
-              <div className="space-y-3 rounded-md border p-3">
-                <div className="space-y-2">
-                  <Label>Source interface (VLAN)</Label>
-                  <Input
-                    list="src-iface-options"
-                    value={internetForm.src_interface}
-                    onChange={(e) => setInternetForm({ ...internetForm, src_interface: e.target.value })}
-                    placeholder="e.g. vlan88"
-                  />
+              {internetForm.probe_from === "host" ? (
+                <div className="space-y-1">
+                  <p className="text-xs text-muted-foreground">
+                    Pinged from the NMS host&apos;s own ICMP socket — no device CPU is used. A source VLAN or address
+                    needs a device.
+                  </p>
+                  {proberBlocked(prober) && (
+                    <p className="text-xs text-amber-700 dark:text-amber-400">
+                      The NMS host cannot ping right now: {prober?.detail}
+                    </p>
+                  )}
                 </div>
-                <div className="space-y-2">
-                  <Label>Source address</Label>
-                  <Input
-                    value={internetForm.src_address}
-                    onChange={(e) => setInternetForm({ ...internetForm, src_address: e.target.value })}
-                    placeholder="e.g. 192.168.88.2"
-                    className="font-mono"
-                  />
-                </div>
-                <p className="text-xs text-muted-foreground">
-                  Optional — probe from a specific VLAN/ISP path instead of the default route.
-                </p>
-              </div>
+              ) : (
+                <>
+                  <div className="space-y-2">
+                    <Label>Probing device</Label>
+                    <select
+                      className="flex h-8 w-full rounded-md border bg-transparent px-2 text-sm"
+                      value={internetForm.device_id}
+                      onChange={(e) => setInternetForm({ ...internetForm, device_id: e.target.value })}
+                      required
+                    >
+                      <option value="">Select device…</option>
+                      {probeDeviceOptions(internetForm.device_id).map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {probeDeviceLabel(d)}
+                        </option>
+                      ))}
+                    </select>
+                    <p className="text-xs text-muted-foreground">
+                      The RouterOS device that runs /ping. Only routers (class C3) are offered: a ping burst every cycle
+                      is CPU work for the device that sends it.
+                    </p>
+                  </div>
+                  <div className="space-y-3 rounded-md border p-3">
+                    <div className="space-y-2">
+                      <Label>Source interface (VLAN)</Label>
+                      <Input
+                        list="src-iface-options"
+                        value={internetForm.src_interface}
+                        onChange={(e) => setInternetForm({ ...internetForm, src_interface: e.target.value })}
+                        placeholder="e.g. vlan88"
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      <Label>Source address</Label>
+                      <Input
+                        value={internetForm.src_address}
+                        onChange={(e) => setInternetForm({ ...internetForm, src_address: e.target.value })}
+                        placeholder="e.g. 192.168.88.2"
+                        className="font-mono"
+                      />
+                    </div>
+                    <p className="text-xs text-muted-foreground">
+                      Optional — probe from a specific VLAN/ISP path instead of the default route.
+                    </p>
+                  </div>
+                </>
+              )}
               <Button type="submit" className="w-full">
                 Add target
               </Button>
@@ -1575,21 +1715,44 @@ export default function ConnectivityPage() {
                 />
               </div>
               <div className="space-y-2">
-                <Label>Probing device (optional)</Label>
-                <select
-                  className="flex h-8 w-full rounded-md border bg-transparent px-2 text-sm"
-                  value={watchForm.device_id}
-                  onChange={(e) => setWatchForm({ ...watchForm, device_id: e.target.value })}
-                >
-                  <option value="">(auto — follow client)</option>
-                  {probeDeviceOptions(watchForm.device_id).map((d) => (
-                    <option key={d.id} value={d.id}>
-                      {probeDeviceLabel(d)}
-                    </option>
-                  ))}
-                </select>
-                <p className="text-xs text-muted-foreground">Only routers (class C3) can be pinned as the probing device.</p>
+                <Label>Pings from</Label>
+                <ProbeFromChoice
+                  value={watchForm.probe_from}
+                  onChange={(v) => setWatchForm({ ...watchForm, probe_from: v })}
+                />
               </div>
+              {watchForm.probe_from === "host" ? (
+                <div className="space-y-1">
+                  <p className="text-xs text-muted-foreground">
+                    The client&apos;s current IP is looked up each cycle and pinged from the NMS host — no device CPU is
+                    used. Its WiFi signal still comes from the access point&apos;s registration table.
+                  </p>
+                  {proberBlocked(prober) && (
+                    <p className="text-xs text-amber-700 dark:text-amber-400">
+                      The NMS host cannot ping right now: {prober?.detail}
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <Label>Probing device (optional)</Label>
+                  <select
+                    className="flex h-8 w-full rounded-md border bg-transparent px-2 text-sm"
+                    value={watchForm.device_id}
+                    onChange={(e) => setWatchForm({ ...watchForm, device_id: e.target.value })}
+                  >
+                    <option value="">(auto — follow client)</option>
+                    {probeDeviceOptions(watchForm.device_id).map((d) => (
+                      <option key={d.id} value={d.id}>
+                        {probeDeviceLabel(d)}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-xs text-muted-foreground">
+                    Only routers (class C3) can be pinned as the probing device.
+                  </p>
+                </div>
+              )}
               <Button type="submit" className="w-full">
                 Watch client
               </Button>
@@ -1627,26 +1790,56 @@ export default function ConnectivityPage() {
                 </div>
               )}
               <div className="space-y-2">
-                <Label>Probing device{editTarget?.kind === "client" ? " (optional)" : ""}</Label>
-                <select
-                  className="flex h-8 w-full rounded-md border bg-transparent px-2 text-sm"
-                  value={editForm.device_id}
-                  onChange={(e) => setEditForm({ ...editForm, device_id: e.target.value })}
-                >
-                  <option value="">
-                    {editTarget?.kind === "client" ? "(auto — follow client)" : "Select device…"}
-                  </option>
-                  {probeDeviceOptions(editForm.device_id).map((d) => (
-                    <option key={d.id} value={d.id}>
-                      {probeDeviceLabel(d)}
-                    </option>
-                  ))}
-                </select>
-                {weakSourceNote(editForm.device_id) ?? (
-                  <p className="text-xs text-muted-foreground">Only routers (class C3) are offered as probing devices.</p>
-                )}
+                <Label>Pings from</Label>
+                <ProbeFromChoice
+                  value={editForm.probe_from}
+                  onChange={(v) => setEditForm({ ...editForm, probe_from: v })}
+                />
               </div>
-              {editTarget?.kind === "internet" && (
+              {editForm.probe_from === "host" && (
+                <div className="space-y-1">
+                  <p className="text-xs text-muted-foreground">
+                    {editTarget?.kind === "client"
+                      ? "The client's current IP is pinged from the NMS host."
+                      : "Pinged from the NMS host's own ICMP socket — no device CPU is used."}
+                    {editTarget?.device_name &&
+                      ` ${editTarget.device_name} stays stored with it, for switching back.`}
+                  </p>
+                  {editTarget?.kind === "internet" && (editTarget.src_interface || editTarget.src_address) && (
+                    <p className="text-xs text-amber-700 dark:text-amber-400">
+                      The source interface and address will be cleared — the NMS host pings over its own route.
+                    </p>
+                  )}
+                  {proberBlocked(prober) && (
+                    <p className="text-xs text-amber-700 dark:text-amber-400">
+                      The NMS host cannot ping right now: {prober?.detail}
+                    </p>
+                  )}
+                </div>
+              )}
+              {editForm.probe_from === "device" && (
+                <div className="space-y-2">
+                  <Label>Probing device{editTarget?.kind === "client" ? " (optional)" : ""}</Label>
+                  <select
+                    className="flex h-8 w-full rounded-md border bg-transparent px-2 text-sm"
+                    value={editForm.device_id}
+                    onChange={(e) => setEditForm({ ...editForm, device_id: e.target.value })}
+                  >
+                    <option value="">
+                      {editTarget?.kind === "client" ? "(auto — follow client)" : "Select device…"}
+                    </option>
+                    {probeDeviceOptions(editForm.device_id).map((d) => (
+                      <option key={d.id} value={d.id}>
+                        {probeDeviceLabel(d)}
+                      </option>
+                    ))}
+                  </select>
+                  {weakSourceNote(editForm.device_id) ?? (
+                    <p className="text-xs text-muted-foreground">Only routers (class C3) are offered as probing devices.</p>
+                  )}
+                </div>
+              )}
+              {editTarget?.kind === "internet" && editForm.probe_from === "device" && (
                 <div className="space-y-3 rounded-md border p-3">
                   <div className="space-y-2">
                     <Label>Source interface (VLAN)</Label>
@@ -1730,7 +1923,9 @@ export default function ConnectivityPage() {
                   {detailTarget.kind === "client"
                     ? `${detailTarget.mac_address}${detailTarget.address ? ` · ${detailTarget.address}` : ""}`
                     : detailTarget.address}
-                  {detailTarget.device_name && ` · via ${detailTarget.device_name}`}
+                  {detailTarget.effective_probe_from === "host"
+                    ? " · from the NMS host"
+                    : detailTarget.device_name && ` · via ${detailTarget.device_name}`}
                 </p>
                 <div className="flex gap-1">
                   {rangeKeys.map((r) => (
@@ -1767,7 +1962,13 @@ export default function ConnectivityPage() {
                         <CartesianGrid strokeDasharray="3 3" />
                         <XAxis dataKey="time" tick={{ fontSize: 11 }} interval="preserveStartEnd" />
                         <YAxis tick={{ fontSize: 11 }} tickFormatter={(v) => `${v} ms`} />
-                        <Tooltip formatter={(value) => formatMs(Number(value))} />
+                        <Tooltip
+                          formatter={(value) => formatMs(Number(value))}
+                          labelFormatter={(label, payload) => {
+                            const from = payload?.[0]?.payload?.from;
+                            return from ? `${label} · ${from}` : label;
+                          }}
+                        />
                         <Area
                           type="monotone"
                           dataKey="rtt"
@@ -1818,7 +2019,7 @@ export default function ConnectivityPage() {
                         >
                           {traceRuns.map((r) => (
                             <option key={r.id} value={r.id}>
-                              {formatDateTime(r.recorded_at)}
+                              {formatDateTime(r.recorded_at)} · {sourceOf(r)}
                             </option>
                           ))}
                         </select>
@@ -1835,6 +2036,11 @@ export default function ConnectivityPage() {
                       )}
                     </div>
                   </div>
+                  {displayedTraceRun && (
+                    <p className="text-xs text-muted-foreground">
+                      {`Traced from ${displayedTraceRun.probe_from === "host" ? "the NMS host" : sourceOf(displayedTraceRun)}.`}
+                    </p>
+                  )}
                   {!displayedTraceRun ? (
                     <p className="text-sm text-muted-foreground">
                       No traceroutes yet.{isAdmin ? " Run one to capture the current path." : ""} One is

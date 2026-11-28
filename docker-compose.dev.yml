@@ -7,7 +7,8 @@ services:
       - "8080:8080"
       # Flow collector: off unless FLOW_LISTEN is set. Exporters are identified
       # by their UDP source IP. Rootful Docker, default iptables: kept, just
-      # uncomment below. Rootful with "iptables": false: `network_mode: host`.
+      # uncomment below. Rootful with "iptables": false: `network_mode: host`,
+      # without the `sysctls:` key below.
       # Rootless: `network_mode: host` does NOT reach the real host — keep the
       # mapping and set DOCKERD_ROOTLESS_ROOTLESSKIT_PORT_DRIVER=slirp4netns
       # (or use pasta). Details in docker-compose.yml.
@@ -20,10 +21,18 @@ services:
       - MIKROTIK_NMS_LISTEN=:8080
       - MIKROTIK_NMS_JWT_SECRET=dev-secret-change-me
       # A dev stack polls nothing unless you opt in: POLLERS=local plus the
-      # subnet(s) of the (lab) devices it may reach.
+      # subnet(s) of the (lab) devices it may reach. Its own pings stay in
+      # those subnets too unless PROBE_CIDRS says otherwise.
       - MIKROTIK_NMS_POLLERS=${POLLERS:-off}
       - MIKROTIK_NMS_ALLOWED_TARGET_CIDRS=${ALLOWED_TARGET_CIDRS:-}
+      - MIKROTIK_NMS_PROBE_CIDRS=${PROBE_CIDRS:-${ALLOWED_TARGET_CIDRS:-127.0.0.0/8}}
       - MIKROTIK_NMS_FLOW_LISTEN=${FLOW_LISTEN:-}
+    # Host pings use unprivileged ICMP ping sockets: let the backend's group
+    # (root, gid 0, in this image) open them. Delete it with `network_mode:
+    # host` (Docker refuses net.* sysctls there; the host's range must then
+    # include gid 0). Details in docker-compose.yml.
+    sysctls:
+      net.ipv4.ping_group_range: "0 0"
     command: ["mikrotik-nms"]
 
   frontend:

@@ -206,12 +206,44 @@ func (h *callPlan) checkOutcome() (problems []string) {
 	if n := count(`SELECT COUNT(*) FROM device_audit_runs WHERE kind != ?`, queries.AuditKindAudit); n != 0 {
 		fail("%d diagnose passes ran: no alert was open in this hour", n)
 	}
-	for _, target := range []string{"internet", "watch"} {
-		ok := count(`SELECT COUNT(*) FROM ping_samples WHERE target_id = ? AND device_id = 'rtr' AND error = '' AND received > 0`, target)
-		failed := count(`SELECT COUNT(*) FROM ping_samples WHERE target_id = ? AND (error != '' OR device_id != 'rtr')`, target)
-		if ok < 120 || failed > 0 {
-			fail("ping target %q: %d answered samples from the router and %d others, want one every 30 s and nothing else", target, ok, failed)
+	// The internet target and the watch ping from the NMS host, the per-path
+	// target from the router: every sample answered, from where it should be.
+	for _, c := range []struct{ target, from, device string }{
+		{"internet", queries.ProbeFromHost, ""},
+		{"watch", queries.ProbeFromHost, ""},
+		{"isp", queries.ProbeFromDevice, "rtr"},
+	} {
+		const answered = `COALESCE(probe_from, '') = ? AND device_id = ? AND error = '' AND received > 0`
+		ok := count(`SELECT COUNT(*) FROM ping_samples WHERE target_id = ? AND `+answered, c.target, c.from, c.device)
+		others := count(`SELECT COUNT(*) FROM ping_samples WHERE target_id = ? AND NOT (`+answered+`)`, c.target, c.from, c.device)
+		if ok < 120 || others > 0 {
+			fail("ping target %q: %d answered samples from %s %q and %d others, want one every 30 s and nothing else",
+				c.target, ok, c.from, c.device, others)
 		}
+	}
+	// The host prober saw the host-sourced targets' bursts — the connectivity
+	// setting's count each — and never the per-path target's; no device was
+	// sent a /ping but the per-path one (on the router, with its interface).
+	var watchAddr string
+	if err := h.db.QueryRow(`SELECT address FROM ping_targets WHERE id = 'watch'`).Scan(&watchAddr); err != nil {
+		fail("call plan: the watch's address: %v", err)
+	}
+	perTarget, counts, traces := h.hostProbe.bursts()
+	if perTarget[planInternetTarget] < 120 || perTarget[watchAddr] < 120 || perTarget[planISPTarget] != 0 ||
+		len(counts) != 1 || counts[defaultConnectivityPingCount] == 0 || traces != 0 {
+		fail("the host prober was asked for %v bursts (counts %v) and %d traceroutes; want one every 30 s for %s and the watch's %s, "+
+			"of %d echo requests, none for %s, no traceroute", perTarget, counts, traces, planInternetTarget, watchAddr,
+			defaultConnectivityPingCount, planISPTarget)
+	}
+	for _, d := range h.devices {
+		for _, c := range d.calls() {
+			if c.command == "/ping" && (d.id != "rtr" || !strings.Contains(c.key, "=interface=")) {
+				fail("%s was sent %s at +%s: only the per-path target pings from a device (rtr, with its interface)", d.id, c.key, c.at)
+			}
+		}
+	}
+	if n := count(`SELECT COUNT(*) FROM traceroute_runs`); n != 0 {
+		fail("%d traceroutes were captured: every probe of the hour is answered", n)
 	}
 	if n := count(`SELECT COUNT(*) FROM client_signal_samples WHERE mac_address = ? AND signal_dbm IS NOT NULL`, planWatchedMAC); n < 120 {
 		fail("%d signal samples of the watched client, want one per registration read of its access point (every 30 s)", n)

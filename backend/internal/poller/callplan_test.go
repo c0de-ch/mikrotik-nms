@@ -64,7 +64,7 @@ var planBudgets = map[string]planBudget{
 	"ap-ac": {perMinute: 5, oneMinute: 10},  // C1 access point:        4.18 a minute today,  8 in its busiest
 	"sw24":  {perMinute: 8, oneMinute: 20},  // C2 switch, 24 ports:    6.78 a minute today, 17 in its busiest
 	"ap-ax": {perMinute: 13, oneMinute: 23}, // C3 access point:       12.15 a minute today, 20 in its busiest
-	"rtr":   {perMinute: 15, oneMinute: 30}, // C3 router, two probes: 13.73 a minute today, 28 in its busiest
+	"rtr":   {perMinute: 15, oneMinute: 30}, // C3 router, one per-path probe: 11.73 a minute today, 26 in its busiest
 }
 
 // planBusiestCeilings bound the busiest minute after start-up by what each
@@ -78,7 +78,7 @@ var planBusiestCeilings = map[string]int{
 	"ap-ac": devclass.BudgetOf(devclass.C1).CommandsPerMin, // 12: 8 today
 	"sw24":  devclass.BudgetOf(devclass.C2).CommandsPerMin, // 30: 17 today
 	"ap-ax": devclass.BudgetOf(devclass.C3).CommandsPerMin, // 120: 20 today
-	"rtr":   devclass.BudgetOf(devclass.C3).CommandsPerMin, // 120: 28 today
+	"rtr":   devclass.BudgetOf(devclass.C3).CommandsPerMin, // 120: 26 today
 }
 
 // printsWithoutProplist are the prints the loops send whole today: neither a

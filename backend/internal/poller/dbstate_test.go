@@ -227,14 +227,17 @@ var dbTables = []dbTable{
 		times:   map[string]dbClock{"last_seen": sqliteNow},
 	},
 	{
-		name:    "ping_samples",
-		writers: []string{"ConnectivityPoller.persistAndPublish → queries.InsertPingSample"},
-		times:   map[string]dbClock{"recorded_at": goNow},
+		name: "ping_samples",
+		writers: []string{"ConnectivityPoller.persistAndPublish (the device groups' /ping, probeFromHost's host bursts) " +
+			"→ queries.InsertPingSample"},
+		times: map[string]dbClock{"recorded_at": goNow},
+		unstable: map[string]string{"id": "ConnectivityPoller.poll probes from the host and from each device on goroutines " +
+			"of their own: the order of their inserts is random"},
 	},
 	{
 		name:     "ping_targets",
 		writers:  []string{"ConnectivityPoller.poll → queries.UpdatePingTargetAddress: a client watch's address"},
-		seedOnly: []string{"kind", "mac_address", "label", "device_id", "enabled", "created_at", "src_address", "src_interface"},
+		seedOnly: []string{"kind", "mac_address", "label", "device_id", "enabled", "created_at", "src_address", "src_interface", "probe_from"},
 	},
 	{
 		name:    "port_hosts",
@@ -294,7 +297,7 @@ var dbEmptyTables = map[string]string{
 	"password_reset_tokens":    "written only by the API",
 	"speed_samples":            "the speed-test loop is not part of the hour, and no test is configured",
 	"speed_tests":              "written only by the API",
-	"traceroute_runs":          "a traceroute is captured on demand, or when an internet target loses at least traceroute_loss_threshold (off by default): every probe of the hour is answered",
+	"traceroute_runs":          "a traceroute is captured on demand, or when an internet target — host- or device-sourced — loses at least traceroute_loss_threshold: every probe of the hour is answered",
 	"traffic_samples":          "the on-demand live stream (TrafficManager) is not part of the hour: nobody subscribes",
 	"upgrade_job_devices":      "firmware upgrades are an admin's action",
 	"upgrade_jobs":             "firmware upgrades are an admin's action",

@@ -37,6 +37,8 @@ var rawNetworkAllowed = map[string]string{
 	"internal/mailer/mailer.go":     "SMTP to the configured mail server",
 	"internal/resolver/resolver.go": "DNS queries to the configured resolvers",
 	"cmd/flowreplay/main.go":        "dev tool: sends synthetic flow datagrams to a collector",
+	"internal/icmpprobe/socket_linux.go": "the host ICMP prober's unprivileged ping sockets (SOCK_DGRAM ICMP/ICMPv6): " +
+		"echo requests to ping targets inside MIKROTIK_NMS_PROBE_CIDRS, only with polling on (icmpprobe.SetPolicy)",
 }
 
 // rawNetworkCalls are the selectors that open a connection or a datagram
@@ -49,6 +51,10 @@ var rawNetworkCalls = map[string]map[string]bool{
 	},
 	"crypto/tls": {"Dial": true, "DialWithDialer": true, "Dialer": true},
 	"net/smtp":   {"Dial": true},
+	// ICMP sockets, and raw socket(2) calls of any kind.
+	"golang.org/x/net/icmp": {"ListenPacket": true},
+	"syscall":               {"Socket": true},
+	"golang.org/x/sys/unix": {"Socket": true},
 }
 
 // sourceFile is one non-test Go file of the backend module.

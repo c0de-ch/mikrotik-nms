@@ -22,6 +22,11 @@ import (
 // /ping (and /tool/traceroute) as =src-address= / =interface= when non-empty,
 // so the probe leaves FROM a specific VLAN interface / source IP (multi-ISP,
 // policy-routed networks).
+//
+// ProbeFrom is where it pings from (EffectiveProbeFrom): the NMS host's own
+// ICMP prober ("host", the default) or a RouterOS device ("device"). A
+// host-sourced target keeps its DeviceID, so setting it back to a device
+// restores that device.
 type PingTarget struct {
 	ID           string    `json:"id"`
 	Kind         string    `json:"kind"`
@@ -33,11 +38,52 @@ type PingTarget struct {
 	SrcInterface string    `json:"src_interface"`
 	Enabled      bool      `json:"enabled"`
 	CreatedAt    time.Time `json:"created_at"`
+	ProbeFrom    string    `json:"probe_from"`
+}
+
+// Where a target pings from (ping_targets.probe_from), and where a sample or
+// a traceroute was taken from (their probe_from).
+const (
+	ProbeFromHost   = "host"
+	ProbeFromDevice = "device"
+)
+
+// ValidProbeFrom reports a value ping_targets.probe_from may hold.
+func ValidProbeFrom(s string) bool { return s == ProbeFromHost || s == ProbeFromDevice }
+
+// HasProbeSource reports whether the target names a source address or
+// interface — which only a RouterOS device can send from.
+func (t *PingTarget) HasProbeSource() bool { return t.SrcAddress != "" || t.SrcInterface != "" }
+
+// EffectiveProbeFrom is where the target pings from: a RouterOS device when
+// it has a source address or interface (/ping =src-address= / =interface=)
+// or is set to "device"; the NMS host otherwise.
+func (t *PingTarget) EffectiveProbeFrom() string {
+	if t.HasProbeSource() || t.ProbeFrom == ProbeFromDevice {
+		return ProbeFromDevice
+	}
+	return ProbeFromHost
+}
+
+// probeFromFor is the choice stored for t: its own, or — none given — the
+// migration's default: a device when a source is set, else the host.
+func probeFromFor(t *PingTarget) string {
+	if ValidProbeFrom(t.ProbeFrom) {
+		return t.ProbeFrom
+	}
+	if t.HasProbeSource() {
+		return ProbeFromDevice
+	}
+	return ProbeFromHost
 }
 
 // PingSample is the outcome of one /ping burst. Error != "" means the probe
 // could not run (device offline / no API connection / no known IP / trap);
 // such samples have Sent = 0 and nil RTTs.
+//
+// ProbeFrom is where it was taken from: "host" (DeviceID is then "") or
+// "device"; "" for a sample recorded before host pings existed, when every
+// probe ran on the device in DeviceID.
 type PingSample struct {
 	ID         int64     `json:"id"`
 	TargetID   string    `json:"target_id"`
@@ -52,6 +98,7 @@ type PingSample struct {
 	JitterMs   *float64  `json:"jitter_ms"`
 	Error      string    `json:"error"`
 	RecordedAt time.Time `json:"recorded_at"`
+	ProbeFrom  string    `json:"probe_from"`
 }
 
 // ClientSignalSample is a wifi signal reading for a watched client, captured
@@ -68,26 +115,29 @@ type ClientSignalSample struct {
 	RecordedAt time.Time `json:"recorded_at"`
 }
 
+// CreatePingTarget stores t. Without a ProbeFrom of its own it gets the
+// default (probeFromFor), which t then carries.
 func CreatePingTarget(db *sql.DB, t *PingTarget) error {
 	enabled := 0
 	if t.Enabled {
 		enabled = 1
 	}
+	t.ProbeFrom = probeFromFor(t)
 	_, err := db.Exec(
-		`INSERT INTO ping_targets (id, kind, address, mac_address, label, device_id, src_address, src_interface, enabled)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		t.ID, t.Kind, t.Address, t.MACAddress, t.Label, t.DeviceID, t.SrcAddress, t.SrcInterface, enabled,
+		`INSERT INTO ping_targets (id, kind, address, mac_address, label, device_id, src_address, src_interface, enabled, probe_from)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.ID, t.Kind, t.Address, t.MACAddress, t.Label, t.DeviceID, t.SrcAddress, t.SrcInterface, enabled, t.ProbeFrom,
 	)
 	return err
 }
 
-const pingTargetCols = `id, kind, address, mac_address, label, device_id, src_address, src_interface, enabled, created_at`
+const pingTargetCols = `id, kind, address, mac_address, label, device_id, src_address, src_interface, enabled, created_at, probe_from`
 
 func scanPingTarget(scanner interface{ Scan(...interface{}) error }) (*PingTarget, error) {
 	t := &PingTarget{}
 	var enabled int
 	err := scanner.Scan(&t.ID, &t.Kind, &t.Address, &t.MACAddress, &t.Label, &t.DeviceID,
-		&t.SrcAddress, &t.SrcInterface, &enabled, &t.CreatedAt)
+		&t.SrcAddress, &t.SrcInterface, &enabled, &t.CreatedAt, &t.ProbeFrom)
 	if err != nil {
 		return nil, err
 	}
@@ -141,15 +191,18 @@ func GetPingTarget(db *sql.DB, id string) (*PingTarget, error) {
 	return scanPingTarget(row)
 }
 
+// UpdatePingTarget writes t over its row; a ProbeFrom left empty is the
+// default, as on create.
 func UpdatePingTarget(db *sql.DB, t *PingTarget) error {
 	enabled := 0
 	if t.Enabled {
 		enabled = 1
 	}
+	t.ProbeFrom = probeFromFor(t)
 	_, err := db.Exec(
 		`UPDATE ping_targets SET kind=?, address=?, mac_address=?, label=?, device_id=?,
-		        src_address=?, src_interface=?, enabled=? WHERE id=?`,
-		t.Kind, t.Address, t.MACAddress, t.Label, t.DeviceID, t.SrcAddress, t.SrcInterface, enabled, t.ID,
+		        src_address=?, src_interface=?, enabled=?, probe_from=? WHERE id=?`,
+		t.Kind, t.Address, t.MACAddress, t.Label, t.DeviceID, t.SrcAddress, t.SrcInterface, enabled, t.ProbeFrom, t.ID,
 	)
 	return err
 }
@@ -181,10 +234,10 @@ func InsertPingSample(db *sql.DB, s *PingSample) error {
 	}
 	res, err := db.Exec(
 		`INSERT INTO ping_samples (target_id, device_id, address, sent, received, loss_pct,
-		    rtt_min_ms, rtt_avg_ms, rtt_max_ms, jitter_ms, error, recorded_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		    rtt_min_ms, rtt_avg_ms, rtt_max_ms, jitter_ms, error, recorded_at, probe_from)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		s.TargetID, s.DeviceID, s.Address, s.Sent, s.Received, s.LossPct,
-		s.RTTMinMs, s.RTTAvgMs, s.RTTMaxMs, s.JitterMs, s.Error, s.RecordedAt,
+		s.RTTMinMs, s.RTTAvgMs, s.RTTMaxMs, s.JitterMs, s.Error, s.RecordedAt, nullString(s.ProbeFrom),
 	)
 	if err != nil {
 		return err
@@ -194,12 +247,12 @@ func InsertPingSample(db *sql.DB, s *PingSample) error {
 }
 
 const pingSampleCols = `id, target_id, device_id, address, sent, received, loss_pct,
-	rtt_min_ms, rtt_avg_ms, rtt_max_ms, jitter_ms, error, recorded_at`
+	rtt_min_ms, rtt_avg_ms, rtt_max_ms, jitter_ms, error, recorded_at, COALESCE(probe_from, '')`
 
 func scanPingSample(scanner interface{ Scan(...interface{}) error }) (*PingSample, error) {
 	s := &PingSample{}
 	err := scanner.Scan(&s.ID, &s.TargetID, &s.DeviceID, &s.Address, &s.Sent, &s.Received, &s.LossPct,
-		&s.RTTMinMs, &s.RTTAvgMs, &s.RTTMaxMs, &s.JitterMs, &s.Error, &s.RecordedAt)
+		&s.RTTMinMs, &s.RTTAvgMs, &s.RTTMaxMs, &s.JitterMs, &s.Error, &s.RecordedAt, &s.ProbeFrom)
 	return s, err
 }
 
@@ -316,6 +369,10 @@ func GetClientSignalSamples(db *sql.DB, mac string, from, to time.Time, limit in
 // wire-contract json tags. queries does not import internal/routeros: the
 // apply half (internal/ingest) links queries, and it must not link the device
 // package (internal/fences).
+//
+// ProbeFrom and DeviceID are where the run was traced from: "host", or
+// "device" and that device; both "" for a run stored before host pings
+// existed (a device, not recorded).
 type TracerouteRun struct {
 	ID         int64                     `json:"id"`
 	TargetID   string                    `json:"target_id"`
@@ -323,6 +380,8 @@ type TracerouteRun struct {
 	Hops       []edgeproto.TracerouteHop `json:"hops"`
 	Error      string                    `json:"error"`
 	RecordedAt time.Time                 `json:"recorded_at"`
+	ProbeFrom  string                    `json:"probe_from"`
+	DeviceID   string                    `json:"device_id"`
 }
 
 // InsertTracerouteRun persists a run, filling in RecordedAt (now, if unset) and
@@ -339,9 +398,9 @@ func InsertTracerouteRun(db *sql.DB, r *TracerouteRun) error {
 		return err
 	}
 	res, err := db.Exec(
-		`INSERT INTO traceroute_runs (target_id, address, hops, error, recorded_at)
-		 VALUES (?, ?, ?, ?, ?)`,
-		r.TargetID, r.Address, string(hops), r.Error, r.RecordedAt,
+		`INSERT INTO traceroute_runs (target_id, address, hops, error, recorded_at, probe_from, device_id)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		r.TargetID, r.Address, string(hops), r.Error, r.RecordedAt, nullString(r.ProbeFrom), nullString(r.DeviceID),
 	)
 	if err != nil {
 		return err
@@ -354,7 +413,8 @@ func InsertTracerouteRun(db *sql.DB, r *TracerouteRun) error {
 // parsed from the JSON column (never nil).
 func GetTracerouteRuns(db *sql.DB, targetID string, limit int) ([]TracerouteRun, error) {
 	rows, err := db.Query(
-		`SELECT id, target_id, address, hops, error, recorded_at FROM traceroute_runs
+		`SELECT id, target_id, address, hops, error, recorded_at, COALESCE(probe_from, ''), COALESCE(device_id, '')
+		   FROM traceroute_runs
 		 WHERE target_id = ? ORDER BY recorded_at DESC, id DESC LIMIT ?`,
 		targetID, limit,
 	)
@@ -367,7 +427,7 @@ func GetTracerouteRuns(db *sql.DB, targetID string, limit int) ([]TracerouteRun,
 	for rows.Next() {
 		var r TracerouteRun
 		var hops string
-		if err := rows.Scan(&r.ID, &r.TargetID, &r.Address, &hops, &r.Error, &r.RecordedAt); err != nil {
+		if err := rows.Scan(&r.ID, &r.TargetID, &r.Address, &hops, &r.Error, &r.RecordedAt, &r.ProbeFrom, &r.DeviceID); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(hops), &r.Hops); err != nil || r.Hops == nil {
@@ -444,9 +504,37 @@ func GetLoopEventsByDeviceRange(db *sql.DB, deviceID string, from, to time.Time,
 	return out, rows.Err()
 }
 
+// ResolveClientAddress resolves a client-kind target into the address to
+// ping this cycle and the client's host name, from the client cache
+// (mac_lookup) — all a watch that pings from the NMS host needs: no device
+// is picked. errReason is ResolveClientProbe's when the client has no entry
+// or no known IP.
+func ResolveClientAddress(db *sql.DB, t *PingTarget) (address, hostName, errReason string) {
+	_, address, hostName, errReason = clientLookup(db, t)
+	return address, hostName, errReason
+}
+
+// clientLookup is the client cache's row of a watch, and what a probe takes
+// from it.
+func clientLookup(db *sql.DB, t *PingTarget) (lookup *MACLookup, address, hostName, errReason string) {
+	lookup, err := GetMACLookup(db, t.MACAddress)
+	if err != nil {
+		return nil, "", "", "client not seen in ARP/DHCP (no mac_lookup entry)"
+	}
+	hostName = lookup.HostName
+	if hostName == "" {
+		hostName = lookup.DNSName
+	}
+	if lookup.IPAddress == "" {
+		return lookup, "", hostName, "no known IP address for client"
+	}
+	return lookup, lookup.IPAddress, hostName, ""
+}
+
 // ResolveClientProbe resolves a client-kind target into (probing device,
 // address to ping, client hostname). Shared by the connectivity poller and the
-// run-now endpoint so both pick the probe source identically.
+// run-now endpoint so both pick the probe source identically — for a watch
+// set to ping from a device.
 //
 // A ping burst every cycle is work for the probing device's CPU, so a strong
 // device (Device.StrongProbeSource) is preferred wherever one can be expected
@@ -468,18 +556,9 @@ func GetLoopEventsByDeviceRange(db *sql.DB, deviceID string, from, to time.Time,
 // available; the other return values are best-effort in that case (address may
 // still be set so the failed sample records what would have been probed).
 func ResolveClientProbe(db *sql.DB, t *PingTarget) (deviceID, address, hostName, errReason string) {
-	lookup, err := GetMACLookup(db, t.MACAddress)
-	if err != nil {
-		return "", "", "", "client not seen in ARP/DHCP (no mac_lookup entry)"
-	}
-
-	hostName = lookup.HostName
-	if hostName == "" {
-		hostName = lookup.DNSName
-	}
-	address = lookup.IPAddress
-	if address == "" {
-		return "", "", hostName, "no known IP address for client"
+	lookup, address, hostName, errReason := clientLookup(db, t)
+	if errReason != "" {
+		return "", address, hostName, errReason
 	}
 
 	// The devices by identity, with what the choice goes by.

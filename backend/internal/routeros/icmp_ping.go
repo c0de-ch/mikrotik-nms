@@ -1,25 +1,20 @@
 package routeros
 
 import (
-	"math"
 	"strconv"
 	"strings"
 
 	ros "github.com/go-routeros/routeros/v3"
+
+	"github.com/mikrotik-nms/backend/internal/pingstats"
 )
 
 // PingResult summarizes one /ping burst run on a RouterOS device.
 // RTT/jitter pointers are nil when no replies came back (all timeouts) or, for
-// jitter, when fewer than two per-probe RTTs were observed.
-type PingResult struct {
-	Sent     int
-	Received int
-	LossPct  float64
-	RTTMinMs *float64
-	RTTAvgMs *float64
-	RTTMaxMs *float64
-	JitterMs *float64
-}
+// jitter, when fewer than two per-probe RTTs were observed. It is the shape
+// the NMS host's own prober returns too (internal/icmpprobe): both are a
+// pingstats.Result.
+type PingResult = pingstats.Result
 
 // pingProbeInterval is the spacing between probes within one burst. It is
 // deliberately sub-second: RunCommand holds the device's per-client mutex for
@@ -90,7 +85,7 @@ func RunPing(client *ros.Client, opts PingOptions) (*PingResult, error) {
 // (e.g. "timeout") and no "time".
 //
 // Jitter is the mean absolute difference of consecutive successful per-probe
-// RTTs — needs at least two successes, else nil.
+// RTTs — needs at least two successes, else nil (pingstats.Jitter).
 func summarizePing(replies []map[string]string, count int) PingResult {
 	res := PingResult{Sent: count, Received: 0, LossPct: 100}
 
@@ -133,37 +128,16 @@ func summarizePing(replies []map[string]string, count int) PingResult {
 	}
 
 	if !cumulative {
-		res.Sent = len(replies)
-		if res.Sent == 0 {
-			res.Sent = count
+		// One row per probe sent: the statistics of the host prober's
+		// bursts, over the rows' RTTs.
+		sent := len(replies)
+		if sent == 0 {
+			sent = count
 		}
-		res.Received = len(rtts)
-		if res.Sent > 0 {
-			res.LossPct = float64(res.Sent-res.Received) * 100 / float64(res.Sent)
-		}
-		if len(rtts) > 0 {
-			minV, maxV, sum := rtts[0], rtts[0], 0.0
-			for _, v := range rtts {
-				minV = math.Min(minV, v)
-				maxV = math.Max(maxV, v)
-				sum += v
-			}
-			avg := sum / float64(len(rtts))
-			res.RTTMinMs = &minV
-			res.RTTMaxMs = &maxV
-			res.RTTAvgMs = &avg
-		}
+		return pingstats.Summarize(sent, rtts)
 	}
 
-	if len(rtts) >= 2 {
-		var diffSum float64
-		for i := 1; i < len(rtts); i++ {
-			diffSum += math.Abs(rtts[i] - rtts[i-1])
-		}
-		j := diffSum / float64(len(rtts)-1)
-		res.JitterMs = &j
-	}
-
+	res.JitterMs = pingstats.Jitter(rtts)
 	return res
 }
 

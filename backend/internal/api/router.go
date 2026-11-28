@@ -60,6 +60,11 @@ type Server struct {
 	// over the database per request (tests inject one with a fake feed).
 	firmware *poller.FirmwareChecker
 
+	// hostProbe is the NMS host's ICMP prober behind the host-sourced
+	// targets' run-now ping and traceroute and GET /connectivity/prober.
+	// nil = not wired (tests): those answer 503.
+	hostProbe poller.HostProber
+
 	// alertNotifier delivers the channel test notification. nil = one built
 	// from the database and config per request (tests substitute a fake).
 	alertNotifier alertTester
@@ -91,10 +96,13 @@ type flowSource interface {
 
 func NewRouter(db *sql.DB, hub *ws.Hub, cfg *config.Config, pool *routeros.Pool, m mailer.Sender,
 	portStats *poller.PortStatsCollector, flows *flow.Collector, cadence poller.CadenceSource,
-	clients *poller.ClientRefresher, auditor *poller.Auditor) http.Handler {
+	clients *poller.ClientRefresher, auditor *poller.Auditor, probes poller.HostProber) http.Handler {
 	s := &Server{db: db, hub: hub, cfg: cfg, pool: pool, mailer: m, resolver: resolver.New(db), cadence: cadence}
 	if portStats != nil {
 		s.portStats = portStats
+	}
+	if probes != nil { // its own fence answers while polling is off
+		s.hostProbe = probes
 	}
 	if auditor != nil && cfg.PollersEnabled() { // avoid a typed-nil interface; no passes on an instance that does not poll
 		s.auditor = auditor
@@ -281,6 +289,7 @@ func NewRouter(db *sql.DB, hub *ws.Hub, cfg *config.Config, pool *routeros.Pool,
 			r.Get("/connectivity/targets", s.handleListPingTargets)
 			r.Get("/connectivity/targets/{id}/samples", s.handleGetPingSamples)
 			r.Get("/connectivity/targets/{id}/traceroutes", s.handleListTracerouteRuns)
+			r.Get("/connectivity/prober", s.handleProberState)
 			r.Get("/connectivity/clients/{mac}/timeline", s.handleClientTimeline)
 			r.Get("/connectivity/speedtests", s.handleListSpeedTests)
 			r.Get("/connectivity/speedtests/{id}/samples", s.handleGetSpeedSamples)
