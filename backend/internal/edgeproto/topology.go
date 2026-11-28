@@ -41,10 +41,9 @@ type UplinksSeen struct {
 	Routes []DefaultRoute
 	// InterfacesKnown: Interfaces is the device's interface list as the
 	// reading process last read it — the port-stats collector's snapshot, at
-	// most a few counter intervals old (the last one while the device is
-	// paused). False: it had none, and the apply half uses the interface list
-	// it has stored. A list that is known and empty is a device without
-	// interfaces, not an unknown.
+	// most a few counter intervals old. False: it had none, and the apply half
+	// uses the interface list it has stored. A list that is known and empty is
+	// a device without interfaces, not an unknown.
 	InterfacesKnown bool
 	// Interfaces give the routes' egress interfaces their types, and the
 	// running tunnel interfaces their vpn rows.

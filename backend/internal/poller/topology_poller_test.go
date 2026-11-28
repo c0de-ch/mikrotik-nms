@@ -114,7 +114,7 @@ func TestTopologyReadsReportEachReadToTheSink(t *testing.T) {
 		}},
 	} {
 		if got := sink.emits[i]; len(got) != 1 || !reflect.DeepEqual(got[0].Body, want) {
-			t.Errorf("%s's egress reported = %+v, want %+v", sink.emits[i][0].Subject, got, want)
+			t.Errorf("Emit %d: egress reported = %+v, want %+v", i, got, want)
 		}
 	}
 
