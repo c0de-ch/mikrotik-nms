@@ -241,27 +241,21 @@ func verifyIdentity(dev queries.Device, res *routeros.SystemResource) bool {
 // sighting before the reconcile expires it.
 const proposalTTL = 24 * time.Hour
 
-// reconcileAddresses runs from pollTopology after neighbors have been
-// upserted and before the topology graph is rebuilt. It plans moves purely
-// and records each as a pending proposal (device_address_proposals) for an
-// admin to approve — it never dials anything. Its own recover ensures a
-// reconcile panic can never abort the topology rebuild.
+// reconcileAddresses is auto-follow's step of the central topology pass
+// (topologyPass), after the neighbor rows are in and before the graph is
+// rebuilt. It plans moves purely and records each as a pending proposal
+// (device_address_proposals) for an admin to approve — it never dials
+// anything, and must not: the pass is a central job, which also runs with
+// polling off. Its own recover ensures a reconcile panic can never abort the
+// topology rebuild.
 //
 // Why no automatic move: verifying a move means logging in at an address
 // learned from an unauthenticated, forgeable MNDP/CDP packet, i.e. sending
 // the device's stored credential to whoever claims that address. Over plain
 // API (most of a fleet) the password crosses the wire to that host before
-// any identity check can run, so only a human may decide to try it.
-//
-// TODO(P0-13 follow-up): pins exist now (devices.pin_cert_sha256) and the
-// verification dial is pinned like every other: for a TLS device the
-// certificate at mv.NewAddr is checked before any login, so approving such a
-// move can no longer leak its credential. Moving a pinned TLS device here
-// without approval is still not done — what is missing is bookkeeping, not
-// proof: one attempt per new proposal rather than per topology tick, a
-// handshake-only probe that does not raise tls_pin_mismatch for an address
-// that merely is not the device, and an audit trail for a decision nobody
-// made. Until then every move is a proposal.
+// any identity check can run, so only a human may decide to try it. (What a
+// pinned TLS device would need to move without one: see
+// VerifyAndCommitAddressMove.)
 func (m *Manager) reconcileAddresses(ctx context.Context) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -388,6 +382,18 @@ func (e *MoveError) Unwrap() error { return e.Err }
 // one-line summary on success and a *MoveError otherwise; every refusal
 // after the staleness check is also written to loop_events, and the address
 // is left untouched.
+//
+// TODO(P0-13 follow-up): pins exist now (devices.pin_cert_sha256) and this
+// dial is pinned like every other: for a TLS device the certificate at
+// mv.NewAddr is checked before any login, so approving such a move can no
+// longer leak its credential. Moving a pinned TLS device without approval is
+// still not done — what is missing is bookkeeping, not proof: one attempt per
+// new proposal rather than per topology pass, a handshake-only probe that
+// does not raise tls_pin_mismatch for an address that merely is not the
+// device, and an audit trail for a decision nobody made. That probe reaches
+// a device: it belongs on a device-side path — here, or a device loop that
+// takes up new proposals — never in reconcileAddresses, which runs in a
+// central job. Until then every move is a proposal.
 func VerifyAndCommitAddressMove(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, mv AddressMove) (string, error) {
 	dev, err := queries.GetDevice(db, mv.DeviceID)
 	if err != nil {

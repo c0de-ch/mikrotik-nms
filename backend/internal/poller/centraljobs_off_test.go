@@ -141,7 +141,10 @@ func neighborPair(a, aIf, aAddr, aMAC, b, bIf, bAddr, bMAC string) []queries.Nei
 // hear each other (their neighbor rows; the topology builder judges those on
 // the wall clock, so these stay current), the minutes of the three hours the
 // start's catch-up rolls, rows older than every retention, and rows that age
-// past theirs during the day.
+// past theirs during the day. And what gives the whole topology pass work:
+// auto-follow on, with a device, d4, that d1 hears at another address than
+// its own (a proposal), and d1's default route to a private gateway that
+// d2's FDB holds on an edge port (the gateway attachment).
 func seedDay(t *testing.T, db *sql.DB, start time.Time) *pollingOffDay {
 	t.Helper()
 	d := &pollingOffDay{t: t, db: db, fed: start.Truncate(time.Hour)}
@@ -150,6 +153,32 @@ func seedDay(t *testing.T, db *sql.DB, start time.Time) *pollingOffDay {
 			ROSVersion: "7.25 (stable)", Status: "online"})
 	}
 	d.neighbors(neighborPair("d1", "ether1", "192.0.2.1", "02:00:00:00:00:01", "d2", "ether2", "192.0.2.2", "02:00:00:00:00:02")...)
+
+	// Auto-follow: d4 is polled at 192.0.2.4, unreachable there, and d1
+	// hears its MAC at 192.0.2.40.
+	if err := queries.SetSetting(db, "auto_follow_ip", "true"); err != nil {
+		t.Fatal(err)
+	}
+	mustCreateDevice(t, db, &queries.Device{ID: "d4", Identity: "d4", Address: "192.0.2.4", ROSVersion: "7.25 (stable)", Status: "offline"})
+	if err := queries.UpsertInterface(db, &queries.Interface{ID: "d4:ether1", DeviceID: "d4", Name: "ether1", Type: "ether",
+		MACAddress: "02:00:00:00:00:04"}); err != nil {
+		t.Fatal(err)
+	}
+	d.neighbors(queries.Neighbor{ID: "d1:ether4:02:00:00:00:00:04", DeviceID: "d1", LocalInterface: "ether4", NeighborAddress: "192.0.2.40",
+		NeighborMAC: "02:00:00:00:00:04", NeighborIdentity: "d4", NeighborInterface: "ether1", DiscoveredBy: "mndp"})
+	// The gateway attachment: d1's default route goes to 10.0.0.1, whose MAC
+	// the client cache knows and d2's latest FDB dump holds on ether5. Rows
+	// stamped on the wall clock, as the neighbors, stay current all day.
+	const gwIP, gwMAC = "10.0.0.1", "02:00:00:00:AA:01"
+	if err := queries.ReplaceDeviceUplinks(db, "d1", []queries.DeviceUplink{{DeviceID: "d1", Kind: "default-route", Interface: "ether1", GatewayIP: gwIP}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := queries.UpsertMACLookup(db, &queries.MACLookup{MACAddress: gwMAC, IPAddress: gwIP, Source: "arp"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := queries.UpsertPortHosts(db, "d2", []queries.PortHost{{InterfaceName: "ether5", MACAddress: gwMAC}}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
 	// One d1 heard more than a day before the start, one that goes quiet
 	// for a day during it (last seen on the simulated clock).
 	d.neighbors(queries.Neighbor{ID: "d1:ether9:02:00:00:00:00:99", DeviceID: "d1", LocalInterface: "ether9", NeighborMAC: "02:00:00:00:00:99"},
@@ -217,7 +246,8 @@ func seedDay(t *testing.T, db *sql.DB, start time.Time) *pollingOffDay {
 // their minutes still arriving, its history kept here — goes through a whole
 // day on the central jobs alone. The hourly rollups advance hour by hour,
 // each hour whole; retention deletes what ages out as the day goes, the flow
-// sweep included; the topology pass rebuilds the graph once per topology
+// sweep included; the topology pass — the gateway attachment and
+// auto-follow's proposals with it — rebuilds the graph once per topology
 // interval and takes in a device that appears; nothing tries to reach a
 // device or binds a socket.
 func TestCentralJobsKeepADayGoingWithPollingOff(t *testing.T) {
@@ -271,11 +301,18 @@ func TestCentralJobsKeepADayGoingWithPollingOff(t *testing.T) {
 		passes := jobStatus(m)[centraljobs.JobRetention].Runs
 		next := m.jobs.Step(ctx, now)
 
-		// Each hour the step rolled is whole: the catch-up's three first.
+		// Each hour the step rolled is whole: the catch-up's three in the
+		// first step, then one hour at a time — anything else stops here,
+		// before a walk over hours that were never meant to be rolled.
 		if r := m.PortStats().RolledThrough(); len(rolled) == 0 || !r.Equal(rolled[len(rolled)-1]) {
-			from := start.Truncate(time.Hour).Add(-3 * time.Hour)
+			from, want := start.Truncate(time.Hour).Add(-3*time.Hour), start.Truncate(time.Hour)
 			if len(rolled) > 0 {
 				from = rolled[len(rolled)-1]
+				want = from.Add(time.Hour)
+			}
+			if !r.Equal(want) {
+				t.Fatalf("at +%s the rollup is through %v, want %v: the start's catch-up in the first step, then an hour at a time",
+					now.Sub(start), r, want)
 			}
 			for h := from; h.Before(r); h = h.Add(time.Hour) {
 				wholeHour(h)
@@ -307,11 +344,6 @@ func TestCentralJobsKeepADayGoingWithPollingOff(t *testing.T) {
 	// them.
 	if len(rolled) != 25 || !rolled[0].Equal(start.Truncate(time.Hour)) || !rolled[24].Equal(end.Truncate(time.Hour)) {
 		t.Fatalf("rolled through, as the day went: %v; want every hour from %s to %s", rolled, start.Truncate(time.Hour), end.Truncate(time.Hour))
-	}
-	for i := 1; i < len(rolled); i++ {
-		if rolled[i].Sub(rolled[i-1]) != time.Hour {
-			t.Errorf("the rollup jumped from %s to %s", rolled[i-1], rolled[i])
-		}
 	}
 	hours, err := queries.GetPortStatsSeries(db, queries.PortStats1h, "d1", "ether1", start.Add(-24*time.Hour), end)
 	if err != nil || len(hours) != 27 {
@@ -346,16 +378,17 @@ func TestCentralJobsKeepADayGoingWithPollingOff(t *testing.T) {
 	if n, want := count(`SELECT COUNT(*) FROM port_stats_1m`), 2*(3*60+24*60+10); n != want {
 		t.Errorf("1-minute port rows: %d, want the %d of the day kept", n, want)
 	}
-	if n := count(`SELECT COUNT(*) FROM neighbors`); n != 4 {
-		t.Errorf("neighbors: %d, want the four current ones (the two quiet for a day swept)", n)
+	if n := count(`SELECT COUNT(*) FROM neighbors`); n != 5 {
+		t.Errorf("neighbors: %d, want the five current ones (the two quiet for a day swept)", n)
 	}
 	if n := count(`SELECT COUNT(*) FROM flow_1m`); n != 1 {
 		t.Errorf("flow_1m: %d rows, want the minute within flow_1m_days (the flow sweep ran)", n)
 	}
 
 	// The topology pass, once per topology interval from 5 s in: the graph
-	// published every time, both links up — the one the third device
-	// brought at noon too.
+	// published every time, the links up — the one the third device brought
+	// at noon too —, d4's move proposed once and still pending, the gateway
+	// attached where d2's FDB holds it.
 	status := jobStatus(m)
 	if got := status[centraljobs.JobTopology].Runs; got != 144 || builds != 144 {
 		t.Errorf("topology passes = %d, graphs published = %d; want 144 each (one per 10-minute topology interval)", got, builds)
@@ -368,8 +401,20 @@ func TestCentralJobsKeepADayGoingWithPollingOff(t *testing.T) {
 	for _, l := range links {
 		up[l.DeviceAID+"–"+l.DeviceBID] = l.Status == "up"
 	}
-	if err != nil || len(links) != 2 || !up["d1–d2"] || !up["d2–d3"] {
-		t.Errorf("links = %+v (err %v), want d1–d2 and d2–d3 up", links, err)
+	if err != nil || len(links) != 3 || !up["d1–d2"] || !up["d2–d3"] || !up["d1–d4"] {
+		t.Errorf("links = %+v (err %v), want d1–d2, d2–d3 and d1–d4 up", links, err)
+	}
+	props, err := queries.ListAddressProposals(db, "", 0)
+	if err != nil || len(props) != 1 || props[0].DeviceID != "d4" || props[0].OldAddress != "192.0.2.4" ||
+		props[0].NewAddress != "192.0.2.40" || props[0].Status != "pending" {
+		t.Errorf("address proposals = %+v (err %v), want d4's move to 192.0.2.40, pending", props, err)
+	}
+	if n := count(`SELECT COUNT(*) FROM loop_events WHERE event_type = 'ip_address_proposed' AND device_id = 'd4'`); n != 1 {
+		t.Errorf("ip_address_proposed events = %d, want one, when the proposal was new", n)
+	}
+	if n := count(`SELECT COUNT(*) FROM device_uplinks WHERE kind = 'gateway-host' AND device_id = 'd2' AND interface = 'ether5'
+		AND gateway_ip = '10.0.0.1'`); n != 1 {
+		t.Errorf("gateway-host rows for 10.0.0.1 on d2/ether5 = %d, want the attachment the pass found", n)
 	}
 	for _, st := range status {
 		if st.LastError != "" {
@@ -380,8 +425,8 @@ func TestCentralJobsKeepADayGoingWithPollingOff(t *testing.T) {
 
 // Start with polling off runs the central jobs — the very scheduler the day
 // above steps — on their own clock, and nothing else: the rollup's catch-up
-// lands, every job is planned on the scheduler's timer, no device is tried
-// and the flow collector stays down.
+// lands, every job is planned on the scheduler's timer and retention runs on
+// it, no device is tried and the flow collector stays down.
 func TestStartWithPollingOffRunsTheCentralJobs(t *testing.T) {
 	noDeviceIO(t)
 	db := pollerTestDB(t)
@@ -390,7 +435,12 @@ func TestStartWithPollingOffRunsTheCentralJobs(t *testing.T) {
 	if err := queries.InsertPortStats1m(db, []queries.PortStatRow{{DeviceID: "d1", InterfaceName: "ether1", Bucket: hour.Add(time.Minute), RxBytes: 7, Samples: 1}}); err != nil {
 		t.Fatal(err)
 	}
-	m := NewManager(db, routeros.NewPool(), ws.NewHub(), pollingOffConfig())
+	cfg := pollingOffConfig()
+	// A short retention period: the test waits for the scheduler's timer to
+	// run it twice — what Run does, and a scheduler that only planned its
+	// jobs does not.
+	cfg.RetentionInterval = 50 * time.Millisecond
+	m := NewManager(db, routeros.NewPool(), ws.NewHub(), cfg)
 	m.Start()
 	defer m.Stop()
 	planned := func() bool {
@@ -403,7 +453,7 @@ func TestStartWithPollingOffRunsTheCentralJobs(t *testing.T) {
 		return true
 	}
 	deadline := time.Now().Add(10 * time.Second)
-	for m.PortStats().RolledThrough().IsZero() || !planned() {
+	for m.PortStats().RolledThrough().IsZero() || !planned() || jobStatus(m)[centraljobs.JobRetention].Runs < 2 {
 		if time.Now().After(deadline) {
 			t.Fatalf("Start with polling off did not run the central jobs within 10 s: rolled through %v, jobs %+v",
 				m.PortStats().RolledThrough(), m.jobs.Status())
