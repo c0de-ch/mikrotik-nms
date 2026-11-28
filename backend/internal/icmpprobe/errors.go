@@ -25,7 +25,7 @@ var ErrNotUnicast = errors.New("not a unicast address")
 const pingRangeFile = "/proc/sys/net/ipv4/ping_group_range"
 
 // sysctlDropIn is the file deploy/lxc/install.sh writes the range to.
-const sysctlDropIn = "/etc/sysctl.d/40-mikrotik-nms-ping.conf"
+const sysctlDropIn = "/etc/sysctl.d/60-mikrotik-nms-ping.conf"
 
 // The readers the not-permitted text is built from; tests replace them.
 var (

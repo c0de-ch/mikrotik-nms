@@ -34,7 +34,7 @@ func TestNotPermittedText(t *testing.T) {
 		want, not []string
 	}{
 		{"disabled default", syscall.EACCES, "1 0", 998, nil,
-			[]string{`"1 0"`, "allows no group", `set it to "998 998"`, "40-mikrotik-nms-ping.conf", "no restart needed", "ping from a device"}, nil},
+			[]string{`"1 0"`, "allows no group", `set it to "998 998"`, "60-mikrotik-nms-ping.conf", "no restart needed", "ping from a device"}, nil},
 		{"an unprivileged container's view", syscall.EACCES, "65534 65534", 998, nil,
 			[]string{`"65534 65534"`, "container", `set it to "998 998"`}, nil},
 		{"a range beside the group", syscall.EACCES, "100 200", 998, nil,
