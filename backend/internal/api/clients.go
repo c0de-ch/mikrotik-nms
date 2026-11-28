@@ -2,13 +2,12 @@ package api
 
 import (
 	"errors"
+	"log"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/mikrotik-nms/backend/internal/database/queries"
-	"github.com/mikrotik-nms/backend/internal/devclass"
 	"github.com/mikrotik-nms/backend/internal/macvendor"
 	"github.com/mikrotik-nms/backend/internal/poller"
 	"github.com/mikrotik-nms/backend/internal/routeros"
@@ -24,8 +23,10 @@ type networkClient struct {
 	DeviceID   string `json:"device_id"` // which managed device reported this
 	DeviceName string `json:"device_name"`
 	// Freshness: Active is false once the cache entry hasn't been refreshed
-	// within the inactivity window (e.g. a device that left, or a reservation on
-	// a now-disabled DHCP server). LastSeen is the last refresh (RFC3339).
+	// within the inactivity window (a reservation on a now-disabled DHCP
+	// server, say) or no bridge table or registration has listed the client
+	// for clientGoneAfter. LastSeen is the last refresh, for a client gone
+	// that way when it was last listed (RFC3339).
 	Active   bool   `json:"active"`
 	LastSeen string `json:"last_seen,omitempty"`
 	// Wifi-specific fields
@@ -139,50 +140,11 @@ func (s *Server) handleRefreshClients(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// defaultClientInactiveAfter is the least time a cached client may go
-// without being re-seen before it is reported inactive, when the admin
-// hasn't configured client_inactive_after_seconds: far below the ~30-day
-// cache retention, so a device that left (or a reservation on a disabled
-// DHCP server) drops off the active list promptly instead of lingering for
-// weeks.
-const defaultClientInactiveAfter = 30 * time.Minute
-
-// clientReadMargin is added to two reads of the slowest ARP reader: a read
-// that runs a little late (jitter, a busy device) must not flip its clients
-// to inactive.
-const clientReadMargin = 10 * time.Minute
-
-// clientInactiveAfter is how long a cached client may go unseen before the
-// list reports it inactive: the client_inactive_after_seconds setting, else
-// two reads of the fleet's slowest ARP reader plus a margin (weak devices
-// are read every 30 minutes, so a fixed half hour would make their clients
-// flicker), never under defaultClientInactiveAfter.
-func (s *Server) clientInactiveAfter(now time.Time) time.Duration {
-	if v, err := queries.GetSetting(s.db, "client_inactive_after_seconds"); err == nil {
-		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
-			return time.Duration(n) * time.Second
-		}
-	}
-	return max(defaultClientInactiveAfter, 2*s.slowestClientRead(now)+clientReadMargin)
-}
-
-// slowestClientRead is the longest ARP cadence among the devices being
-// polled right now (0 when there is none).
-func (s *Server) slowestClientRead(now time.Time) time.Duration {
-	devices, err := queries.ListDevices(s.db)
-	if err != nil {
-		return 0
-	}
-	cs := s.cadenceSource()
-	var slowest time.Duration
-	for _, d := range devices {
-		if d.Status != "online" || cs.Paused(d, now) {
-			continue
-		}
-		slowest = max(slowest, cs.Interval(d, devclass.TierARP, now))
-	}
-	return slowest
-}
+// clientGoneAfter is how long a client must have gone unlisted by every
+// bridge table and wifi registration before the list calls an away client
+// (poller.Presence) inactive. Far longer than a watch waits: the list cannot
+// ask the client, and a quiet host can go unlisted for hours.
+const clientGoneAfter = 24 * time.Hour
 
 // handleListClients serves the client list from the cache (mac_lookup) the
 // scheduled pollers keep — no device is contacted — with the age of its
@@ -198,12 +160,25 @@ func (s *Server) handleListClients(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := time.Now()
-	threshold := s.clientInactiveAfter(now)
+	cs := s.cadenceSource()
+	threshold := poller.ClientInactiveAfter(s.db, cs, now)
+	// Without the judgement (a failed read) the list goes by the cache's age
+	// alone.
+	presence, err := poller.LoadPresence(s.db, cs, now)
+	if err != nil {
+		log.Printf("clients: presence: %v", err)
+	}
 	active := 0
 	var newest time.Time
 	clients := make([]networkClient, 0, len(entries))
 	for _, e := range entries {
 		isActive := now.Sub(e.UpdatedAt) < threshold
+		lastSeen := e.UpdatedAt
+		// An ARP entry or lease of a client that left keeps refreshing its
+		// row: such a client was last seen when it was last on the network.
+		if since, away := presence.Away(&e); away && now.Sub(since) > clientGoneAfter {
+			isActive, lastSeen = false, since
+		}
 		if isActive {
 			active++
 		}
@@ -229,7 +204,7 @@ func (s *Server) handleListClients(w http.ResponseWriter, r *http.Request) {
 			RxRate:     e.RxRate,
 			Uptime:     e.Uptime,
 			Active:     isActive,
-			LastSeen:   e.UpdatedAt.UTC().Format(time.RFC3339),
+			LastSeen:   lastSeen.UTC().Format(time.RFC3339),
 		}
 		nc.Vendor, nc.Randomized = macvendor.Describe(e.MACAddress)
 		clients = append(clients, nc)

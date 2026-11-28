@@ -461,6 +461,14 @@ func (wt *WifiTracker) readController(dev queries.Device, run routeros.Runner, n
 		}
 	}
 	wt.regs[dev.ID] = &regRead{at: now, interval: interval, clients: clients}
+	// The clients these tables list are on the network now (Presence).
+	macs := make([]string, 0, len(clients))
+	for mac := range clients {
+		macs = append(macs, mac)
+	}
+	if err := queries.MarkSeenRegistered(wt.db, dev.ID, macs, now); err != nil {
+		log.Printf("wifi tracker: mark clients of %s seen: %v", nonempty(dev.Identity, dev.Address), err)
+	}
 	return true
 }
 

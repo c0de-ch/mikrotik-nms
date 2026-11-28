@@ -67,6 +67,9 @@ type ConnectivityPoller struct {
 
 	// host is the NMS host's prober (UseHostProber).
 	host HostProber
+
+	// cadence is what a watch's presence is judged by (UseCadence).
+	cadence CadenceSource
 }
 
 // WifiReadings is the wifi tracker as the connectivity poller sees it: the
@@ -74,6 +77,10 @@ type ConnectivityPoller struct {
 type WifiReadings interface {
 	Reading(mac string) (WifiReading, bool)
 }
+
+// UseCadence sets the device cadences a watch's presence is judged by (the
+// manager's; the fleet-wide schedule without).
+func (cp *ConnectivityPoller) UseCadence(cs CadenceSource) { cp.cadence = cs }
 
 // UseWifiReadings names the source of the watched clients' signal samples.
 // Without one no signal is recorded. Call before Run.
@@ -189,6 +196,7 @@ func (cp *ConnectivityPoller) safePoll(ctx context.Context) {
 type probeTask struct {
 	target  queries.PingTarget
 	address string
+	absence Absence // a watch's, while its client is away
 }
 
 func (cp *ConnectivityPoller) poll(ctx context.Context) {
@@ -220,6 +228,8 @@ func (cp *ConnectivityPoller) poll(ctx context.Context) {
 		return false
 	}
 
+	presence := cp.presence(targets, now)
+
 	// Resolve every target to (probing device, address), grouping by device;
 	// a host-sourced one needs no device.
 	groups := make(map[string][]probeTask)
@@ -235,8 +245,16 @@ func (cp *ConnectivityPoller) poll(ctx context.Context) {
 		if t.Kind == "client" && t.MACAddress != "" {
 			watchedMACs[strings.ToUpper(t.MACAddress)] = true
 		}
+		// A watch of an away client still pings, unless the address it left
+		// behind is another client's by now.
+		absence := cp.watchAbsence(t, presence)
+		if absence.Reused {
+			cp.recordReused(t, absence)
+			continue
+		}
 		if t.EffectiveProbeFrom() == queries.ProbeFromHost {
 			if task, ok := cp.hostTask(t); ok {
+				task.absence = absence
 				hostTasks = append(hostTasks, task)
 			}
 			continue
@@ -256,7 +274,7 @@ func (cp *ConnectivityPoller) poll(ctx context.Context) {
 				cp.recordError(t, devID, addr, reason)
 				continue
 			}
-			groups[devID] = append(groups[devID], probeTask{target: t, address: addr})
+			groups[devID] = append(groups[devID], probeTask{target: t, address: addr, absence: absence})
 
 		default: // "internet"
 			if t.DeviceID == "" {
@@ -320,7 +338,7 @@ func (cp *ConnectivityPoller) poll(ctx context.Context) {
 					cp.recordError(task.target, devID, task.address, err.Error())
 					continue
 				}
-				cp.persistAndPublish(&queries.PingSample{
+				sample := &queries.PingSample{
 					TargetID:  task.target.ID,
 					DeviceID:  devID,
 					Address:   task.address,
@@ -332,7 +350,9 @@ func (cp *ConnectivityPoller) poll(ctx context.Context) {
 					RTTMaxMs:  res.RTTMaxMs,
 					JitterMs:  res.JitterMs,
 					ProbeFrom: queries.ProbeFromDevice,
-				})
+				}
+				task.absence.Mark(sample)
+				cp.persistAndPublish(sample)
 				// Auto-capture the path during a dropoff: an internet target whose
 				// probe RAN (error=="") but lost >= threshold gets an async
 				// traceroute, so the lossy route is recorded while it's happening.
@@ -361,6 +381,48 @@ func (cp *ConnectivityPoller) poll(ctx context.Context) {
 
 	// Signal phase: the watched clients' wifi signal, from the wifi tracker.
 	cp.collectSignals(watchedMACs)
+}
+
+// presence is the judgement the pass's watches go by: nil without a watch to
+// judge, or when it cannot be read — every watch is then pinged.
+func (cp *ConnectivityPoller) presence(targets []queries.PingTarget, now time.Time) *Presence {
+	for _, t := range targets {
+		if t.Kind != "client" {
+			continue
+		}
+		p, err := LoadPresence(cp.db, cp.cadence, now)
+		if err != nil {
+			log.Printf("connectivity: client presence: %v", err)
+		}
+		return p
+	}
+	return nil
+}
+
+// watchAbsence is the absence t's probe goes by: none for an internet target
+// or a client the cache does not know (the resolver records why).
+func (cp *ConnectivityPoller) watchAbsence(t queries.PingTarget, presence *Presence) Absence {
+	if t.Kind != "client" {
+		return Absence{}
+	}
+	lookup, err := queries.GetMACLookup(cp.db, t.MACAddress)
+	if err != nil {
+		return Absence{}
+	}
+	return presence.WatchAbsence(cp.db, lookup)
+}
+
+// recordReused records the away sample of a watch whose address is another
+// client's now: nothing was pinged.
+func (cp *ConnectivityPoller) recordReused(t queries.PingTarget, absence Absence) {
+	since := absence.Since
+	cp.persistAndPublish(&queries.PingSample{
+		TargetID:  t.ID,
+		Address:   absence.Address,
+		Error:     ClientAwayError,
+		ProbeFrom: t.EffectiveProbeFrom(),
+		AwaySince: &since,
+	})
 }
 
 // recordError persists (and broadcasts) a probe-couldn't-run sample: sent=0,

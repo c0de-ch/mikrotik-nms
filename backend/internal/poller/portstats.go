@@ -1330,8 +1330,8 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 // connection is retried after portHostsRetryDelay — on a cold start the pool
 // has dialled only a few devices by the first pass, and without the retry
 // most of the fleet would have no FDB rows (so no access/wireless roles) for a
-// whole interval. Only port_hosts and interface_relations are written — never
-// mac_lookup.
+// whole interval. Writes port_hosts and interface_relations, and in
+// mac_lookup only l2_seen_at/l2_seen_by of the clients a dump lists.
 func (c *PortStatsCollector) hostsTick(ctx context.Context) {
 	devices, err := queries.ListDevices(c.db)
 	if err != nil {
@@ -1421,8 +1421,14 @@ func (c *PortStatsCollector) collectDeviceHosts(dev queries.Device) (err error) 
 			Bridge:        h.Bridge,
 		})
 	}
-	if err := queries.UpsertPortHosts(c.db, dev.ID, rows, c.now()); err != nil {
+	at := c.now()
+	if err := queries.UpsertPortHosts(c.db, dev.ID, rows, at); err != nil {
 		log.Printf("poller portstats: store bridge hosts for %s: %v", dev.Identity, err)
+		return nil
+	}
+	// The clients this table lists are on the network now (Presence).
+	if err := queries.MarkSeenInBridgeTable(c.db, dev.ID, at); err != nil {
+		log.Printf("poller portstats: mark clients of %s seen: %v", dev.Identity, err)
 	}
 	return nil
 }

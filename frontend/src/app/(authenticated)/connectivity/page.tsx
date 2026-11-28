@@ -45,12 +45,14 @@ import { toast } from "sonner";
 
 // ----- status derivation (per wire contract) --------------------------------
 
-type TargetStatus = "ok" | "degraded" | "down" | "nodata";
+type TargetStatus = "ok" | "degraded" | "down" | "away" | "nodata";
 
-// error != "" means the probe could not run at all -> "no data" (gray).
+// away_since: the watched client is away and silent -> "away" (gray).
+// Any other error != "" means the probe could not run -> "no data" (gray).
 // 100% loss -> down (red). Any loss or avg RTT above 150 ms -> degraded.
 function statusOf(s: PingSample | null | undefined): TargetStatus {
   if (!s) return "nodata";
+  if (s.away_since) return "away";
   if (s.error) return "nodata";
   if (s.loss_pct >= 100) return "down";
   if (s.loss_pct > 0 || (s.rtt_avg_ms !== null && s.rtt_avg_ms > 150)) return "degraded";
@@ -65,6 +67,15 @@ function StatusBadge({ sample }: { sample: PingSample | null }) {
       return <Badge className="bg-amber-100 text-amber-700">degraded</Badge>;
     case "down":
       return <Badge className="bg-red-100 text-red-700">down</Badge>;
+    case "away":
+      return (
+        <Badge
+          className="bg-muted text-muted-foreground"
+          title="No switch or access point has listed the client since then, and it does not answer."
+        >
+          away since {formatDateTime(sample!.away_since!)}
+        </Badge>
+      );
     default:
       return (
         <Badge className="bg-muted text-muted-foreground" title={sample?.error || undefined}>
@@ -656,7 +667,8 @@ export default function ConnectivityPage() {
   );
 
   // Failed probes (error != "") chart as loss 100 / rtt null so outages are
-  // visible in the loss chart instead of silently missing. Each point says
+  // visible in the loss chart instead of silently missing — but not a client
+  // that is away: that is not packet loss, so the chart has a gap. Each point says
   // where it was taken from: a target moved to the host measures another
   // path from then on.
   const chartData = useMemo(
@@ -664,7 +676,7 @@ export default function ConnectivityPage() {
       detailPings.map((s) => ({
         time: timeLabel(s.recorded_at, range),
         rtt: s.error ? null : s.rtt_avg_ms,
-        loss: s.error ? 100 : s.loss_pct,
+        loss: s.away_since ? null : s.error ? 100 : s.loss_pct,
         from: sourceOf(s),
       })),
     [detailPings, range, sourceOf],
@@ -1941,10 +1953,17 @@ export default function ConnectivityPage() {
                 </div>
               </div>
 
-              {latestPing?.error && (
+              {latestPing?.away_since ? (
                 <p className="text-xs text-muted-foreground">
-                  Latest probe error: <span className="font-mono">{latestPing.error}</span>
+                  Away: no switch or access point has listed the client since {formatDateTime(latestPing.away_since)}, and
+                  it does not answer pings.
                 </p>
+              ) : (
+                latestPing?.error && (
+                  <p className="text-xs text-muted-foreground">
+                    Latest probe error: <span className="font-mono">{latestPing.error}</span>
+                  </p>
+                )
               )}
 
               {chartData.length === 0 ? (

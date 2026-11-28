@@ -358,6 +358,23 @@ func (s *Server) connectivityPingCount() int {
 	return count
 }
 
+// watchAbsence is the absence a run-now of t goes by: none unless t is a
+// watch whose client is away (poller.Presence).
+func (s *Server) watchAbsence(t *queries.PingTarget) poller.Absence {
+	if t.Kind != "client" {
+		return poller.Absence{}
+	}
+	lookup, err := queries.GetMACLookup(s.db, t.MACAddress)
+	if err != nil {
+		return poller.Absence{} // the resolver says why
+	}
+	presence, err := poller.LoadPresence(s.db, s.cadenceSource(), time.Now())
+	if err != nil {
+		log.Printf("connectivity: client presence: %v", err)
+	}
+	return presence.WatchAbsence(s.db, lookup)
+}
+
 // handleRunPingTarget runs one probe synchronously, persists + broadcasts the
 // sample, and returns it. The burst itself is ~2-3s worst case (count<=10 at
 // 0.2s spacing); the per-client mutex can add a wait if the poller is mid-burst
@@ -376,8 +393,15 @@ func (s *Server) handleRunPingTarget(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to get ping target")
 		return
 	}
+	// An away client's address is pinged only while it is still its own.
+	absence := s.watchAbsence(t)
+	if absence.Reused {
+		writeError(w, http.StatusConflict, "cannot probe client: "+poller.ClientAwayError+
+			" (last seen "+absence.Since.UTC().Format("2006-01-02 15:04 UTC")+") and another client has its address now")
+		return
+	}
 	if t.EffectiveProbeFrom() == queries.ProbeFromHost {
-		s.runHostPing(w, r, t)
+		s.runHostPing(w, r, t, absence)
 		return
 	}
 
@@ -447,6 +471,7 @@ func (s *Server) handleRunPingTarget(w http.ResponseWriter, r *http.Request) {
 		sample.RTTMaxMs = res.RTTMaxMs
 		sample.JitterMs = res.JitterMs
 	}
+	absence.Mark(sample)
 
 	if err := queries.InsertPingSample(s.db, sample); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to save ping sample")

@@ -25,6 +25,7 @@ import (
 type apiHostProber struct {
 	checkErr error
 	pingErr  error
+	silent   bool // pings are sent, nothing answers
 	state    icmpprobe.State
 
 	mu     sync.Mutex
@@ -48,6 +49,9 @@ func (p *apiHostProber) Ping(ctx context.Context, req icmpprobe.PingRequest) (ic
 	}
 	if p.pingErr != nil {
 		return icmpprobe.PingResult{}, p.pingErr
+	}
+	if p.silent {
+		return icmpprobe.PingResult{Result: pingstats.Summarize(req.Count, nil)}, nil
 	}
 	return icmpprobe.PingResult{Result: pingstats.Summarize(req.Count, []float64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}[:req.Count])}, nil
 }

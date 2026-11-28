@@ -99,6 +99,10 @@ type PingSample struct {
 	Error      string    `json:"error"`
 	RecordedAt time.Time `json:"recorded_at"`
 	ProbeFrom  string    `json:"probe_from"`
+	// AwaySince marks a watch's sample that is not a measurement because its
+	// client was away — it did not answer, or another client has its address:
+	// when it was last on the network. nil for every probe sample.
+	AwaySince *time.Time `json:"away_since,omitempty"`
 }
 
 // ClientSignalSample is a wifi signal reading for a watched client, captured
@@ -232,12 +236,16 @@ func InsertPingSample(db *sql.DB, s *PingSample) error {
 	if s.RecordedAt.IsZero() {
 		s.RecordedAt = time.Now().UTC()
 	}
+	var awaySince any
+	if s.AwaySince != nil {
+		awaySince = sqlTime(*s.AwaySince)
+	}
 	res, err := db.Exec(
 		`INSERT INTO ping_samples (target_id, device_id, address, sent, received, loss_pct,
-		    rtt_min_ms, rtt_avg_ms, rtt_max_ms, jitter_ms, error, recorded_at, probe_from)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		    rtt_min_ms, rtt_avg_ms, rtt_max_ms, jitter_ms, error, recorded_at, probe_from, away_since)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		s.TargetID, s.DeviceID, s.Address, s.Sent, s.Received, s.LossPct,
-		s.RTTMinMs, s.RTTAvgMs, s.RTTMaxMs, s.JitterMs, s.Error, s.RecordedAt, nullString(s.ProbeFrom),
+		s.RTTMinMs, s.RTTAvgMs, s.RTTMaxMs, s.JitterMs, s.Error, s.RecordedAt, nullString(s.ProbeFrom), awaySince,
 	)
 	if err != nil {
 		return err
@@ -247,12 +255,16 @@ func InsertPingSample(db *sql.DB, s *PingSample) error {
 }
 
 const pingSampleCols = `id, target_id, device_id, address, sent, received, loss_pct,
-	rtt_min_ms, rtt_avg_ms, rtt_max_ms, jitter_ms, error, recorded_at, COALESCE(probe_from, '')`
+	rtt_min_ms, rtt_avg_ms, rtt_max_ms, jitter_ms, error, recorded_at, COALESCE(probe_from, ''), away_since`
 
 func scanPingSample(scanner interface{ Scan(...interface{}) error }) (*PingSample, error) {
 	s := &PingSample{}
+	var away dbTime
 	err := scanner.Scan(&s.ID, &s.TargetID, &s.DeviceID, &s.Address, &s.Sent, &s.Received, &s.LossPct,
-		&s.RTTMinMs, &s.RTTAvgMs, &s.RTTMaxMs, &s.JitterMs, &s.Error, &s.RecordedAt, &s.ProbeFrom)
+		&s.RTTMinMs, &s.RTTAvgMs, &s.RTTMaxMs, &s.JitterMs, &s.Error, &s.RecordedAt, &s.ProbeFrom, &away)
+	if away.Valid {
+		s.AwaySince = &away.Time
+	}
 	return s, err
 }
 

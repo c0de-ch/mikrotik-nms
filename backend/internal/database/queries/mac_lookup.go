@@ -31,6 +31,11 @@ type MACLookup struct {
 	// for clients that have no DHCP/DNS name.
 	Vendor     string `json:"vendor,omitempty"`
 	Randomized bool   `json:"randomized,omitempty"`
+	// L2SeenAt is when a bridge table or a wifi registration last listed the
+	// client, L2SeenBy the device whose it was; zero and "" when neither ever
+	// did (presence.go writes them, poller.Presence judges by them).
+	L2SeenAt time.Time `json:"-"`
+	L2SeenBy string    `json:"-"`
 }
 
 // PreferIP chooses the better of an existing and a candidate IP for display,
@@ -98,12 +103,16 @@ func UpsertMACLookup(db DBTX, m *MACLookup) error {
 }
 
 const macLookupCols = `mac_address, ip_address, host_name, dns_name, source, device_name, updated_at,
-	interface_name, device_id, ap, ssid, band, channel, frequency, signal, tx_rate, rx_rate, uptime`
+	interface_name, device_id, ap, ssid, band, channel, frequency, signal, tx_rate, rx_rate, uptime,
+	l2_seen_at, COALESCE(l2_seen_by, '')`
 
 func scanMACLookup(scanner interface{ Scan(...interface{}) error }) (*MACLookup, error) {
 	m := &MACLookup{}
+	var l2 dbTime
 	err := scanner.Scan(&m.MACAddress, &m.IPAddress, &m.HostName, &m.DNSName, &m.Source, &m.DeviceName, &m.UpdatedAt,
-		&m.InterfaceName, &m.DeviceID, &m.AP, &m.SSID, &m.Band, &m.Channel, &m.Frequency, &m.Signal, &m.TxRate, &m.RxRate, &m.Uptime)
+		&m.InterfaceName, &m.DeviceID, &m.AP, &m.SSID, &m.Band, &m.Channel, &m.Frequency, &m.Signal, &m.TxRate, &m.RxRate, &m.Uptime,
+		&l2, &m.L2SeenBy)
+	m.L2SeenAt = l2.Time
 	return m, err
 }
 

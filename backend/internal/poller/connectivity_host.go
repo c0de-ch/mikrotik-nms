@@ -153,6 +153,7 @@ func (cp *ConnectivityPoller) probeOneFromHost(ctx context.Context, task probeTa
 	if s == nil {
 		return
 	}
+	task.absence.Mark(s)
 	cp.persistAndPublish(s)
 	if task.target.Kind != "client" && s.Error == "" && lossThreshold > 0 && s.LossPct >= lossThreshold {
 		cp.maybeAutoTraceroute(ctx, task.target, queries.Device{})

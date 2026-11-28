@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/mikrotik-nms/backend/internal/devclass"
 	"github.com/mikrotik-nms/backend/internal/poller"
 	"github.com/mikrotik-nms/backend/internal/routeros"
+	"github.com/mikrotik-nms/backend/internal/ws"
 )
 
 // fakeClientRefresher answers Start with a scripted error.
@@ -217,4 +219,114 @@ func TestClientInactivityFollowsTheSlowestReader(t *testing.T) {
 	if active() {
 		t.Fatal("client_inactive_after_seconds=1800 must win over the cadence rule")
 	}
+}
+
+// A client that left keeps an entry in ARP tables, and every read of it
+// refreshes the cache. The list calls it inactive, last seen when a bridge
+// table last listed it — but only after a day without a listing, because a
+// quiet host can go unlisted for hours. Its watch's run-now answers away for
+// silence long before that, counts an answer, and does not ping an address
+// that is another client's now.
+func TestAClientThatLeftTheNetwork(t *testing.T) {
+	routeros.SetDialPolicy(nil)
+	const mac, other, successor = "02:00:00:00:00:0A", "02:00:00:00:00:0B", "02:00:00:00:00:0C"
+	now := time.Now().UTC().Truncate(time.Second)
+	setup := func(t *testing.T, gone time.Duration) (s *Server, host *apiHostProber, left time.Time, dump func(time.Time, ...string), arp func(string)) {
+		t.Helper()
+		db := newTestDB(t)
+		if err := queries.CreateDevice(db, &queries.Device{ID: "sw", Identity: "sw", Address: "198.51.100.2", Username: "u", APIPort: 8728, Status: "online"}); err != nil {
+			t.Fatal(err)
+		}
+		arp = func(m string) {
+			t.Helper()
+			if err := queries.UpsertMACLookup(db, &queries.MACLookup{MACAddress: m, IPAddress: "192.0.2.10", Source: "arp"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		dump = func(at time.Time, macs ...string) {
+			t.Helper()
+			hosts := make([]queries.PortHost, len(macs))
+			for i, m := range macs {
+				hosts[i] = queries.PortHost{InterfaceName: "ether7", MACAddress: m}
+			}
+			if err := queries.UpsertPortHosts(db, "sw", hosts, at); err != nil {
+				t.Fatal(err)
+			}
+			if err := queries.MarkSeenInBridgeTable(db, "sw", at); err != nil {
+				t.Fatal(err)
+			}
+		}
+		left = now.Add(-gone)
+		arp(mac)
+		dump(left, mac, other)
+		dump(now.Add(-time.Minute), other)
+		arp(mac)
+		if err := queries.CreatePingTarget(db, &queries.PingTarget{ID: "watch", Kind: "client", MACAddress: mac, Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+		host = &apiHostProber{}
+		return &Server{db: db, hostProbe: host, hub: ws.NewHub()}, host, left, dump, arp
+	}
+	listed := func(t *testing.T, s *Server) networkClient {
+		t.Helper()
+		_, body := doClients(t, clientsRouter(s), http.MethodGet, "/clients")
+		for _, c := range body.Clients {
+			if c.MAC == mac {
+				return c
+			}
+		}
+		t.Fatalf("clients = %+v", body.Clients)
+		return networkClient{}
+	}
+	runNow := func(t *testing.T, s *Server) *httptest.ResponseRecorder {
+		t.Helper()
+		r := chi.NewRouter()
+		r.Post("/connectivity/targets/{id}/run", s.handleRunPingTarget)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/connectivity/targets/watch/run", nil))
+		return rec
+	}
+	sample := func(t *testing.T, rec *httptest.ResponseRecorder) queries.PingSample {
+		t.Helper()
+		var p queries.PingSample
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &p) != nil {
+			t.Fatalf("run-now: %d %s", rec.Code, rec.Body.String())
+		}
+		return p
+	}
+
+	t.Run("unlisted for hours: still active in the list, silence is away", func(t *testing.T) {
+		s, host, left, _, _ := setup(t, 3*time.Hour)
+		if c := listed(t, s); !c.Active {
+			t.Errorf("listed %+v, want it active: quiet for three hours proves nothing", c)
+		}
+		host.silent = true
+		if p := sample(t, runNow(t, s)); p.AwaySince == nil || !p.AwaySince.Equal(left) || p.Error != poller.ClientAwayError || p.Sent != 0 {
+			t.Errorf("run-now of a silent away client: %+v, want away since %v", p, left)
+		}
+		host.silent = false
+		if p := sample(t, runNow(t, s)); p.AwaySince != nil || p.Error != "" || p.Received == 0 {
+			t.Errorf("run-now of an answering one: %+v, want a plain probe", p)
+		}
+	})
+	t.Run("unlisted for more than a day: inactive since then", func(t *testing.T) {
+		s, _, left, dump, _ := setup(t, 30*time.Hour)
+		if c := listed(t, s); c.Active || c.LastSeen != left.Format(time.RFC3339) {
+			t.Errorf("listed %+v, want inactive, last seen %s", c, left.Format(time.RFC3339))
+		}
+		dump(now, mac, other)
+		if c := listed(t, s); !c.Active || c.LastSeen == left.Format(time.RFC3339) {
+			t.Errorf("listed once back %+v, want it active", c)
+		}
+	})
+	t.Run("its address is another client's now", func(t *testing.T) {
+		s, host, left, dump, arp := setup(t, 3*time.Hour)
+		arp(successor)
+		dump(now, successor, other)
+		rec := runNow(t, s)
+		want := "cannot probe client: client is not on the network (last seen " + left.Format("2006-01-02 15:04 UTC") + ") and another client has its address now"
+		if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), want) || len(host.pings) != 0 {
+			t.Errorf("run-now: %d %s, pings %v; want 409 %q and no ping", rec.Code, rec.Body.String(), host.pings, want)
+		}
+	})
 }
