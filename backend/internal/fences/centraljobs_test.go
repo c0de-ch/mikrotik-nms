@@ -32,10 +32,7 @@ var centralJobsMayImport = map[string]string{
 // centralJobsKnownLinks are the crossings of what centraljobs links that
 // exist today, with why. Like every fence here a ratchet: one that is gone
 // fails too, so its entry goes with it and the fence holds from then on.
-var centralJobsKnownLinks = map[string]string{
-	"internal/centraljobs → internal/database/queries → internal/routeros (internal/database/queries/connectivity.go)": "" +
-		"routeros.TracerouteHop in a stored traceroute run; it goes when the hop type leaves the device package",
-}
+var centralJobsKnownLinks = map[string]string{}
 
 // centralJobsSocketPackages are the standard packages that open connections
 // or run other programs; centralJobsReachesTheNetwork also counts everything
