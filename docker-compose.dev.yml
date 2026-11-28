@@ -21,10 +21,11 @@ services:
       - MIKROTIK_NMS_LISTEN=:8080
       - MIKROTIK_NMS_JWT_SECRET=dev-secret-change-me
       # A dev stack polls nothing unless you opt in: POLLERS=local plus the
-      # subnet(s) of the (lab) devices it may reach.
+      # subnet(s) of the (lab) devices it may reach. Its own pings stay in
+      # those subnets too unless PROBE_CIDRS says otherwise.
       - MIKROTIK_NMS_POLLERS=${POLLERS:-off}
       - MIKROTIK_NMS_ALLOWED_TARGET_CIDRS=${ALLOWED_TARGET_CIDRS:-}
-      - MIKROTIK_NMS_PROBE_CIDRS=${PROBE_CIDRS:-}
+      - MIKROTIK_NMS_PROBE_CIDRS=${PROBE_CIDRS:-${ALLOWED_TARGET_CIDRS:-127.0.0.0/8}}
       - MIKROTIK_NMS_FLOW_LISTEN=${FLOW_LISTEN:-}
     # Host pings use unprivileged ICMP ping sockets: let the backend's group
     # (root, gid 0, in this image) open them. Delete it with `network_mode:

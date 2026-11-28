@@ -117,6 +117,15 @@ MIKROTIK_NMS_ALLOWED_TARGET_CIDRS=192.0.2.0/24 make dev-backend-poll
 # == MIKROTIK_NMS_POLLERS=local plus the dev secret/DB vars
 ```
 
+That allow-list fences device dials only. The backend's own pings (plain
+internet targets and client watches, sent from this machine) are fenced by
+`MIKROTIK_NMS_PROBE_CIDRS`, whose default is everywhere:
+`make dev-backend-poll` and `docker-compose.dev.yml` set it to the lab
+subnets unless you set it yourself (`MIKROTIK_NMS_PROBE_CIDRS=0.0.0.0/0,::/0`
+lets a lab checkout ping the internet). A copied database's targets and
+watched clients outside the lab are then never pinged: their samples say the
+target is outside `MIKROTIK_NMS_PROBE_CIDRS`.
+
 With `local`, the backend refuses to start while `MIKROTIK_NMS_ALLOWED_TARGET_CIDRS`
 is empty and refuses any dial outside it (`403` from the API, `routeros.ErrTargetNotAllowed`
 in Go). The fence is `routeros.SetDialPolicy` / `CheckTarget`, consulted by
@@ -144,16 +153,17 @@ sudo sysctl -w net.ipv4.ping_group_range="$(id -g) $(id -g)"
 
 Linux only (elsewhere a host-sourced target records "not supported"). With
 `MIKROTIK_NMS_POLLERS=off` nothing is pinged; with `local` a target must also
-lie in `MIKROTIK_NMS_PROBE_CIDRS` (default everywhere —
-`MIKROTIK_NMS_PROBE_CIDRS=127.0.0.0/8` keeps a dev backend's pings on the
-machine). The prober's loopback tests skip where ping sockets are not
-permitted. `TestNetnsTraceroute` traces through two routers it builds from
-network namespaces, in a user namespace of its own (iproute2's `ip` needed,
-nothing leaves the machine); it skips where the kernel or an LSM refuses
-that — Ubuntu's `kernel.apparmor_restrict_unprivileged_userns=1` does, unless
-`go test` runs under a profile that allows it, as the go snap's does — so
-run it as root or in a rootless container there. The call-plan harness uses
-a fake prober and sends no ICMP.
+lie in `MIKROTIK_NMS_PROBE_CIDRS` (default everywhere, the lab subnets with
+`make dev-backend-poll`; `MIKROTIK_NMS_PROBE_CIDRS=127.0.0.0/8` keeps a dev
+backend's pings on the machine). The prober's loopback tests skip where ping
+sockets are not permitted. `TestNetnsTraceroute` traces through two routers
+it builds from network namespaces, in a user namespace of its own
+(iproute2's `ip` needed, nothing leaves the machine); it skips where the
+kernel or an LSM refuses that — Ubuntu's
+`kernel.apparmor_restrict_unprivileged_userns=1` does, unless `go test` runs
+under a profile that allows it, as the go snap's does — so run it as root or
+in a rootless container there. The call-plan harness uses a fake prober and
+sends no ICMP.
 
 ## 4. Build / test / lint
 
