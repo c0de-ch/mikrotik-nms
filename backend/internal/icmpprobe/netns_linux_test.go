@@ -34,11 +34,11 @@ import (
 //
 // It needs iproute2's ip and a kernel that lets the test own a user
 // namespace with network namespaces in it (or root, which needs only the
-// network namespaces); elsewhere it skips. Ubuntu's AppArmor takes the
-// capabilities of an unprivileged user namespace away
-// (kernel.apparmor_restrict_unprivileged_userns=1) unless the program runs
-// under a profile that allows them, as the go snap's does: elsewhere there
-// it skips too — run it as root or in a rootless container
+// network namespaces); elsewhere it skips. Ubuntu's AppArmor
+// (kernel.apparmor_restrict_unprivileged_userns=1) takes the capabilities
+// of an unprivileged user namespace away unless the program runs under a
+// profile that allows them, as the go snap's does; without one it skips
+// there too — run it as root or in a rootless container
 // (docs/DEVELOPMENT.md).
 
 // netnsLabEnv marks the copy of the test binary that runs inside the lab's
@@ -91,9 +91,9 @@ func TestNetnsTraceroute(t *testing.T) {
 	switch {
 	case err != nil:
 		t.Fatalf("the lab failed (%v):\n%s", err, text)
-	case strings.Contains(text, "--- SKIP: TestNetnsTraceroute"):
+	case strings.Contains(text, "--- SKIP: TestNetnsTraceroute ("): // the lab, not one of its subtests
 		t.Skipf("the lab skipped:\n%s", text)
-	case !strings.Contains(text, "--- PASS: TestNetnsTraceroute"):
+	case !strings.Contains(text, "--- PASS: TestNetnsTraceroute ("):
 		t.Fatalf("the lab did not report a result:\n%s", text)
 	}
 	t.Logf("the lab:\n%s", text)
