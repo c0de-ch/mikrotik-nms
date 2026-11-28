@@ -12,8 +12,10 @@
 //
 // The scheduler runs jobs only while its Leader says this process leads.
 // Today there is one process per database (Always); a leader election plugs
-// in behind the same interface, and a process behind one registers every
-// job timed: only Always takes a driven job.
+// in behind the same interface — a Lead that fails is tried again, it never
+// stops the jobs — and a process behind one registers every job timed: only
+// Always takes a driven job. A panic in a job's Begin, Run or Every is the
+// job's error.
 //
 // The package reaches no device and no network: internal/fences pins what it
 // imports.

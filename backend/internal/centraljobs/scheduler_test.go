@@ -328,3 +328,92 @@ func waitFor(t *testing.T, ok func() bool) {
 		time.Sleep(time.Millisecond)
 	}
 }
+
+// A panic in a job's Every is the job's error, as one in its Run is: it does
+// not leave the scheduler (under Run it would end the process), the job
+// keeps the period it has — or, when Every never answered, is looked at again
+// a minute after each run — and the other jobs go on.
+func TestAPanicInEveryIsTheJobsError(t *testing.T) {
+	calls := 0
+	s := New(Always, nil)
+	nop := func(context.Context, time.Time) error { return nil }
+	s.Add(Job{Name: "flaky", Run: nop, Every: func(time.Time) time.Duration {
+		if calls++; calls == 2 {
+			panic("settings read blew up")
+		}
+		return 10 * time.Minute
+	}})
+	s.Add(Job{Name: "never", Run: nop, First: time.Second, Every: func(time.Time) time.Duration { panic("no period") }})
+	s.Add(Job{Name: "other", Run: nop, Every: every(10 * time.Minute)})
+	step := func(now time.Time) (next time.Time) {
+		t.Helper()
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("a panic in Every left the scheduler at +%v: %v", now.Sub(t0), r)
+			}
+		}()
+		return s.Step(context.Background(), now)
+	}
+	step(t0)
+	st := s.Status()
+	if !strings.Contains(st[0].LastError, "settings read blew up") || !st[0].Next.Equal(t0.Add(10*time.Minute)) {
+		t.Errorf("flaky: error %q, next +%v; want the panic as its error and its 10-minute period kept", st[0].LastError, st[0].Next.Sub(t0))
+	}
+	if !strings.Contains(st[1].LastError, "no period") || !st[1].Next.Equal(t0.Add(time.Second)) {
+		t.Errorf("never: error %q, next +%v; want the panic as its error and its first run at +1s", st[1].LastError, st[1].Next.Sub(t0))
+	}
+	if st[2].Runs != 1 || !st[2].Next.Equal(t0.Add(10*time.Minute)) {
+		t.Errorf("other: %d runs, next +%v; want it untouched", st[2].Runs, st[2].Next.Sub(t0))
+	}
+	step(t0.Add(time.Second))
+	if st := s.Status()[1]; st.Runs != 1 || !st.Next.Equal(t0.Add(time.Second+everyRetry)) {
+		t.Errorf("never after its run: %d runs, next +%v; want it looked at again %v later", st.Runs, st.Next.Sub(t0), everyRetry)
+	}
+}
+
+// flakyLeader fails its first Lead while the context is alive — a lock
+// connection that broke while it contended — and leads from the next on.
+type flakyLeader struct{ calls atomic.Int32 }
+
+func (l *flakyLeader) Lead(ctx context.Context) (context.Context, error) {
+	if l.calls.Add(1) == 1 {
+		return nil, errors.New("lock connection: broken pipe")
+	}
+	return ctx, ctx.Err()
+}
+
+// A Lead that fails while Run's context is alive is not the end of the
+// central jobs: Run contends again after a pause, and only a context that
+// ended stops it.
+func TestRunContendsAgainAfterALeadError(t *testing.T) {
+	l := &flakyLeader{}
+	s := New(l, nil)
+	s.leadRetry = time.Millisecond
+	var runs atomic.Int32
+	s.Add(Job{Name: "t", Run: func(context.Context, time.Time) error { runs.Add(1); return nil }, Every: every(5 * time.Millisecond)})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { s.Run(ctx); close(done) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for runs.Load() < 3 {
+		select {
+		case <-done:
+			t.Fatalf("Run returned with its context alive, after %d Lead calls and %d runs", l.calls.Load(), runs.Load())
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no timed runs after a failed Lead: %d Lead calls, %d runs", l.calls.Load(), runs.Load())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if n := l.calls.Load(); n != 2 {
+		t.Errorf("Lead called %d times, want 2: the failure, then the term that leads", n)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after its context ended")
+	}
+}

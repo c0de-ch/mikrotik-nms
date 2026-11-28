@@ -20,6 +20,16 @@ const (
 // ErrNotLeading is returned by Trigger while this process does not lead.
 var ErrNotLeading = errors.New("centraljobs: this process does not lead")
 
+const (
+	// everyRetry is the period of a timed job whose Every panicked before it
+	// ever answered: the job stays on the timer, and Every is asked again
+	// after each run.
+	everyRetry = time.Minute
+	// leadRetry is how long Run waits to contend again after a Lead that
+	// failed while Run's context was alive.
+	leadRetry = 5 * time.Second
+)
+
 // Job is one task that needs no device and no UDP socket.
 type Job struct {
 	// Name identifies the job to Trigger, Status and the log.
@@ -35,6 +45,8 @@ type Job struct {
 	// keep to a grid anchored at the first (First after the start of
 	// leadership): a run that ends late skips the slots it overran, nothing
 	// catches up. nil or <= 0: the scheduler never runs the job on its own.
+	// A panic in Every is the job's error: the job keeps the period it has
+	// (everyRetry before it ever had one).
 	Every func(now time.Time) time.Duration
 	// First is how long after the start of leadership the first timed run is.
 	First time.Duration
@@ -51,7 +63,9 @@ type Job struct {
 type Leader interface {
 	// Lead blocks until this process leads and returns a context that ends
 	// when it no longer does (or ctx ends); an error once ctx is done. It
-	// must block: a leadership that ends at once would spin Run.
+	// must block: a leadership that ends at once would spin Run. An error
+	// while ctx is alive (the lock's connection broke, say) is logged, and
+	// Run contends again leadRetry later.
 	Lead(ctx context.Context) (context.Context, error)
 }
 
@@ -80,6 +94,8 @@ type JobStatus struct {
 type Scheduler struct {
 	leader Leader
 	now    func() time.Time
+	// leadRetry is the pause after a failed Lead (the constant; a test seam).
+	leadRetry time.Duration
 
 	mu      sync.Mutex
 	entries []*entry
@@ -126,7 +142,7 @@ func New(leader Leader, now func() time.Time) *Scheduler {
 	if now == nil {
 		now = time.Now
 	}
-	s := &Scheduler{leader: leader, now: now, byName: map[string]*entry{}}
+	s := &Scheduler{leader: leader, now: now, leadRetry: leadRetry, byName: map[string]*entry{}}
 	if leader == Always {
 		s.lead, s.adopt = leadership{ctx: context.Background(), gen: 1}, true
 	}
@@ -154,12 +170,20 @@ func (s *Scheduler) Add(j Job) {
 
 // Run leads and runs the jobs until ctx ends: at the start of each
 // leadership the Begin steps, in the order the jobs were added, then every
-// timed job on its own goroutine and grid.
+// timed job on its own goroutine and grid. A Lead that fails while ctx is
+// alive does not stop it: it contends again leadRetry later.
 func (s *Scheduler) Run(ctx context.Context) {
 	for {
 		lctx, err := s.leader.Lead(ctx)
 		if err != nil {
-			return
+			if ctx.Err() != nil {
+				return
+			}
+			log.Printf("centraljobs: lead: %v — contending again in %v", err, s.leadRetry)
+			if !sleepFor(ctx, s.leadRetry) {
+				return
+			}
+			continue
 		}
 		l := s.begin(lctx, s.now())
 		var wg sync.WaitGroup
@@ -274,7 +298,7 @@ func (s *Scheduler) begin(lctx context.Context, now time.Time) leadership {
 	for _, e := range entries {
 		var p time.Duration
 		if !e.Driven && e.Every != nil {
-			p = e.Every(now)
+			p = s.periodOf(e, now)
 		}
 		s.mu.Lock()
 		e.next, e.period, e.anchor = time.Time{}, 0, time.Time{}
@@ -316,10 +340,30 @@ func (s *Scheduler) runTimed(l leadership, e *entry, clock func() time.Time, sta
 	s.mu.Unlock()
 	_ = s.run(e, l, start, clock)
 	end := clock()
-	p := e.Every(end)
+	p := s.periodOf(e, end)
 	s.mu.Lock()
 	e.next = e.after(slot, end, p)
 	s.mu.Unlock()
+}
+
+// periodOf is e's period at now: what Every says, or — when Every panics —
+// the period e has (everyRetry when it never had one), the panic logged with
+// its stack and kept as the job's error. A panic in Every leaves neither the
+// timer nor the process.
+func (s *Scheduler) periodOf(e *entry, now time.Time) (p time.Duration) {
+	defer func() {
+		if r := recover(); r != nil {
+			err := fmt.Errorf("panic in Every: %v", r)
+			log.Printf("centraljobs: %s: %v\n%s", e.Name, err, debug.Stack())
+			s.mu.Lock()
+			e.err, p = err, e.period
+			s.mu.Unlock()
+			if p <= 0 {
+				p = everyRetry
+			}
+		}
+	}()
+	return e.Every(now)
 }
 
 // after is the next slot of e once the run planned for slot ended at end and
@@ -415,7 +459,11 @@ func (s *Scheduler) endLead() {
 
 // sleepUntil waits until t on the clock now; false when ctx ended first.
 func sleepUntil(ctx context.Context, t time.Time, now func() time.Time) bool {
-	d := t.Sub(now())
+	return sleepFor(ctx, t.Sub(now()))
+}
+
+// sleepFor waits d; false when ctx ended first.
+func sleepFor(ctx context.Context, d time.Duration) bool {
 	if d <= 0 {
 		return ctx.Err() == nil
 	}

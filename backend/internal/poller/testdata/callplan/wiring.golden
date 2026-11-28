@@ -55,7 +55,14 @@ log.Println("poller: started all pollers")
 for {
 lctx, err := s.leader.Lead(ctx)
 if err != nil {
+if ctx.Err() != nil {
 return
+}
+log.Printf("centraljobs: lead: %v — contending again in %v", err, s.leadRetry)
+if !sleepFor(ctx, s.leadRetry) {
+return
+}
+continue
 }
 l := s.begin(lctx, s.now())
 var wg sync.WaitGroup
