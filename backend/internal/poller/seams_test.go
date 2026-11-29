@@ -55,7 +55,7 @@ func TestDBConfigDescribesTheDevicesAsTheCadenceDoes(t *testing.T) {
 	}
 	clock := &testClock{t: at(12, 0, 0)}
 	cadence := NewCadence(db, nil)
-	cfg := monolithSeams(db, nil, cadence, clock.now).Config
+	cfg := monolithSeams(db, nil, nil, cadence, clock.now).Config
 
 	specs, err := cfg.Devices()
 	if err != nil {
@@ -139,7 +139,7 @@ func TestClientDiscoveryReportsThePassToTheSink(t *testing.T) {
 		"/ip/dhcp-server/print": rep(),
 	}}
 	clock := &testClock{t: at(12, 0, 0)}
-	seams := monolithSeams(db, nil, NewCadence(db, nil), clock.now)
+	seams := monolithSeams(db, nil, nil, NewCadence(db, nil), clock.now)
 	seams.Exec = scriptedExec(map[string]*fakeRunner{"r3": router})
 	sink := &emitRecorder{}
 	seams.Sink = sink
@@ -208,7 +208,7 @@ func TestClientDiscoveryKeepsItsScheduleWhenTheDeviceListFails(t *testing.T) {
 		"/ip/dhcp-server/lease/print": rep(),
 	}}
 	clock := &testClock{t: at(12, 0, 0)}
-	seams := monolithSeams(db, nil, NewCadence(db, nil), clock.now)
+	seams := monolithSeams(db, nil, nil, NewCadence(db, nil), clock.now)
 	cfg := &failingConfig{ConfigSource: seams.Config}
 	seams.Config, seams.Exec, seams.Sink = cfg, scriptedExec(map[string]*fakeRunner{"r3": router}), &emitRecorder{}
 	fetches := 0

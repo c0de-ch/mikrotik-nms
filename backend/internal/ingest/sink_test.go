@@ -3,6 +3,7 @@ package ingest
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -35,7 +36,7 @@ func count(t *testing.T, db *sql.DB, table string) int {
 // An Emit without a transaction of the caller's is committed whole.
 func TestSinkEmitCommitsThePass(t *testing.T) {
 	db := dbtest.Open(t)
-	if err := NewSink(db).Emit(context.Background(), nil, aPass()...); err != nil {
+	if err := NewSink(db, nil).Emit(context.Background(), nil, aPass()...); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := lookupRows(t, db), []string{
@@ -55,7 +56,7 @@ func TestSinkEmitCommitsThePass(t *testing.T) {
 // their history — are not there, and what was stored before is unchanged.
 func TestSinkEmitRollsBackWhenAnApplyFails(t *testing.T) {
 	db := dbtest.Open(t)
-	sink := NewSink(db)
+	sink := NewSink(db, nil)
 	stored := seen("02:00:5E:10:00:01", edgeproto.ClientSeen{IP: "192.0.2.1", HostName: "old-name", Source: "arp", DeviceName: "sw48"})
 	if err := sink.Emit(context.Background(), nil, stored); err != nil {
 		t.Fatal(err)
@@ -95,7 +96,7 @@ func TestSinkEmitWritesIntoTheCollectHalfsTransaction(t *testing.T) {
 		if _, err := tx.Exec(`INSERT INTO app_settings (key, value) VALUES ('test_cursor', '7')`); err != nil {
 			t.Fatal(err)
 		}
-		if err := NewSink(db).Emit(context.Background(), tx, aPass()...); err != nil {
+		if err := NewSink(db, nil).Emit(context.Background(), tx, aPass()...); err != nil {
 			t.Fatal(err)
 		}
 		var inTx int
@@ -140,13 +141,13 @@ func TestSinkEmitWithoutWork(t *testing.T) {
 	db := dbtest.Open(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := NewSink(db).Emit(ctx, nil, aPass()...); err == nil {
+	if err := NewSink(db, nil).Emit(ctx, nil, aPass()...); err == nil {
 		t.Error("Emit with a cancelled context succeeded")
 	}
 	if n := count(t, db, "mac_lookup") + count(t, db, "client_history"); n != 0 {
 		t.Errorf("%d rows written with a cancelled context", n)
 	}
-	if err := NewSink(nil).Emit(context.Background(), nil); err != nil {
+	if err := NewSink(nil, nil).Emit(context.Background(), nil); err != nil {
 		t.Errorf("Emit of no observations = %v", err)
 	}
 }
@@ -158,7 +159,7 @@ func TestSinkEmitWithoutWork(t *testing.T) {
 func TestSinkEmitRollsBackWhenAnApplyPanics(t *testing.T) {
 	db := dbtest.Open(t)
 	const kindPanics edgeproto.Kind = "test.panics"
-	applyFuncs[kindPanics] = func(queries.DBTX, edgeproto.Observation) error { panic("apply panicked") }
+	applyFuncs[kindPanics] = func(queries.DBTX, edgeproto.Observation) ([]Notice, error) { panic("apply panicked") }
 	t.Cleanup(func() { delete(applyFuncs, kindPanics) })
 
 	func() {
@@ -167,12 +168,168 @@ func TestSinkEmitRollsBackWhenAnApplyPanics(t *testing.T) {
 				t.Fatal("Emit did not pass the panic on")
 			}
 		}()
-		_ = NewSink(db).Emit(context.Background(), nil, aPass()[0], edgeproto.Observation{Kind: kindPanics})
+		_ = NewSink(db, nil).Emit(context.Background(), nil, aPass()[0], edgeproto.Observation{Kind: kindPanics})
 	}()
 	if inUse := db.Stats().InUse; inUse != 0 {
 		t.Fatalf("%d connection(s) still in use after the panic: the Emit's transaction was left open", inUse)
 	}
 	if n := count(t, db, "mac_lookup"); n != 0 {
 		t.Errorf("mac_lookup has %d rows after a panicked Emit, want 0", n)
+	}
+}
+
+// kindNotifies is a test kind whose apply stores a row of app_settings keyed
+// by Subject and has two notices about it.
+const kindNotifies edgeproto.Kind = "test.notifies"
+
+// registerKind makes apply the apply function of kind for one test.
+func registerKind(t *testing.T, kind edgeproto.Kind, apply applyFunc) {
+	t.Helper()
+	applyFuncs[kind] = apply
+	t.Cleanup(func() { delete(applyFuncs, kind) })
+}
+
+// notifies is kindNotifies' apply function; once it has written it calls
+// then, when there is one.
+func notifies(then func()) applyFunc {
+	return func(tx queries.DBTX, o edgeproto.Observation) ([]Notice, error) {
+		if _, err := tx.Exec(`INSERT INTO app_settings (key, value) VALUES (?, '1')`, o.Subject); err != nil {
+			return nil, err
+		}
+		if then != nil {
+			then()
+		}
+		return []Notice{{Topic: "test.first", Data: o.Subject}, {Topic: "test.second", Data: o.Subject}}, nil
+	}
+}
+
+func notifyingObs(subject string) edgeproto.Observation {
+	return edgeproto.Observation{Kind: kindNotifies, Subject: subject}
+}
+
+// listener is a Publisher that keeps what it is given, and for each notice
+// whether its subject's row could then be read from another connection.
+type listener struct {
+	t   *testing.T
+	db  *sql.DB
+	got []string
+}
+
+func (l *listener) Publish(topic string, data any) {
+	var n int
+	if err := l.db.QueryRow(`SELECT COUNT(*) FROM app_settings WHERE key = ?`, data).Scan(&n); err != nil {
+		l.t.Errorf("read while publishing: %v", err)
+	}
+	seen := "committed"
+	if n != 1 {
+		seen = "NOT committed"
+	}
+	l.got = append(l.got, fmt.Sprintf("%s %v %s", topic, data, seen))
+}
+
+// The notices of an Emit go out once it has committed — the rows are there
+// for anyone to read — and in the order of its observations.
+func TestSinkPublishesTheNoticesOnceTheEmitHasCommitted(t *testing.T) {
+	db := dbtest.Open(t)
+	registerKind(t, kindNotifies, notifies(nil))
+	pub := &listener{t: t, db: db}
+	sink := NewSink(db, pub)
+
+	if err := sink.Emit(context.Background(), nil, notifyingObs("one"), aPass()[0], notifyingObs("two")); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"test.first one committed", "test.second one committed",
+		"test.first two committed", "test.second two committed",
+	}
+	if strings.Join(pub.got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("published %q, want %q", pub.got, want)
+	}
+}
+
+// Nothing is published of an Emit that did not commit: a later observation
+// that fails, a later apply that panics, a commit that fails (here the ctx
+// ends after the write).
+func TestSinkPublishesNothingOfAnEmitThatDidNotCommit(t *testing.T) {
+	const kindPanics edgeproto.Kind = "test.panics"
+	for name, c := range map[string]struct {
+		after       []edgeproto.Observation // after the notifying observation
+		endsCtx     bool
+		wantErr     string
+		wantsAPanic bool
+	}{
+		"a later observation fails": {after: []edgeproto.Observation{notifyingObs("two"), broken}, wantErr: "edgeproto.ClientSeen"},
+		"a later apply panics":      {after: []edgeproto.Observation{{Kind: kindPanics}}, wantsAPanic: true},
+		"the commit fails":          {endsCtx: true, wantErr: "commit"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := dbtest.Open(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var then func()
+			if c.endsCtx {
+				then = cancel
+			}
+			registerKind(t, kindNotifies, notifies(then))
+			registerKind(t, kindPanics, func(queries.DBTX, edgeproto.Observation) ([]Notice, error) { panic("apply panicked") })
+			pub := &listener{t: t, db: db}
+
+			var err error
+			recovered := func() (r any) {
+				defer func() { r = recover() }()
+				err = NewSink(db, pub).Emit(ctx, nil, append([]edgeproto.Observation{notifyingObs("one")}, c.after...)...)
+				return nil
+			}()
+			switch {
+			case c.wantsAPanic != (recovered != nil):
+				t.Fatalf("recovered %v, want a panic: %v", recovered, c.wantsAPanic)
+			case !c.wantsAPanic && (err == nil || !strings.Contains(err.Error(), c.wantErr)):
+				t.Fatalf("Emit = %v, want an error about %s", err, c.wantErr)
+			}
+			if len(pub.got) != 0 {
+				t.Errorf("published %q of an Emit that did not commit", pub.got)
+			}
+			if n := count(t, db, "app_settings WHERE key IN ('one', 'two')"); n != 0 {
+				t.Errorf("%d rows stored", n)
+			}
+		})
+	}
+}
+
+// In a caller's transaction nothing learns of the commit, so an observation
+// with a notice is refused with an error rather than told early or not at
+// all, and the caller rolls back.
+func TestSinkRefusesANoticeInTheCallersTransaction(t *testing.T) {
+	db := dbtest.Open(t)
+	registerKind(t, kindNotifies, notifies(nil))
+	pub := &listener{t: t, db: db}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = NewSink(db, pub).Emit(context.Background(), tx, aPass()[0], notifyingObs("one"))
+	if err == nil || !strings.Contains(err.Error(), string(kindNotifies)) {
+		t.Errorf("Emit into the caller's tx = %v, want a refusal naming the kind", err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if len(pub.got) != 0 {
+		t.Errorf("published %q from a caller's transaction", pub.got)
+	}
+	if n := count(t, db, "mac_lookup") + count(t, db, "app_settings WHERE key = 'one'"); n != 0 {
+		t.Errorf("%d rows stored after the rollback", n)
+	}
+}
+
+// Without a publisher the writes are made and nobody is told.
+func TestSinkWithoutAPublisherStoresAndTellsNobody(t *testing.T) {
+	db := dbtest.Open(t)
+	registerKind(t, kindNotifies, notifies(nil))
+	if err := NewSink(db, nil).Emit(context.Background(), nil, notifyingObs("one")); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(t, db, "app_settings WHERE key = 'one'"); n != 1 {
+		t.Errorf("%d rows stored, want 1", n)
 	}
 }

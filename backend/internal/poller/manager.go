@@ -47,7 +47,8 @@ type Manager struct {
 	// cadence is the per-class schedule every loop shares (NewCadence).
 	cadence CadenceSource
 	// seams are the Config, Exec and Sink of the loops split into their
-	// collect half (monolithSeams: the database, the pool, ingest).
+	// collect half (monolithSeams: the database, the pool, ingest and the
+	// hub its Sink publishes on).
 	seams Seams
 	// caps is the one capability probe per device the pollers share, and
 	// clients the on-demand client refresh; both are built in NewManager
@@ -149,7 +150,7 @@ func NewManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cfg *config.Config
 	}
 	// The seams of the loops split into collect and apply halves: their
 	// cadence and pause are this schedule's, judged on the loops' clock.
-	m.seams = monolithSeams(db, pool, m.cadence, m.clock)
+	m.seams = monolithSeams(db, pool, hub, m.cadence, m.clock)
 	// The topology loop's reads: the interface types and running tunnels come
 	// from the port-stats snapshot below, the loop's clock is the manager's.
 	m.topoReads = NewTopologyPoller(m.seams, m.portStats, m.clock)

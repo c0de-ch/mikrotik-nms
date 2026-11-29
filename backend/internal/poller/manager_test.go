@@ -67,7 +67,7 @@ func TestCollectUplinksReadsInterfaceSnapshot(t *testing.T) {
 	db := pollerTestDB(t)
 	mustCreateDevice(t, db, &queries.Device{ID: "r1", Identity: "router", Address: "192.0.2.1"})
 	portStats := NewPortStatsCollector(db, nil, nil)
-	reads := NewTopologyPoller(monolithSeams(db, nil, newFleetCadence(db), time.Now), portStats, nil)
+	reads := NewTopologyPoller(monolithSeams(db, nil, nil, newFleetCadence(db), time.Now), portStats, nil)
 	router := edgeproto.DeviceSpec{ID: "r1", Name: "router"}
 	run := &fakeRunner{byCmd: map[string]fakeReply{
 		"/ip/route/print": rep(map[string]string{"active": "true", "gateway": "198.51.100.1", "immediate-gw": "198.51.100.1%ether1"}),

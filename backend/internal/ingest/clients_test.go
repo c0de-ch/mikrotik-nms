@@ -195,7 +195,7 @@ func TestEveryKindHasItsApplyFunction(t *testing.T) {
 			t.Errorf("apply function for %q, a kind edgeproto.Kinds does not list", k)
 		}
 	}
-	err := Apply(dbtest.Open(t), edgeproto.Observation{Kind: "no.such.kind", Subject: "x"})
+	_, err := Apply(dbtest.Open(t), edgeproto.Observation{Kind: "no.such.kind", Subject: "x"})
 	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("%q", "no.such.kind")) {
 		t.Errorf("Apply(unknown kind) = %v, want an error naming the kind", err)
 	}

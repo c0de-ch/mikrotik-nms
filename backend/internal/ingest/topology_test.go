@@ -88,7 +88,7 @@ func TestApplyNeighborSeenStoresWhatTheTopologyLoopStored(t *testing.T) {
 		for j, n := range read {
 			obs[j] = neighborSeen("r1", n)
 		}
-		if err := NewSink(after).Emit(context.Background(), nil, obs...); err != nil {
+		if err := NewSink(after, nil).Emit(context.Background(), nil, obs...); err != nil {
 			t.Fatalf("read %d: %v", i+1, err)
 		}
 		if want, got := neighborRows(t, before), neighborRows(t, after); !slices.Equal(got, want) {
@@ -187,7 +187,7 @@ func TestApplyUplinksSeenStoresWhatTheTopologyLoopStored(t *testing.T) {
 	for _, st := range steps {
 		uplinksStoredBeforeTheSplit(t, before, "r1", st.routes, st.snapshot)
 		body := edgeproto.UplinksSeen{Routes: st.routes, InterfacesKnown: st.snapshot != nil, Interfaces: st.snapshot}
-		if err := NewSink(after).Emit(context.Background(), nil, uplinksSeen("r1", body)); err != nil {
+		if err := NewSink(after, nil).Emit(context.Background(), nil, uplinksSeen("r1", body)); err != nil {
 			t.Fatalf("%s: %v", st.name, err)
 		}
 		if want, got := uplinkRows(t, before), uplinkRows(t, after); !slices.Equal(got, want) {
@@ -217,7 +217,7 @@ func TestTheTopologyRowsAreStampedAsBefore(t *testing.T) {
 	n := neighborSeen("r1", edgeproto.NeighborSeen{LocalInterface: "ether1", MAC: "02:00:00:00:00:02"})
 	u := uplinksSeen("r1", edgeproto.UplinksSeen{Routes: []edgeproto.DefaultRoute{{Gateway: "198.51.100.1", Interface: "ether1"}}, InterfacesKnown: true})
 	n.ObservedAt, u.ObservedAt = old, old
-	if err := NewSink(db).Emit(context.Background(), nil, n, u); err != nil {
+	if err := NewSink(db, nil).Emit(context.Background(), nil, n, u); err != nil {
 		t.Fatal(err)
 	}
 	for _, table := range []string{"neighbors", "device_uplinks"} {
@@ -256,7 +256,7 @@ func TestApplyUplinksSeenWritesBeforeItReads(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- NewSink(db).Emit(ctx, nil, uplinksSeen("r1", edgeproto.UplinksSeen{
+		done <- NewSink(db, nil).Emit(ctx, nil, uplinksSeen("r1", edgeproto.UplinksSeen{
 			Routes: []edgeproto.DefaultRoute{{Interface: "wg0"}},
 		}))
 	}()
@@ -298,7 +298,7 @@ func TestTheTopologyApplyFunctionsRefuseWhatIsNotTheirs(t *testing.T) {
 		"egress with a pointer body":  {Kind: edgeproto.KindUplinksSeen, Subject: "r1", Body: &edgeproto.UplinksSeen{}},
 		"egress with no body":         {Kind: edgeproto.KindUplinksSeen, Subject: "r1"},
 	} {
-		if err := Apply(db, o); err == nil {
+		if _, err := Apply(db, o); err == nil {
 			t.Errorf("%s: applied, want an error", name)
 		}
 	}

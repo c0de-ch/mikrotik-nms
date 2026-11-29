@@ -11,6 +11,7 @@ import (
 	"github.com/mikrotik-nms/backend/internal/ingest"
 	"github.com/mikrotik-nms/backend/internal/leasesource"
 	"github.com/mikrotik-nms/backend/internal/routeros"
+	"github.com/mikrotik-nms/backend/internal/ws"
 )
 
 // Seams are what a poller split into its collect half is built on (design
@@ -27,13 +28,18 @@ type Seams struct {
 
 // monolithSeams are the seams over the paths the pollers always took: the
 // device table, the settings and cadence for Config; the pooled sessions for
-// Exec; ingest, applying every Emit in one transaction, for Sink. now is the
-// loops' clock the cadence and the pause are judged at.
-func monolithSeams(db *sql.DB, pool *routeros.Pool, cadence CadenceSource, now func() time.Time) Seams {
+// Exec; ingest, applying every Emit in one transaction and then publishing on
+// hub what the writes give browsers to know (nil: nothing is published), for
+// Sink. now is the loops' clock the cadence and the pause are judged at.
+func monolithSeams(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cadence CadenceSource, now func() time.Time) Seams {
+	var publisher ingest.Publisher
+	if hub != nil {
+		publisher = hub // a nil *ws.Hub would not be a nil Publisher
+	}
 	return Seams{
 		Config: &dbConfig{db: db, cadence: cadence, now: now},
 		Exec:   routeros.PoolExec{Pool: pool},
-		Sink:   ingest.NewSink(db),
+		Sink:   ingest.NewSink(db, publisher),
 	}
 }
 
