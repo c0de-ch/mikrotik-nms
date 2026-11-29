@@ -62,6 +62,8 @@ var seamWiring = map[string]string{
 // collectHalfCrossings says what none of them may do.
 var collectHalves = []string{
 	"internal/poller/client_discovery.go",
+	"internal/poller/connectivity.go",
+	"internal/poller/connectivity_host.go",
 	"internal/poller/cpusample.go",
 	"internal/poller/hosts_poller.go",
 	"internal/poller/speedtest.go",
@@ -95,8 +97,15 @@ var collectHalfFieldTypes = map[string]string{
 	"func(deviceID string) uint64": "a device's slot phase (devclass.Phase): pure (a test seam)",
 	"func(func())": "runs a sample (a goroutine; tests run it inline): the closure is the collect half's own " +
 		"(a test seam)",
-	"*ScheduleRegistry":      "when each device's reads run next, in memory, for the device page",
-	"sync.Mutex":             "guards the sampler's per-device memory",
+	"*ScheduleRegistry": "when each device's reads run next, in memory, for the device page",
+	"sync.Mutex":        "guards a collect half's memory (the CPU sampler's per-device state, the connectivity loop's traceroute cooldowns)",
+	"map[string]time.Time": "times kept in memory, by key: when each target was last traced, which registration read " +
+		"each watched client's last signal sample came from",
+	"chan struct{}": "a semaphore: how many traceroutes may run at once",
+	"WifiReadings": "the wifi tracker's latest registration reads, held in its memory (Reading, its one method): it " +
+		"reads no database and sends no device anything",
+	"HostProber": "the NMS host's own ICMP prober (icmpprobe, fenced by its probe allow-list): it pings and traces " +
+		"from the host, and holds no database and no device session",
 	"map[string]*cpuDevice":  "the CPU sampler's per-device memory: its slots, quiet-window waits and reads in flight",
 	"[]edgeproto.DeviceSpec": "the devices as the ConfigSource last described them, kept for a pollerTick",
 	// Two database reads are left in collect halves. The CPU sampler's
@@ -129,6 +138,12 @@ var collectHalfForbidden = map[string]string{
 	"DialTarget":      "a dial target from a device row: a collect half dials through its routeros.DedicatedExec",
 	"storedLoginDial": "dials with the stored login, reading the database: a collect half is given its routeros.DedicatedExec",
 	"LoadRecorder":    "the recorder holds the database: a collect half is given what it needs of it (SampleRecorder)",
+	"LoadPresence": "reads the client cache's sightings and the bridge-table dumps from the database: a watch's " +
+		"presence comes judged in its edgeproto.ProbeSpec",
+	"HostPingSample": "builds the API's queries.PingSample through ingest: a collect half reports an " +
+		"edgeproto.ProbePing to its Sink",
+	"HostTracerouteRun": "builds the API's queries.TracerouteRun through ingest: a collect half reports an " +
+		"edgeproto.TracerouteRun to its Sink",
 }
 
 // sessionNames are the names of internal/routeros that open or hold a device

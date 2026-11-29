@@ -160,7 +160,8 @@ func (a Absence) Away() bool { return !a.Since.IsZero() }
 // Mark turns the sample of an away client's unanswered probe into an away
 // sample: the client is not there, which is not packet loss. A probe that was
 // answered, or could not run, is left as it is, and so is every sample of a
-// client that is not away.
+// client that is not away. The API's run-now marks its sample with it; the
+// connectivity loop applies the same rule to its observation (markAway).
 func (a Absence) Mark(s *queries.PingSample) {
 	if !a.Away() || s.Error != "" || s.Received > 0 {
 		return

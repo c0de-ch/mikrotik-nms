@@ -7,9 +7,8 @@ import (
 	"net/netip"
 	"sync"
 
-	"github.com/mikrotik-nms/backend/internal/database/queries"
+	"github.com/mikrotik-nms/backend/internal/edgeproto"
 	"github.com/mikrotik-nms/backend/internal/icmpprobe"
-	"github.com/mikrotik-nms/backend/internal/routeros"
 )
 
 // HostProber is the NMS host's own ICMP prober as the connectivity poller
@@ -42,14 +41,15 @@ func (cp *ConnectivityPoller) UseHostProber(p HostProber) {
 	cp.host = p
 }
 
-// HostPingSample runs one burst from the host to address, for t. The sample
-// is never nil unless ctx was cancelled (shutdown, a client gone): the
-// statistics, or — sent 0 — the error that kept the burst from running:
-// polling off, outside MIKROTIK_NMS_PROBE_CIDRS, not permitted (with the
-// fix), an unresolvable name, no route. No device is used, whatever the
-// error. err is the prober's, for the API's mapping.
-func HostPingSample(ctx context.Context, p HostProber, t queries.PingTarget, address string, count int) (*queries.PingSample, error) {
-	s := &queries.PingSample{TargetID: t.ID, Address: address, ProbeFrom: queries.ProbeFromHost}
+// pingFromHost runs one burst from the host to address. The sample is never
+// nil unless ctx was cancelled (shutdown, a client gone): the statistics,
+// or — sent 0 — the error that kept the burst from running: polling off,
+// outside MIKROTIK_NMS_PROBE_CIDRS, not permitted (with the fix), an
+// unresolvable name, no route. No device is used, whatever the error. err is
+// the prober's, for the API's mapping. The scheduled loop and the API's
+// run-now (HostPingSample) ping through it alike.
+func pingFromHost(ctx context.Context, p HostProber, address string, count int) (*edgeproto.ProbePing, error) {
+	s := &edgeproto.ProbePing{FromHost: true, Address: address}
 	if p == nil {
 		s.Error = ErrNoHostProber.Error()
 		return s, ErrNoHostProber
@@ -67,16 +67,17 @@ func HostPingSample(ctx context.Context, p HostProber, t queries.PingTarget, add
 	return s, nil
 }
 
-// HostTracerouteRun traces the path to t.Address from the host: the same
-// vantage point as its pings. The run is nil only when ctx was cancelled;
-// an error is stored in the run, with no hops.
-func HostTracerouteRun(ctx context.Context, p HostProber, t queries.PingTarget) (*queries.TracerouteRun, error) {
-	run := &queries.TracerouteRun{TargetID: t.ID, Address: t.Address, ProbeFrom: queries.ProbeFromHost}
+// traceFromHost traces the path to address from the host: the same vantage
+// point as its pings. The run is nil only when ctx was cancelled; an error
+// is stored in the run, with no hops. The scheduled loop and the API's
+// run-now (HostTracerouteRun) trace through it alike.
+func traceFromHost(ctx context.Context, p HostProber, address string) (*edgeproto.TracerouteRun, error) {
+	run := &edgeproto.TracerouteRun{FromHost: true, Address: address}
 	if p == nil {
 		run.Error = ErrNoHostProber.Error()
 		return run, ErrNoHostProber
 	}
-	res, err := p.Traceroute(ctx, icmpprobe.TraceRequest{Target: t.Address})
+	res, err := p.Traceroute(ctx, icmpprobe.TraceRequest{Target: address})
 	if errors.Is(ctx.Err(), context.Canceled) {
 		return nil, ctx.Err()
 	}
@@ -85,9 +86,9 @@ func HostTracerouteRun(ctx context.Context, p HostProber, t queries.PingTarget) 
 		return run, err
 	}
 	// The host's rows, as the table and the API carry a device's.
-	run.Hops = make([]routeros.TracerouteHop, 0, len(res.Hops))
+	run.Hops = make([]edgeproto.TracerouteHop, 0, len(res.Hops))
 	for _, h := range res.Hops {
-		run.Hops = append(run.Hops, routeros.TracerouteHop{
+		run.Hops = append(run.Hops, edgeproto.TracerouteHop{
 			Hop: h.Hop, Address: h.Address, LossPct: h.LossPct, Sent: h.Sent,
 			LastMs: h.LastMs, AvgMs: h.AvgMs, BestMs: h.BestMs, WorstMs: h.WorstMs, Status: h.Status,
 		})
@@ -95,44 +96,25 @@ func HostTracerouteRun(ctx context.Context, p HostProber, t queries.PingTarget) 
 	return run, nil
 }
 
-// hostTask resolves a host-sourced target to what is pinged: an internet
-// target's address as configured; a watch's from the client cache — no
-// device is chosen — cached back into the target for the UI. A watch
-// without a known address records its error sample instead.
-func (cp *ConnectivityPoller) hostTask(t queries.PingTarget) (probeTask, bool) {
-	if t.Kind != "client" {
-		return probeTask{target: t, address: t.Address}, true
-	}
-	addr, _, reason := queries.ResolveClientAddress(cp.db, &t)
-	if addr != "" && addr != t.Address {
-		_ = queries.UpdatePingTargetAddress(cp.db, t.ID, addr)
-	}
-	if reason != "" {
-		cp.recordError(t, "", addr, reason)
-		return probeTask{}, false
-	}
-	return probeTask{target: t, address: addr}, true
-}
-
-// probeFromHost pings the cycle's host-sourced targets, hostConcurrency at a
-// time, and stores each sample. A lossy internet target gets a host
+// probeFromHost pings the cycle's host-sourced probes, hostConcurrency at a
+// time, and reports each sample. A lossy internet target gets a host
 // traceroute (maybeAutoTraceroute: the same cooldown and cap as a device's).
-func (cp *ConnectivityPoller) probeFromHost(ctx context.Context, tasks []probeTask, count int, lossThreshold float64) {
-	work := make(chan probeTask)
+func (cp *ConnectivityPoller) probeFromHost(ctx context.Context, probes []edgeproto.ProbeSpec, count int, lossThreshold float64) {
+	work := make(chan edgeproto.ProbeSpec)
 	var wg sync.WaitGroup
-	for range min(hostConcurrency, len(tasks)) {
+	for range min(hostConcurrency, len(probes)) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for task := range work {
-				cp.probeOneFromHost(ctx, task, count, lossThreshold)
+			for p := range work {
+				cp.probeOneFromHost(ctx, p, count, lossThreshold)
 			}
 		}()
 	}
 feed:
-	for _, task := range tasks {
+	for _, p := range probes {
 		select {
-		case work <- task:
+		case work <- p:
 		case <-ctx.Done():
 			break feed
 		}
@@ -141,21 +123,21 @@ feed:
 	wg.Wait()
 }
 
-// probeOneFromHost is one host-sourced target's burst. A panic is this
-// target's: it is logged, and the worker goes on with the next.
-func (cp *ConnectivityPoller) probeOneFromHost(ctx context.Context, task probeTask, count int, lossThreshold float64) {
+// probeOneFromHost is one host-sourced probe's burst. A panic is this
+// probe's: it is logged, and the worker goes on with the next.
+func (cp *ConnectivityPoller) probeOneFromHost(ctx context.Context, p edgeproto.ProbeSpec, count int, lossThreshold float64) {
 	defer func() {
 		if r := recover(); r != nil {
-			log.Printf("connectivity: panic probing target %s from the host: %v", task.target.ID, r)
+			log.Printf("connectivity: panic probing target %s from the host: %v", p.TargetID, r)
 		}
 	}()
-	s, _ := HostPingSample(ctx, cp.host, task.target, task.address, count)
+	s, _ := pingFromHost(ctx, cp.host, p.Address, count)
 	if s == nil {
 		return
 	}
-	task.absence.Mark(s)
-	cp.persistAndPublish(s)
-	if task.target.Kind != "client" && s.Error == "" && lossThreshold > 0 && s.LossPct >= lossThreshold {
-		cp.maybeAutoTraceroute(ctx, task.target, queries.Device{})
+	markAway(s, p.AwaySince)
+	cp.report(ctx, p, *s)
+	if !p.Watch && s.Error == "" && lossThreshold > 0 && s.LossPct >= lossThreshold {
+		cp.maybeAutoTraceroute(ctx, p)
 	}
 }

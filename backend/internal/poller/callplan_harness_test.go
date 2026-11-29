@@ -384,8 +384,7 @@ func (h *callPlan) wire() {
 	health.UseCadence(m.cadence)
 	health.now, health.clock.phase = now, noJitter
 
-	connectivity := NewConnectivityPoller(h.db, h.pool, hub, defaultConnectivityInterval)
-	connectivity.UseCadence(m.cadence)
+	connectivity := NewConnectivityPoller(m.seams, defaultConnectivityInterval, closePooledSession(h.pool), m.clock)
 	connectivity.UseWifiReadings(wifi)
 	connectivity.UseHostProber(m.hostProbe)
 

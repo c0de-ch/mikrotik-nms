@@ -13,7 +13,7 @@ bridge_port_status          99 rows  NetworkHealthPoller.readBridges → queries
 bridge_status                5 rows  NetworkHealthPoller.readBridges → queries.UpsertBridgeStatus (stale rows: NetworkHealthPoller.maintain → queries.DeleteStaleBridgeRows)
 bridge_vlans                13 rows  NetworkHealthPoller.readVLANs → queries.UpsertBridgeVLAN (stale rows: NetworkHealthPoller.maintain → queries.DeleteStaleBridgeVLANs)
 client_history              43 rows  ClientDiscoveryPoller.store → ingest.Sink.Emit → ingest.ApplyClientSeen → queries.InsertClientHistory
-client_signal_samples      122 rows  ConnectivityPoller.collectSignals → queries.InsertClientSignalSample
+client_signal_samples      122 rows  ConnectivityPoller.collectSignals → ingest.Sink.Emit → ingest.ApplyProbeSignal → queries.InsertClientSignalSample
 device_audit                 5 rows  Auditor.storeSnapshot → queries.InsertDeviceAudit
 device_audit_runs            5 rows  Auditor.begin → queries.InsertAuditRun
                                      Auditor.finish → queries.FinishAuditRun
@@ -35,8 +35,8 @@ mac_lookup                   9 rows  ClientDiscoveryPoller.store → ingest.Sink
                                      HostsPoller.collectDeviceHosts → ingest.Sink.Emit → ingest.ApplyBridgePresenceSeen → queries.MarkSeenInBridgeTable (l2_seen_at, l2_seen_by)
                                      WifiTracker.readController → queries.MarkSeenRegistered (l2_seen_at, l2_seen_by)
 neighbors                    8 rows  TopologyPoller.readNeighbors (Tier 3d) → ingest.Sink.Emit → ingest.ApplyNeighborSeen → queries.UpsertNeighbor (stale rows: Manager.sweepNeighbors)
-ping_samples               366 rows  ConnectivityPoller.persistAndPublish (the device groups' /ping, probeFromHost's host bursts) → queries.InsertPingSample
-ping_targets                 3 rows  ConnectivityPoller.poll → queries.UpdatePingTargetAddress: a client watch's address
+ping_samples               366 rows  ConnectivityPoller.report (the device groups' /ping, probeFromHost's host bursts) → ingest.Sink.Emit → ingest.ApplyProbePing → queries.InsertPingSample
+ping_targets                 3 rows  ConnectivityPoller.poll → dbConfig.Probes → queries.UpdatePingTargetAddress: a client watch's address
 port_hosts                 127 rows  HostsPoller.collectDeviceHosts (Tier 3b) → ingest.Sink.Emit → ingest.ApplyPortHostsSeen → queries.UpsertPortHosts
 port_stats_1h               64 rows  centraljobs.PortRollup.Roll → queries.RollupPortStats1h (triggered by PortStatsCollector.flush; rolls when the flush crosses an hour; centraljobs.PortRollup.CatchUp at the start)
 port_stats_1m             3840 rows  PortStatsCollector.flush → queries.InsertPortStats1m

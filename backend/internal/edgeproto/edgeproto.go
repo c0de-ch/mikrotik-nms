@@ -37,7 +37,8 @@ type Kind string
 // Kinds lists every kind there is.
 func Kinds() []Kind {
 	return []Kind{KindClientSeen, KindNeighborSeen, KindUplinksSeen,
-		KindPortHostsSeen, KindBridgePresenceSeen, KindRelationsSeen, KindDeviceLoadSeen, KindSpeedTestRun}
+		KindPortHostsSeen, KindBridgePresenceSeen, KindRelationsSeen, KindDeviceLoadSeen, KindSpeedTestRun,
+		KindProbePing, KindProbeSignal, KindTracerouteRun}
 }
 
 // Observation is one thing a collect half saw.
@@ -52,8 +53,9 @@ type Observation struct {
 	// keep the timestamps they had before the split (CURRENT_TIMESTAMP where
 	// the statement sets one), so an apply function reads it only where that
 	// timestamp was the collect half's clock: the FDB dumps (KindPortHostsSeen,
-	// KindBridgePresenceSeen) and a speed test's recorded_at
-	// (KindSpeedTestRun).
+	// KindBridgePresenceSeen), a speed test's recorded_at (KindSpeedTestRun)
+	// and a watched client's signal (KindProbeSignal: the time of the
+	// registration read).
 	ObservedAt time.Time
 	// UID identifies the record so that applying it twice is harmless; ""
 	// until the edge's outbox stamps one.
@@ -126,6 +128,10 @@ type ConfigSource interface {
 	// SpeedTests lists the enabled speed tests, as they stand at the call,
 	// the oldest first.
 	SpeedTests() ([]SpeedTestSpec, error)
+	// Probes lists the enabled ping targets, the oldest first, each resolved
+	// for a probe pass at the call (ProbeSpec). An error means the targets
+	// could not be read.
+	Probes() ([]ProbeSpec, error)
 }
 
 // DeviceSpec is one device as a ConfigSource describes it at the call.

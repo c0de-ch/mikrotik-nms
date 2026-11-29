@@ -60,7 +60,7 @@ func TestClientWatchSignalCostsTheDevicesNoCommand(t *testing.T) {
 	}
 	watchClient(t, db, "02:00:00:00:B0:01")
 
-	cp := NewConnectivityPoller(db, pool, ws.NewHub(), time.Minute)
+	cp := newConnectivityOn(db, pool, ws.NewHub())
 	cp.poll(context.Background())
 	cp.poll(context.Background())
 
@@ -89,7 +89,7 @@ func TestClientWatchSignalComesFromTheWifiTrackersReads(t *testing.T) {
 	watchClient(t, db, x)
 	watchClient(t, db, absent)
 
-	cp := NewConnectivityPoller(db, routeros.NewPool(), ws.NewHub(), time.Minute)
+	cp := newConnectivityOn(db, routeros.NewPool(), ws.NewHub())
 	cp.UseWifiReadings(wt)
 
 	cp.poll(context.Background())

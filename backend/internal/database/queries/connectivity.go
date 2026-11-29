@@ -232,7 +232,7 @@ func DeletePingTarget(db *sql.DB, id string) error {
 
 // InsertPingSample persists a sample, filling in RecordedAt (now, if unset) and
 // ID so the same struct can be broadcast over WebSocket afterwards.
-func InsertPingSample(db *sql.DB, s *PingSample) error {
+func InsertPingSample(db DBTX, s *PingSample) error {
 	if s.RecordedAt.IsZero() {
 		s.RecordedAt = time.Now().UTC()
 	}
@@ -332,7 +332,7 @@ func GetLatestPingSamples(db *sql.DB) (map[string]*PingSample, error) {
 	return out, nil
 }
 
-func InsertClientSignalSample(db *sql.DB, s *ClientSignalSample) error {
+func InsertClientSignalSample(db DBTX, s *ClientSignalSample) error {
 	if s.RecordedAt.IsZero() {
 		s.RecordedAt = time.Now().UTC()
 	}
@@ -398,7 +398,7 @@ type TracerouteRun struct {
 
 // InsertTracerouteRun persists a run, filling in RecordedAt (now, if unset) and
 // ID so the same struct can be broadcast over WebSocket afterwards.
-func InsertTracerouteRun(db *sql.DB, r *TracerouteRun) error {
+func InsertTracerouteRun(db DBTX, r *TracerouteRun) error {
 	if r.RecordedAt.IsZero() {
 		r.RecordedAt = time.Now().UTC()
 	}
