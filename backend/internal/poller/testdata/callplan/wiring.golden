@@ -19,6 +19,7 @@ liveTraffic := NewLiveTrafficCollector(m.db, m.portStats, m.hub)
 liveTraffic.UseCadence(m.cadence)
 go liveTraffic.Run(ctx)
 go m.portStats.Run(ctx)
+go m.hostReads.Run(ctx)
 go m.flows.Run(ctx)
 logs := NewLogReader()
 caps := m.caps
@@ -176,7 +177,6 @@ return
 
 == (*PortStatsCollector).Run in portstats.go
 {
-go c.hostsLoop(ctx)
 c.startupRollup()
 if !sleepCtx(ctx, portStatsStartupDelay) {
 return
@@ -191,13 +191,13 @@ return
 }
 }
 
-== (*PortStatsCollector).hostsLoop in portstats.go
+== (*HostsPoller).Run in hosts_poller.go
 {
 if !sleepCtx(ctx, portHostsStartupDelay) {
 return
 }
 for {
-c.safeHostsTick(ctx)
+p.safeTick(ctx)
 if !sleepCtx(ctx, pollerTick) {
 return
 }

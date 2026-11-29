@@ -816,42 +816,28 @@ func hostsCadence() *stubCadence {
 
 func TestPortStatsCollectHosts(t *testing.T) {
 	db := pollerTestDB(t)
-	mustCreateDevice(t, db, &queries.Device{ID: "sw", Identity: "sw", Address: "192.168.60.10"})
-	mustCreateDevice(t, db, &queries.Device{ID: "bad", Identity: "bad", Address: "192.168.60.11"})
-	mustCreateDevice(t, db, &queries.Device{ID: "off", Identity: "off", Address: "192.168.60.12", Status: "offline"})
+	mustCreateDevice(t, db, &queries.Device{ID: "sw", Identity: "sw", Address: "192.0.2.10"})
+	mustCreateDevice(t, db, &queries.Device{ID: "bad", Identity: "bad", Address: "192.0.2.11"})
+	mustCreateDevice(t, db, &queries.Device{ID: "off", Identity: "off", Address: "192.0.2.12", Status: "offline"})
 
 	c := NewPortStatsCollector(db, nil, nil)
 	clock := &testClock{t: time.Now().UTC().Truncate(time.Second)}
 	c.now = clock.now
-	c.hostClock = newTierClock(NewScheduleRegistry())
-	c.hostClock.spread = noSpread
-	c.UseCadence(hostsCadence())
-	hostCalls := map[string]int{}
-	c.fetchHosts = func(id string) ([]routeros.BridgeHost, error) {
-		hostCalls[id]++
-		switch id {
-		case "sw":
-			return []routeros.BridgeHost{
-				{MACAddress: "AA:BB:CC:00:00:01", Interface: "ether7", Bridge: "bridge", VID: 28, Dynamic: true},
-				{MACAddress: "AA:BB:CC:00:00:02", Interface: "wifi2", Bridge: "bridge", External: true},
-			}, nil
-		case "bad":
-			return nil, errors.New("boom")
-		case "off":
-			t.Error("offline device must not be dumped")
-		}
-		return nil, nil
+	sw := hostsDevice(
+		map[string]string{"mac-address": "AA:BB:CC:00:00:01", "on-interface": "ether7", "bridge": "bridge", "vid": "28", "dynamic": "true"},
+		map[string]string{"mac-address": "AA:BB:CC:00:00:02", "on-interface": "wifi2", "bridge": "bridge", "external": "true"},
+	)
+	bad := hostsDevice()
+	bad.byCmd["/interface/bridge/host/print"] = fakeReply{err: errors.New("boom")}
+	off := hostsDevice()
+	p := hostsReadsOn(c, scriptedExec(map[string]*fakeRunner{"sw": sw, "bad": bad, "off": off}), hostsCadence())
+	// A stacking read of these devices, without an interface snapshot, prints
+	// every menu: the VLAN print counts it.
+	stackingReads := func(r *fakeRunner) int { return r.countCalls("/interface/vlan/print") }
+	p.tick(context.Background())
+	if len(off.calls) != 0 {
+		t.Errorf("offline device must not be read: %q", off.calls)
 	}
-	relCalls := map[string]int{}
-	c.fetchRelations = func(id string) (routeros.RelationRead, error) {
-		relCalls[id]++
-		return routeros.RelationRead{Relations: []routeros.InterfaceRelation{
-			{Iface: "ether7", Parent: "bond1", Kind: routeros.RelationBond},
-			{Iface: "net28", Parent: "bridge", Kind: routeros.RelationVLAN, VLANID: 28},
-			{Iface: "pppoe-out1", Parent: "ether1", Kind: routeros.RelationPPPoE},
-		}}, nil
-	}
-	c.hostsTick(context.Background())
 	rels, err := queries.ListInterfaceRelations(db)
 	if err != nil {
 		t.Fatal(err)
@@ -868,22 +854,26 @@ func TestPortStatsCollectHosts(t *testing.T) {
 	if _, _, ok := c.DeviceVLANs("bad"); ok {
 		t.Error("a device whose stacking was never read reports VLAN rows")
 	}
-	if relCalls["bad"] != 0 || relCalls["sw"] != 1 {
-		t.Errorf("relation reads = %v: a device failing its dump is not asked for its stacking", relCalls)
+	if stackingReads(bad) != 0 || stackingReads(sw) != 1 {
+		t.Errorf("relation reads: bad %d, sw %d: a device failing its dump is not asked for its stacking",
+			stackingReads(bad), stackingReads(sw))
 	}
 
 	// Nothing is due again within the interval; a failing dump is not
 	// retried early either.
 	clock.set(clock.now().Add(pollerTick))
-	c.hostsTick(context.Background())
-	if hostCalls["sw"] != 1 || hostCalls["bad"] != 1 || relCalls["sw"] != 1 || relCalls["bad"] != 0 {
-		t.Errorf("reads within the interval: hosts %v, relations %v", hostCalls, relCalls)
+	p.tick(context.Background())
+	if dumps(sw) != 1 || dumps(bad) != 1 || stackingReads(sw) != 1 || stackingReads(bad) != 0 {
+		t.Errorf("reads within the interval: sw %q, bad %q", sw.calls, bad.calls)
 	}
 
 	// A failed read keeps the previous rows.
 	clock.set(clock.now().Add(6 * time.Minute))
-	c.fetchRelations = func(string) (routeros.RelationRead, error) { return routeros.RelationRead{}, errors.New("timeout") }
-	c.hostsTick(context.Background())
+	sw.byCmd["/interface/bonding/print"] = fakeReply{err: errors.New("timeout")}
+	p.tick(context.Background())
+	if dumps(sw) != 2 {
+		t.Fatalf("sw dumped %d times after six more minutes, want 2", dumps(sw))
+	}
 	if rels, _ := queries.ListInterfaceRelations(db); len(rels) != 3 {
 		t.Errorf("relations after a failed read = %+v, want the previous 3", rels)
 	}
@@ -914,38 +904,38 @@ func TestPortStatsCollectHosts(t *testing.T) {
 // not a whole interval later, and the others are not dumped again.
 func TestPortStatsCollectHostsRetriesDevicesWithoutClient(t *testing.T) {
 	db := pollerTestDB(t)
-	mustCreateDevice(t, db, &queries.Device{ID: "sw", Identity: "sw", Address: "192.168.60.10"})
-	mustCreateDevice(t, db, &queries.Device{ID: "late", Identity: "late", Address: "192.168.60.11"})
+	mustCreateDevice(t, db, &queries.Device{ID: "sw", Identity: "sw", Address: "192.0.2.10"})
+	mustCreateDevice(t, db, &queries.Device{ID: "late", Identity: "late", Address: "192.0.2.11"})
 
 	c := NewPortStatsCollector(db, nil, nil)
 	clock := &testClock{t: time.Now().UTC().Truncate(time.Second)}
 	c.now = clock.now
-	c.hostClock = newTierClock(NewScheduleRegistry())
-	c.hostClock.spread = noSpread
-	c.UseCadence(hostsCadence())
-	c.fetchRelations = func(string) (routeros.RelationRead, error) { return routeros.RelationRead{}, nil }
+	sw := hostsDevice(fdbRow("AA:BB:CC:00:00:01", "ethersw"))
+	late := hostsDevice(fdbRow("AA:BB:CC:00:00:02", "etherlate"))
+	runners := map[string]*fakeRunner{"sw": sw, "late": late}
 	dialled := map[string]bool{"sw": true}
-	calls := map[string]int{}
-	c.fetchHosts = func(id string) ([]routeros.BridgeHost, error) {
-		calls[id]++
+	asked := map[string]int{} // links asked for
+	p := hostsReadsOn(c, execFunc(func(id string) routeros.Runner {
+		asked[id]++
 		if !dialled[id] {
-			return nil, errNoClient
+			return nil
 		}
-		return []routeros.BridgeHost{{MACAddress: "AA:BB:CC:00:00:0" + string(rune('0'+calls[id])), Interface: "ether" + id}}, nil
-	}
+		return runners[id]
+	}), hostsCadence())
 
 	start := clock.now()
-	c.hostsTick(context.Background())
+	p.tick(context.Background())
 	dialled["late"] = true
 	clock.set(start.Add(portHostsRetryDelay - time.Second))
-	c.hostsTick(context.Background())
-	if calls["late"] != 1 {
-		t.Fatalf("late retried after %v: calls = %v", portHostsRetryDelay-time.Second, calls)
+	p.tick(context.Background())
+	if asked["late"] != 1 {
+		t.Fatalf("late retried after %v: links asked for = %v", portHostsRetryDelay-time.Second, asked)
 	}
 	clock.set(start.Add(portHostsRetryDelay))
-	c.hostsTick(context.Background())
-	if calls["sw"] != 1 || calls["late"] != 2 {
-		t.Errorf("fetch calls = %v, want sw once (not re-dumped by the retry) and late twice", calls)
+	p.tick(context.Background())
+	if dumps(sw) != 1 || dumps(late) != 1 || late.countCalls("/interface/vlan/print") != 1 {
+		t.Errorf("sw sent %q, late %q: want sw once (not re-dumped by the retry) and late its dump and stacking",
+			sw.calls, late.calls)
 	}
 	hosts, err := queries.ListPortHosts(db, clock.now().Add(-time.Minute), "late")
 	if err != nil {
@@ -974,13 +964,11 @@ func TestPortStatsHostsPerClassCadenceAndPause(t *testing.T) {
 	c := NewPortStatsCollector(db, nil, nil)
 	clock := &testClock{t: t0}
 	c.now = clock.now
+	sw, held := hostsDevice(), hostsDevice()
+	p := hostsReadsOn(c, scriptedExec(map[string]*fakeRunner{"sw": sw, "held": held}), NewCadence(db, nil))
 	reg := NewScheduleRegistry()
-	c.hostClock = newTierClock(reg)
-	c.hostClock.phase, c.hostClock.spread = noJitter, noSpread
-	c.UseCadence(NewCadence(db, nil))
-	fdb, rel := map[string]int{}, map[string]int{}
-	c.fetchHosts = func(id string) ([]routeros.BridgeHost, error) { fdb[id]++; return nil, nil }
-	c.fetchRelations = func(id string) (routeros.RelationRead, error) { rel[id]++; return routeros.RelationRead{}, nil }
+	p.clock = newTierClock(reg)
+	p.clock.phase, p.clock.spread = noJitter, noSpread
 
 	for _, step := range []struct {
 		at       time.Duration
@@ -994,13 +982,13 @@ func TestPortStatsHostsPerClassCadenceAndPause(t *testing.T) {
 		{30 * time.Minute, 4, 3},
 	} {
 		clock.set(t0.Add(step.at))
-		c.hostsTick(context.Background())
-		if fdb["sw"] != step.fdb || rel["sw"] != step.rel {
-			t.Errorf("+%v: FDB dumps %d, stacking reads %d; want %d, %d", step.at, fdb["sw"], rel["sw"], step.fdb, step.rel)
+		p.tick(context.Background())
+		if fdb, rel := dumps(sw), sw.countCalls("/interface/vlan/print"); fdb != step.fdb || rel != step.rel {
+			t.Errorf("+%v: FDB dumps %d, stacking reads %d; want %d, %d", step.at, fdb, rel, step.fdb, step.rel)
 		}
 	}
-	if fdb["held"] != 0 || rel["held"] != 0 {
-		t.Errorf("a paused device was read: FDB %d, stacking %d", fdb["held"], rel["held"])
+	if len(held.calls) != 0 {
+		t.Errorf("a paused device was read: %q", held.calls)
 	}
 	if runs := reg.NextRuns("held"); len(runs) != 0 {
 		t.Errorf("a paused device has no next runs, got %v", runs)

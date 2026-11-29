@@ -26,18 +26,18 @@ devices                      5 rows  Manager.pollDevice (liveness) → queries.M
                                      Manager.probeClass → queries.SetDeviceClass: device_class, class_probed_at, cpu_count, cpu_mhz_max
                                      CPUSampler.sample (Tier 1) → queries.UpdateDeviceLoad: cpu_load, memory_used, uptime
 firmware_status              5 rows  Manager.refreshDeviceInfo (Tier 6) → FirmwareChecker.RecordDevice → queries.UpsertDeviceFirmware
-interface_relations          6 rows  PortStatsCollector.collectDeviceRelations (Tier 3c) → queries.ReplaceInterfaceRelations
+interface_relations          6 rows  HostsPoller.collectDeviceRelations (Tier 3c) → ingest.Sink.Emit → ingest.ApplyRelationsSeen → queries.ReplaceInterfaceRelations
 interface_state            109 rows  NetworkHealthPoller.monitorPorts → queries.UpsertInterfaceState (stale rows: NetworkHealthPoller.maintain → queries.DeleteStaleInterfaceStates)
 interfaces                 113 rows  PortStatsCollector.syncInventory (Tier 0) → queries.SyncInterfaces
 links                        4 rows  Manager.topologyPass (triggered by Manager.pollTopology) → topology.Builder.Build → queries.UpsertLink (MarkStaleLinksDown, DeleteOldLinks)
 mac_lookup                   9 rows  ClientDiscoveryPoller.store → ingest.Sink.Emit → ingest.ApplyClientSeen → queries.UpsertMACLookup
                                      WifiTracker.poll → queries.UpsertMACLookup
-                                     PortStatsCollector.collectDeviceHosts → queries.MarkSeenInBridgeTable (l2_seen_at, l2_seen_by)
+                                     HostsPoller.collectDeviceHosts → ingest.Sink.Emit → ingest.ApplyBridgePresenceSeen → queries.MarkSeenInBridgeTable (l2_seen_at, l2_seen_by)
                                      WifiTracker.readController → queries.MarkSeenRegistered (l2_seen_at, l2_seen_by)
 neighbors                    8 rows  TopologyPoller.readNeighbors (Tier 3d) → ingest.Sink.Emit → ingest.ApplyNeighborSeen → queries.UpsertNeighbor (stale rows: Manager.sweepNeighbors)
 ping_samples               366 rows  ConnectivityPoller.persistAndPublish (the device groups' /ping, probeFromHost's host bursts) → queries.InsertPingSample
 ping_targets                 3 rows  ConnectivityPoller.poll → queries.UpdatePingTargetAddress: a client watch's address
-port_hosts                 127 rows  PortStatsCollector.collectDeviceHosts (Tier 3b) → queries.UpsertPortHosts
+port_hosts                 127 rows  HostsPoller.collectDeviceHosts (Tier 3b) → ingest.Sink.Emit → ingest.ApplyPortHostsSeen → queries.UpsertPortHosts
 port_stats_1h               64 rows  centraljobs.PortRollup.Roll → queries.RollupPortStats1h (triggered by PortStatsCollector.flush; rolls when the flush crosses an hour; centraljobs.PortRollup.CatchUp at the start)
 port_stats_1m             3840 rows  PortStatsCollector.flush → queries.InsertPortStats1m
 wifi_history                 5 rows  WifiTracker.emitFromSnapshot / handleLogEvent / emitLeave → queries.InsertWifiHistory

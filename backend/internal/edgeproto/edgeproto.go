@@ -34,7 +34,8 @@ type Kind string
 
 // Kinds lists every kind there is.
 func Kinds() []Kind {
-	return []Kind{KindClientSeen, KindNeighborSeen, KindUplinksSeen}
+	return []Kind{KindClientSeen, KindNeighborSeen, KindUplinksSeen,
+		KindPortHostsSeen, KindBridgePresenceSeen, KindRelationsSeen}
 }
 
 // Observation is one thing a collect half saw.
@@ -45,9 +46,11 @@ type Observation struct {
 	// OwnerGen is the generation of the reading process's ownership of the
 	// subject's device; 0 until tenure exists.
 	OwnerGen int64
-	// ObservedAt is when the collect half saw it, on its own clock. The
-	// apply functions do not read it yet: the rows keep the timestamps they
-	// had before the split (CURRENT_TIMESTAMP where the statement sets one).
+	// ObservedAt is when the collect half saw it, on its own clock. The rows
+	// keep the timestamps they had before the split (CURRENT_TIMESTAMP where
+	// the statement sets one), so an apply function reads it only where that
+	// timestamp was the collect half's clock: the FDB dumps (KindPortHostsSeen,
+	// KindBridgePresenceSeen).
 	ObservedAt time.Time
 	// UID identifies the record so that applying it twice is harmless; ""
 	// until the edge's outbox stamps one.
@@ -66,6 +69,7 @@ type StateTx interface {
 	Exec(query string, args ...any) (sql.Result, error)
 	Query(query string, args ...any) (*sql.Rows, error)
 	QueryRow(query string, args ...any) *sql.Row
+	Prepare(query string) (*sql.Stmt, error)
 }
 
 // Sink is where a collect half reports what it saw.

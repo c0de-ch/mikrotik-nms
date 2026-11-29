@@ -15,19 +15,15 @@ type InterfaceRelation struct {
 	Parent        string `json:"parent"`
 }
 
-// ReplaceInterfaceRelations swaps one device's rows for a fresh dump in ONE
-// transaction. DeviceID on each row is ignored (the deviceID argument wins);
-// rows without an interface, parent or kind are skipped, and a duplicate
-// (interface, kind) keeps the last one. The device's rows of the kinds in
-// keep stay as they are: the dump did not read them (the device refused that
-// menu).
-func ReplaceInterfaceRelations(db *sql.DB, deviceID string, rels []InterfaceRelation, keep ...string) error {
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
+// ReplaceInterfaceRelations swaps one device's rows for a fresh dump.
+// DeviceID on each row is ignored (the deviceID argument wins); rows without
+// an interface, parent or kind are skipped, and a duplicate (interface, kind)
+// keeps the last one. The device's rows of the kinds in keep stay as they are:
+// the dump did not read them (the device refused that menu). It deletes, then
+// inserts row by row and stops at the first row it cannot store: call it in a
+// transaction, as ingest does (ingest.Sink), so that a dump replaces the rows
+// whole or not at all.
+func ReplaceInterfaceRelations(db DBTX, deviceID string, rels []InterfaceRelation, keep ...string) error {
 	del, args := `DELETE FROM interface_relations WHERE device_id = ?`, []any{deviceID}
 	if len(keep) > 0 {
 		del += ` AND kind NOT IN (?` + strings.Repeat(`, ?`, len(keep)-1) + `)`
@@ -35,10 +31,10 @@ func ReplaceInterfaceRelations(db *sql.DB, deviceID string, rels []InterfaceRela
 			args = append(args, k)
 		}
 	}
-	if _, err := tx.Exec(del, args...); err != nil {
+	if _, err := db.Exec(del, args...); err != nil {
 		return err
 	}
-	stmt, err := tx.Prepare(
+	stmt, err := db.Prepare(
 		`INSERT OR REPLACE INTO interface_relations (device_id, interface_name, kind, parent, updated_at)
 		 VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)`)
 	if err != nil {
@@ -54,7 +50,7 @@ func ReplaceInterfaceRelations(db *sql.DB, deviceID string, rels []InterfaceRela
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // ListInterfaceRelations returns every device's rows, ordered by device,

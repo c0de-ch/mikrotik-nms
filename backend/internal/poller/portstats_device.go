@@ -29,8 +29,9 @@ type DeviceIfaces struct {
 	// with their Tier 4a row merged in by name. A copy: callers may keep it.
 	Rows []routeros.InterfaceSnapshot
 	// CommandsLastMinute counts the RouterOS commands this collector issued
-	// to the device during the last complete minute (Tier 0, Tier 4a, FDB
-	// and stacking reads) — the seed of the per-device NMS self-metrics.
+	// to the device during the last complete minute (Tier 0, Tier 4a, and the
+	// HostsPoller's FDB and stacking reads, which count as the collector's) —
+	// the seed of the per-device NMS self-metrics.
 	CommandsLastMinute int
 }
 
@@ -245,8 +246,9 @@ func (c *PortStatsCollector) DeviceVLANs(deviceID string) (vlans []routeros.VLAN
 	return append([]routeros.VLANInfo{}, st.vlans...), st.vlansAt, true
 }
 
-// storeVLANs keeps the VLAN rows of a stacking read taken at t.
-func (c *PortStatsCollector) storeVLANs(deviceID string, rels []routeros.InterfaceRelation, t time.Time) {
+// StoreVLANs keeps the VLAN rows of a stacking read taken at t (the
+// HostsPoller's VLANStore).
+func (c *PortStatsCollector) StoreVLANs(deviceID string, rels []routeros.InterfaceRelation, t time.Time) {
 	vlans := routeros.VLANs(rels)
 	c.mu.Lock()
 	st := c.deviceLocked(deviceID)
@@ -338,7 +340,8 @@ func (c *PortStatsCollector) syncInventory(dev queries.Device, stats []routeros.
 }
 
 // countingRunner forwards to a device's pooled client and counts every
-// command against the device (DeviceIfaces.CommandsLastMinute).
+// command against the device (DeviceIfaces.CommandsLastMinute): the
+// collector's own reads (deviceRunner) and the hosts reads (countingExec).
 type countingRunner struct {
 	c        *PortStatsCollector
 	deviceID string

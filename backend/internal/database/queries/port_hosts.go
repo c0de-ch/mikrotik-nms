@@ -17,14 +17,16 @@ type PortHost struct {
 	LastSeen      time.Time `json:"last_seen"`
 }
 
-// UpsertPortHosts stores one device's FDB dump in ONE transaction: new
-// (interface, MAC) rows get first_seen = last_seen = seenAt, existing rows get
-// vid, bridge and last_seen updated. DeviceID on each host is ignored (the
-// deviceID argument wins). MACs are uppercased; rows without an interface or
-// MAC are skipped; a duplicate (interface, MAC) in one dump keeps the last one.
-// Rows the dump no longer contains are left alone — readers filter on
-// last_seen and retention drops them once stale.
-func UpsertPortHosts(db *sql.DB, deviceID string, hosts []PortHost, seenAt time.Time) error {
+// UpsertPortHosts stores one device's FDB dump: new (interface, MAC) rows get
+// first_seen = last_seen = seenAt, existing rows get vid, bridge and
+// last_seen updated. DeviceID on each host is ignored (the deviceID argument
+// wins). MACs are uppercased; rows without an interface or MAC are skipped; a
+// duplicate (interface, MAC) in one dump keeps the last one. Rows the dump no
+// longer contains are left alone — readers filter on last_seen and retention
+// drops them once stale. It writes a row at a time and stops at the first it
+// cannot store: call it in a transaction, as ingest does (ingest.Sink), so
+// that a dump is stored whole or not at all.
+func UpsertPortHosts(db DBTX, deviceID string, hosts []PortHost, seenAt time.Time) error {
 	type key struct{ iface, mac string }
 	idx := make(map[key]int, len(hosts))
 	deduped := make([]PortHost, 0, len(hosts))
@@ -45,13 +47,7 @@ func UpsertPortHosts(db *sql.DB, deviceID string, hosts []PortHost, seenAt time.
 		return nil
 	}
 
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	stmt, err := tx.Prepare(
+	stmt, err := db.Prepare(
 		`INSERT INTO port_hosts (device_id, interface_name, mac_address, vid, bridge, first_seen, last_seen)
 		 VALUES (?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(device_id, interface_name, mac_address) DO UPDATE SET
@@ -67,7 +63,7 @@ func UpsertPortHosts(db *sql.DB, deviceID string, hosts []PortHost, seenAt time.
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // ListPortHosts returns rows with last_seen >= seenSince, ordered by
