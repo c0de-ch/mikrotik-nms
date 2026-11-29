@@ -321,3 +321,57 @@ func TestStoredLoginDialOfAMissingDevice(t *testing.T) {
 		t.Fatalf("Dedicated = %v, %v, %v", link, end != nil, err)
 	}
 }
+
+// countedDedicated is a DedicatedExec handing out one scripted link, keeping
+// the deadline asked for and how often the session was ended.
+type countedDedicated struct {
+	link    routeros.Runner
+	timeout time.Duration
+	ended   int
+}
+
+func (d *countedDedicated) Dedicated(_ context.Context, _ string, timeout time.Duration) (routeros.Runner, func(), error) {
+	d.timeout = timeout
+	return d.link, func() { d.ended++ }, nil
+}
+
+// A run ends the session it opened, once, whether the fetch worked or not,
+// and asks for a session whose commands may run as long as a download takes.
+func TestSpeedTestEndsItsSession(t *testing.T) {
+	online := &edgeproto.DeviceSpec{ID: "d1", Online: true, Status: "online"}
+	test := edgeproto.SpeedTestSpec{ID: "st", DeviceID: "d1", URL: "http://192.0.2.1/x"}
+	for name, link := range map[string]*fakeRunner{
+		"measured": {byCmd: map[string]fakeReply{"/tool/fetch": rep(finishedFetch()...)}},
+		"refused":  {byCmd: map[string]fakeReply{}},
+	} {
+		exec := &countedDedicated{link: link}
+		run := measureSpeed(context.Background(), exec, test, online)
+		if exec.ended != 1 || exec.timeout != 120*time.Second {
+			t.Errorf("%s: session ended %d times, deadline %v (run %+v)", name, exec.ended, exec.timeout, run)
+		}
+	}
+}
+
+// The stored-login dial's end closes the session: nothing can be sent on the
+// link afterwards.
+func TestStoredLoginDialEndClosesTheSession(t *testing.T) {
+	routeros.SetDialPolicy(nil)
+	db := pollerTestDB(t)
+	fake := routerostest.NewDevice(t)
+	dev := deviceAt("d1", fake, "")
+	mustCreateDevice(t, db, &dev)
+	link, end, err := storedLoginDial{db: db}.Dedicated(context.Background(), "d1", 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := link.Run("/system/identity/print"); err != nil {
+		t.Fatalf("on the open session: %v", err)
+	}
+	end()
+	if _, err := link.Run("/system/identity/print"); err == nil {
+		t.Fatal("a command still ran after the session was ended")
+	}
+	if got := fake.Commands(); len(got) != 1 {
+		t.Fatalf("commands = %q, want the one before the end", got)
+	}
+}
