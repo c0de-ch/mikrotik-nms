@@ -11,6 +11,7 @@ import (
 
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/devclass"
+	"github.com/mikrotik-nms/backend/internal/edgeproto"
 	"github.com/mikrotik-nms/backend/internal/routeros"
 )
 
@@ -70,8 +71,6 @@ func newTestPortStats(t *testing.T, run routeros.Runner) (*PortStatsCollector, *
 	c.runner = func(string) routeros.Runner { return run }
 	c.phase = noJitter
 	c.reg = NewScheduleRegistry()
-	c.hostClock = newTierClock(c.reg)
-	c.hostClock.spread = noSpread
 	return c, clock
 }
 
@@ -425,7 +424,9 @@ func stackingCalls(calls []string) []string {
 func TestPortStatsStackingReadsOnlyTheMenusTheDeviceHas(t *testing.T) {
 	run := stackingRunner("ether", "ether", "bridge", "vlan")
 	c, clock := newTestPortStats(t, run)
-	dev := queries.Device{ID: "sw", Identity: "sw"}
+	p := hostsReadsOf(c)
+	dev := edgeproto.DeviceSpec{ID: "sw", Name: "sw"}
+	ctx := context.Background()
 	relations := func() []queries.InterfaceRelation {
 		t.Helper()
 		rels, err := queries.ListInterfaceRelations(c.db)
@@ -436,7 +437,7 @@ func TestPortStatsStackingReadsOnlyTheMenusTheDeviceHas(t *testing.T) {
 	}
 
 	// No Tier 0 read yet: every menu.
-	if err := c.collectDeviceRelations(dev); err != nil {
+	if err := p.collectDeviceRelations(ctx, dev); err != nil {
 		t.Fatal(err)
 	}
 	if got := stackingCalls(run.calls); len(got) != 3 {
@@ -450,7 +451,7 @@ func TestPortStatsStackingReadsOnlyTheMenusTheDeviceHas(t *testing.T) {
 	// VLAN print alone, and the rows of the kinds it has none of are gone.
 	c.cycle(context.Background(), 15*time.Second)
 	run.calls = nil
-	if err := c.collectDeviceRelations(dev); err != nil {
+	if err := p.collectDeviceRelations(ctx, dev); err != nil {
 		t.Fatal(err)
 	}
 	if got := stackingCalls(run.calls); len(got) != 1 || got[0] != "/interface/vlan/print" {
@@ -469,7 +470,7 @@ func TestPortStatsStackingReadsOnlyTheMenusTheDeviceHas(t *testing.T) {
 	clock.set(clock.now().Add(15 * time.Second))
 	c.cycle(context.Background(), 15*time.Second)
 	run.calls = nil
-	if err := c.collectDeviceRelations(dev); err != nil {
+	if err := p.collectDeviceRelations(ctx, dev); err != nil {
 		t.Fatal(err)
 	}
 	if got := stackingCalls(run.calls); len(got) != 0 {
@@ -487,7 +488,7 @@ func TestPortStatsStackingReadsOnlyTheMenusTheDeviceHas(t *testing.T) {
 	clock.set(clock.now().Add(15 * time.Second))
 	c.cycle(context.Background(), 15*time.Second)
 	run.calls = nil
-	if err := c.collectDeviceRelations(dev); err != nil {
+	if err := p.collectDeviceRelations(ctx, dev); err != nil {
 		t.Fatal(err)
 	}
 	if got := stackingCalls(run.calls); len(got) != 2 || got[0] != "/interface/bonding/print" || got[1] != "/interface/pppoe-client/print" {
@@ -500,7 +501,7 @@ func TestPortStatsStackingReadsOnlyTheMenusTheDeviceHas(t *testing.T) {
 	clock.set(clock.now().Add(15 * time.Second))
 	c.cycle(context.Background(), 15*time.Second)
 	run.calls = nil
-	if err := c.collectDeviceRelations(dev); err != nil {
+	if err := p.collectDeviceRelations(ctx, dev); err != nil {
 		t.Fatal(err)
 	}
 	if got := stackingCalls(run.calls); len(got) != 3 {
@@ -513,7 +514,7 @@ func TestPortStatsStackingReadsOnlyTheMenusTheDeviceHas(t *testing.T) {
 	clock.set(clock.now().Add(15 * time.Second))
 	c.cycle(context.Background(), 15*time.Second)
 	run.calls = nil
-	if err := c.collectDeviceRelations(dev); err != nil {
+	if err := p.collectDeviceRelations(ctx, dev); err != nil {
 		t.Fatal(err)
 	}
 	if got := stackingCalls(run.calls); len(got) != 0 {
@@ -521,7 +522,7 @@ func TestPortStatsStackingReadsOnlyTheMenusTheDeviceHas(t *testing.T) {
 	}
 	clock.set(clock.now().Add(time.Minute))
 	run.calls = nil
-	if err := c.collectDeviceRelations(dev); err != nil {
+	if err := p.collectDeviceRelations(ctx, dev); err != nil {
 		t.Fatal(err)
 	}
 	if got := stackingCalls(run.calls); len(got) != 3 {
@@ -536,8 +537,10 @@ func TestPortStatsStackingReadsOnlyTheMenusTheDeviceHas(t *testing.T) {
 func TestPortStatsStackingMenuRefusedKeepsItsKind(t *testing.T) {
 	run := stackingRunner() // no snapshot: every menu is printed
 	c, _ := newTestPortStats(t, run)
-	dev := queries.Device{ID: "sw", Identity: "sw"}
-	if err := c.collectDeviceRelations(dev); err != nil {
+	p := hostsReadsOf(c)
+	dev := edgeproto.DeviceSpec{ID: "sw", Name: "sw"}
+	ctx := context.Background()
+	if err := p.collectDeviceRelations(ctx, dev); err != nil {
 		t.Fatal(err)
 	}
 	stored := func() map[string]int {
@@ -560,7 +563,7 @@ func TestPortStatsStackingMenuRefusedKeepsItsKind(t *testing.T) {
 	// The bonding menu refused, the PPPoE client moved to another carrier.
 	run.byCmd["/interface/bonding/print"] = fakeReply{err: trapErr("not enough permissions (9)")}
 	run.byCmd["/interface/pppoe-client/print"] = rep(map[string]string{"name": "pppoe-out1", "interface": "vlan-wan"})
-	if err := c.collectDeviceRelations(dev); err != nil {
+	if err := p.collectDeviceRelations(ctx, dev); err != nil {
 		t.Fatalf("a refused menu fails the read: %v", err)
 	}
 	if got := stored(); got["bond ether1<bond1"] != 1 || got["bond ether2<bond1"] != 1 ||
@@ -572,7 +575,7 @@ func TestPortStatsStackingMenuRefusedKeepsItsKind(t *testing.T) {
 	_, vlansAt, _ := c.DeviceVLANs("sw")
 	run.byCmd["/interface/bonding/print"] = rep()
 	run.byCmd["/interface/vlan/print"] = fakeReply{err: trapErr("not enough permissions (9)")}
-	if err := c.collectDeviceRelations(dev); err != nil {
+	if err := p.collectDeviceRelations(ctx, dev); err != nil {
 		t.Fatal(err)
 	}
 	if vlans, at, ok := c.DeviceVLANs("sw"); !ok || !at.Equal(vlansAt) || len(vlans) != 1 || vlans[0].Name != "vlan-mgmt" {
@@ -585,7 +588,7 @@ func TestPortStatsStackingMenuRefusedKeepsItsKind(t *testing.T) {
 	// No answer: nothing changes.
 	run.byCmd["/interface/vlan/print"] = fakeReply{err: errors.New("i/o timeout")}
 	keep := stored()
-	if err := c.collectDeviceRelations(dev); err == nil {
+	if err := p.collectDeviceRelations(ctx, dev); err == nil {
 		t.Fatal("a read without an answer succeeded")
 	}
 	if got := stored(); len(got) != len(keep) {
@@ -602,7 +605,7 @@ func TestPortStatsHostsLoopCountsCommands(t *testing.T) {
 		"/interface/pppoe-client/print": rep(),
 	}}
 	c, clock := newTestPortStats(t, run)
-	c.hostsTick(context.Background())
+	hostsReadsOf(c).tick(context.Background())
 	if len(run.calls) != 4 || !strings.HasPrefix(run.calls[0], "/interface/bridge/host/print ?local=false") {
 		t.Fatalf("calls = %q, want the FDB dump then the three stacking prints", run.calls)
 	}

@@ -12,7 +12,7 @@ import (
 
 // MarkSeenInBridgeTable records that deviceID's bridge table, dumped at
 // seenAt and already stored (UpsertPortHosts), listed its clients.
-func MarkSeenInBridgeTable(db *sql.DB, deviceID string, seenAt time.Time) error {
+func MarkSeenInBridgeTable(db DBTX, deviceID string, seenAt time.Time) error {
 	_, err := db.Exec(
 		`UPDATE mac_lookup SET l2_seen_at = ?, l2_seen_by = ?
 		 WHERE mac_address IN (SELECT mac_address FROM port_hosts WHERE device_id = ? AND last_seen = ?)`,

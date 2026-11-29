@@ -8,9 +8,9 @@ import (
 
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/devclass"
+	"github.com/mikrotik-nms/backend/internal/edgeproto"
 	"github.com/mikrotik-nms/backend/internal/icmpprobe"
 	"github.com/mikrotik-nms/backend/internal/pingstats"
-	"github.com/mikrotik-nms/backend/internal/routeros"
 	"github.com/mikrotik-nms/backend/internal/routeros/routerostest"
 )
 
@@ -20,24 +20,18 @@ const (
 	otherMAC  = "02:00:5E:10:00:FF" // what the table still lists
 )
 
-// dumpBridge stores sw's bridge table as the port-stats collector does, at a
-// moment of the test's choosing.
+// dumpBridge reads device's bridge table as the hosts reads do, storing it, at
+// a moment of the test's choosing.
 func dumpBridge(t *testing.T, db *sql.DB, device string, at time.Time, macs ...string) {
 	t.Helper()
 	c := NewPortStatsCollector(db, nil, nil)
 	c.now = func() time.Time { return at }
-	c.fetchHosts = func(string) ([]routeros.BridgeHost, error) {
-		hosts := make([]routeros.BridgeHost, 0, len(macs))
-		for _, mac := range macs {
-			hosts = append(hosts, routeros.BridgeHost{MACAddress: mac, Interface: "ether7", Bridge: "bridge", Dynamic: true})
-		}
-		return hosts, nil
+	rows := make([]map[string]string, 0, len(macs))
+	for _, mac := range macs {
+		rows = append(rows, map[string]string{"mac-address": mac, "on-interface": "ether7", "bridge": "bridge", "dynamic": "true"})
 	}
-	dev, err := queries.GetDevice(db, device)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := c.collectDeviceHosts(*dev); err != nil {
+	p := hostsReadsOn(c, scriptedExec(map[string]*fakeRunner{device: hostsDevice(rows...)}), newFleetCadence(db))
+	if err := p.collectDeviceHosts(context.Background(), edgeproto.DeviceSpec{ID: device, Name: device}); err != nil {
 		t.Fatal(err)
 	}
 }

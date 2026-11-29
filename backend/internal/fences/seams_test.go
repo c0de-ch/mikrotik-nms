@@ -50,7 +50,8 @@ var ingestImporters = map[string]string{
 // seamWiring are the files that declare or hold the seams without being a
 // collect half: they build the seams and hand them to the collect halves.
 var seamWiring = map[string]string{
-	"internal/poller/seams.go":   "declares Seams and builds the monolith's (dbConfig, PoolExec, ingest.Sink)",
+	"internal/poller/seams.go": "declares Seams and builds the monolith's (dbConfig, PoolExec — its commands counted " +
+		"for the hosts reads —, ingest.Sink)",
 	"internal/poller/manager.go": "holds the monolith's Seams and hands them to each converted poller",
 }
 
@@ -61,6 +62,7 @@ var seamWiring = map[string]string{
 // collectHalfCrossings says what none of them may do.
 var collectHalves = []string{
 	"internal/poller/client_discovery.go",
+	"internal/poller/hosts_poller.go",
 	"internal/poller/topology_poller.go",
 }
 
@@ -80,6 +82,11 @@ var collectHalfFieldTypes = map[string]string{
 	"func() []leasesource.Lease": "fetches the external lease servers' leases: how is the wiring's (Kea / OPNsense in the monolith)",
 	"InterfaceSnapshots": "each device's latest scheduled interface read, held in memory by the port-stats collector " +
 		"(DeviceSnapshot, its one method): it reads no database and sends no device anything",
+	"VLANStore": "keeps the VLAN rows of a stacking read in the port-stats collector's memory (StoreVLANs, its one " +
+		"method, which returns nothing): no database, no device",
+	"sessionCloser": "closes one device's session after a panic in a read (Pool.Close in the monolith) and returns " +
+		"nothing — it hands no session out",
+	"logTimes": "when each error was last logged (the log throttle)",
 	// The one database read left in a collect half: the resolver reads the
 	// dns_servers table itself on an uncached lookup. It goes when the
 	// resolver takes its servers from the ConfigSource.
@@ -100,6 +107,8 @@ var collectHalfForbidden = map[string]string{
 	"deviceRunner":   "the port-stats collector's pooled session: a collect half's device link is the routeros.DeviceExec it is given",
 	"settingSeconds": "reads app_settings itself: a collect half reads its settings through ConfigSource.Setting",
 	"Manager":        "the manager holds the database and the pool: a collect half is built from its Seams and what the wiring hands it",
+	"PortStatsCollector": "the collector holds the database and the pool: a collect half is given what it needs of it " +
+		"(InterfaceSnapshots, VLANStore)",
 }
 
 // sessionNames are the names of internal/routeros that open or hold a device

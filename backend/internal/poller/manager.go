@@ -78,6 +78,10 @@ type Manager struct {
 	// topoReads is the topology loop's per-device reads, the collect half on
 	// the seams: the neighbors (Tier 3d) and the default routes (Tier 3e).
 	topoReads *TopologyPoller
+	// hostReads is the port-stats collector's hosts loop, the collect half on
+	// the seams: the bridge FDB dumps (Tier 3b) and the interface stacking
+	// (Tier 3c).
+	hostReads *HostsPoller
 	// infoBusy guards against two concurrent info refreshes of one device
 	// (the info loop and the liveness poll's enrichment of a new device).
 	infoBusy sync.Map
@@ -149,6 +153,11 @@ func NewManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cfg *config.Config
 	// The topology loop's reads: the interface types and running tunnels come
 	// from the port-stats snapshot below, the loop's clock is the manager's.
 	m.topoReads = NewTopologyPoller(m.seams, m.portStats, m.clock)
+	// The hosts reads are the port-stats collector's: their commands count as
+	// its own, the stacking menus they print follow its interface snapshot,
+	// and it keeps their VLAN rows for the flow ifIndex sync. A panic in a
+	// read closes the device's pooled session.
+	m.hostReads = NewHostsPoller(hostsSeams(m.seams, m.portStats), m.portStats, m.portStats, closePooledSession(pool), m.clock)
 	m.clients = NewClientRefresher(db, pool, resolver.New(db), m.caps, m.cadence)
 	m.firmware = NewFirmwareChecker(db, hub)
 	// One schedule for every loop: the class cadences, floored by the
@@ -263,6 +272,8 @@ func (m *Manager) Start() {
 	go liveTraffic.Run(ctx)
 
 	go m.portStats.Run(ctx)
+	// The collector's hosts reads: the FDB dumps and the interface stacking.
+	go m.hostReads.Run(ctx)
 
 	go m.flows.Run(ctx)
 
@@ -786,7 +797,7 @@ func (m *Manager) gatewayMACs(devices []queries.Device, now time.Time) map[strin
 }
 
 // gatewayObservations locates the gateway MACs in the bridge FDB dumps the
-// port-stats collector stores in port_hosts — each online device's latest
+// hosts reads (HostsPoller) store in port_hosts — each online device's latest
 // dump only, while current by that device's own dump cadence (a paused
 // device's last dump stays current) — so attachment costs no device command
 // of its own (it used to be one FDB query per gateway MAC per device per

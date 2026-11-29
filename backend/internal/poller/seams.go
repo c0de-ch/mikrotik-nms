@@ -1,6 +1,7 @@
 package poller
 
 import (
+	"context"
 	"database/sql"
 	"time"
 
@@ -94,4 +95,39 @@ func (c *dbConfig) Setting(key string) string {
 // monolith: the Kea Control Agents and OPNsense instances app_settings name.
 func (m *Manager) externalLeases() []leasesource.Lease {
 	return leasesource.FromSettings(m.db)
+}
+
+// hostsSeams are s as the hosts reads use them. Those are reads of the
+// port-stats collector: every command of a turn counts against its device
+// there, as the collector's own do (DeviceIfaces.CommandsLastMinute).
+func hostsSeams(s Seams, ports *PortStatsCollector) Seams {
+	s.Exec = countingExec{exec: s.Exec, ports: ports}
+	return s
+}
+
+// countingExec is exec with every command of its links counted by ports.
+type countingExec struct {
+	exec  routeros.DeviceExec
+	ports *PortStatsCollector
+}
+
+// Device returns exec's link for deviceID, counting what runs on it; nil when
+// exec has none.
+func (e countingExec) Device(ctx context.Context, deviceID string) routeros.Runner {
+	run := e.exec.Device(ctx, deviceID)
+	if run == nil {
+		return nil
+	}
+	return countingRunner{c: e.ports, deviceID: deviceID, inner: run}
+}
+
+// closePooledSession ends a device's pooled session, which the hosts reads do
+// after a panic in one of them; the pool keeps the dial parameters and dials
+// the device again on a later use.
+func closePooledSession(pool *routeros.Pool) func(deviceID string) {
+	return func(deviceID string) {
+		if pool != nil {
+			pool.Close(deviceID)
+		}
+	}
 }

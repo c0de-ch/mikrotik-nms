@@ -45,11 +45,6 @@ const (
 	// portStatsStartupDelay gives the info loop time to dial the pool first;
 	// until then GetLive has no dial parameters and returns nil.
 	portStatsStartupDelay = 10 * time.Second
-	// portHostsStartupDelay holds the first FDB dump back after startup.
-	portHostsStartupDelay = 30 * time.Second
-	// portHostsRetryDelay is how soon a device skipped for want of a pooled
-	// connection gets its FDB dump and stacking prints again (see hostsTick).
-	portHostsRetryDelay = noClientRetry
 	// portStatsLogEvery rate-limits repeated per-device error logs.
 	portStatsLogEvery = 10 * time.Minute
 )
@@ -203,10 +198,11 @@ type CoverageSink interface {
 // snapshot, served by the API and published on WS) and 1-minute buckets
 // (port_stats_1m) plus hourly rollups (port_stats_1h); the rows themselves
 // are the per-device interface snapshot the other consumers read
-// (DeviceSnapshot) and keep the interfaces table current. A second loop
-// dumps each device's bridge FDB into port_hosts (Tier 3b), and its interface
-// stacking (bond members, VLAN / PPPoE carriers) into interface_relations
-// (Tier 3c), each on the device's cadence floored by port_hosts_interval.
+// (DeviceSnapshot) and keep the interfaces table current. The reads of each
+// device's bridge FDB (Tier 3b) and interface stacking (Tier 3c) are the
+// HostsPoller's; the collector counts their commands as its own
+// (DeviceIfaces.CommandsLastMinute) and keeps the stacking read's VLAN rows
+// (DeviceVLANs).
 //
 // Devices are polled concurrently on their pooled clients (every print is
 // short); a device whose previous poll has not returned yet is skipped, so a
@@ -219,12 +215,10 @@ type PortStatsCollector struct {
 	// Test seams: the device link, the reads and the clock. runner returns
 	// nil when the device has no pooled connection; the default reads run
 	// on it through a counting wrapper (deviceRunner).
-	runner         func(deviceID string) routeros.Runner
-	fetchStats     func(deviceID string) ([]routeros.InterfaceStats, error)
-	fetchEthernet  func(deviceID string) ([]routeros.EthernetStats, error)
-	fetchHosts     func(deviceID string) ([]routeros.BridgeHost, error)
-	fetchRelations func(deviceID string) (routeros.RelationRead, error)
-	now            func() time.Time
+	runner        func(deviceID string) routeros.Runner
+	fetchStats    func(deviceID string) ([]routeros.InterfaceStats, error)
+	fetchEthernet func(deviceID string) ([]routeros.EthernetStats, error)
+	now           func() time.Time
 
 	// tierInterval decides how often a tier runs on a device; 0 = not at
 	// all. The default is the fleet-wide schedule (fleetTierInterval);
@@ -235,14 +229,11 @@ type PortStatsCollector struct {
 	// paused reports an admin pause: nothing is read, and the device's
 	// snapshot and rates do not expire while it lasts.
 	paused func(dev queries.Device, now time.Time) bool
-	// cadence schedules the hosts loop's tiers (FDB dump, stacking prints).
-	cadence CadenceSource
 	// phase is each device's jitter phase (devclass.Phase; tests pin it).
 	phase func(deviceID string) uint64
-	// hostClock schedules the hosts loop per device; reg is where every
-	// tier's next run is published (Schedule()).
-	hostClock *tierClock
-	reg       *ScheduleRegistry
+	// reg is where Tier 0's and Tier 4a's next runs are published
+	// (Schedule()).
+	reg *ScheduleRegistry
 	// sink receives the device coverage of every flushed minute (nil = none).
 	sink CoverageSink
 	// The hourly rollup (UseRollup; nil = none wired): caughtUp returns once
@@ -276,21 +267,19 @@ type PortStatsCollector struct {
 // NewPortStatsCollector wires the collector; Run starts it.
 func NewPortStatsCollector(db *sql.DB, pool *routeros.Pool, hub *ws.Hub) *PortStatsCollector {
 	c := &PortStatsCollector{
-		db:        db,
-		pool:      pool,
-		hub:       hub,
-		now:       time.Now,
-		interval:  defaultPortStatsInterval,
-		samples:   make(map[portStatsKey]*portCounterSample),
-		minutes:   make(map[int64]map[portStatsKey]*minuteAcc),
-		coverage:  make(map[int64]map[string]*devMinuteAcc),
-		devs:      make(map[string]*deviceState),
-		inFlight:  make(map[string]bool),
-		lastLog:   make(map[string]time.Time),
-		cadence:   newFleetCadence(db),
-		phase:     devclass.Phase,
-		hostClock: newTierClock(Schedule()),
-		reg:       Schedule(),
+		db:       db,
+		pool:     pool,
+		hub:      hub,
+		now:      time.Now,
+		interval: defaultPortStatsInterval,
+		samples:  make(map[portStatsKey]*portCounterSample),
+		minutes:  make(map[int64]map[portStatsKey]*minuteAcc),
+		coverage: make(map[int64]map[string]*devMinuteAcc),
+		devs:     make(map[string]*deviceState),
+		inFlight: make(map[string]bool),
+		lastLog:  make(map[string]time.Time),
+		phase:    devclass.Phase,
+		reg:      Schedule(),
 	}
 	c.runner = c.poolRunner
 	c.tierInterval = c.fleetTierInterval
@@ -309,37 +298,7 @@ func NewPortStatsCollector(db *sql.DB, pool *routeros.Pool, hub *ws.Hub) *PortSt
 		}
 		return routeros.GetEthernetStats(run)
 	}
-	c.fetchHosts = func(id string) ([]routeros.BridgeHost, error) {
-		run, err := c.deviceRunner(id)
-		if err != nil {
-			return nil, err
-		}
-		return routeros.GetBridgeHosts(run)
-	}
-	c.fetchRelations = func(id string) (routeros.RelationRead, error) {
-		run, err := c.deviceRunner(id)
-		if err != nil {
-			return routeros.RelationRead{}, err
-		}
-		return routeros.GetInterfaceRelations(run, c.relationMenus(id))
-	}
 	return c
-}
-
-// relationMenus is which stacking menus deviceID's Tier 3c read prints: with
-// a fresh Tier 0 interface snapshot, only those the device has an interface
-// for (a bond, a vlan, a pppoe-out); without one — or with an empty one,
-// which never wipes a device — all of them.
-func (c *PortStatsCollector) relationMenus(deviceID string) routeros.RelationMenus {
-	rows, _, ok := c.DeviceSnapshot(deviceID)
-	if !ok || len(rows) == 0 {
-		return routeros.AllRelationMenus
-	}
-	types := make([]string, len(rows))
-	for i, r := range rows {
-		types[i] = r.Type
-	}
-	return routeros.RelationMenusOf(types...)
 }
 
 // poolRunner is the production device link: the pooled client, or nil while
@@ -355,15 +314,13 @@ func (c *PortStatsCollector) poolRunner(deviceID string) routeros.Runner {
 	return routeros.ClientRunner{Client: client}
 }
 
-// UseCadence schedules the collector's tiers by cs: Tier 0 and Tier 4a
-// through the tierInterval hook (0 while the device is paused), the FDB dump
-// and the stacking prints in the hosts loop, and cs's pause for every expiry
-// rule. Call before Run.
+// UseCadence schedules the collector's tiers, Tier 0 and Tier 4a, by cs
+// through the tierInterval hook (0 while the device is paused), and judges
+// every expiry rule by cs's pause. Call before Run.
 func (c *PortStatsCollector) UseCadence(cs CadenceSource) {
 	if cs == nil {
 		return
 	}
-	c.cadence = cs
 	c.paused = cs.Paused
 	c.tierInterval = func(dev queries.Device, tier devclass.Tier, now time.Time) time.Duration {
 		return runInterval(cs, dev, tier, now)
@@ -434,11 +391,8 @@ func PortHostsInterval(db *sql.DB) time.Duration {
 	return time.Duration(settingIntClamped(db, "port_hosts_interval", 300, 60, 3600)) * time.Second
 }
 
-// Run drives the counters loop and starts the port-hosts loop; both return
-// when ctx is done.
+// Run drives the counters loop until ctx is done.
 func (c *PortStatsCollector) Run(ctx context.Context) {
-	go c.hostsLoop(ctx)
-
 	c.startupRollup()
 
 	if !sleepCtx(ctx, portStatsStartupDelay) {
@@ -1289,30 +1243,6 @@ func (c *PortStatsCollector) RolledThrough() time.Time {
 	return c.rolled()
 }
 
-// hostsLoop runs each online device's FDB dump (Tier 3b) and stacking prints
-// (Tier 3c) on their own per-device cadences, port_hosts_interval being the
-// floor of both.
-func (c *PortStatsCollector) hostsLoop(ctx context.Context) {
-	if !sleepCtx(ctx, portHostsStartupDelay) {
-		return
-	}
-	for {
-		c.safeHostsTick(ctx)
-		if !sleepCtx(ctx, pollerTick) {
-			return
-		}
-	}
-}
-
-func (c *PortStatsCollector) safeHostsTick(ctx context.Context) {
-	defer func() {
-		if r := recover(); r != nil {
-			log.Printf("poller portstats: panic in hosts pass: %v\n%s", r, debug.Stack())
-		}
-	}()
-	c.hostsTick(ctx)
-}
-
 // sleepCtx waits for d, returning false when ctx ends first.
 func sleepCtx(ctx context.Context, d time.Duration) bool {
 	timer := time.NewTimer(d)
@@ -1323,157 +1253,6 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	case <-timer.C:
 		return true
 	}
-}
-
-// hostsTick runs, device by device, the FDB dumps and stacking prints that are
-// due. Offline and paused devices run neither. A device without a pooled
-// connection is retried after portHostsRetryDelay — on a cold start the pool
-// has dialled only a few devices by the first pass, and without the retry
-// most of the fleet would have no FDB rows (so no access/wireless roles) for a
-// whole interval. Writes port_hosts and interface_relations, and in
-// mac_lookup only l2_seen_at/l2_seen_by of the clients a dump lists.
-func (c *PortStatsCollector) hostsTick(ctx context.Context) {
-	devices, err := queries.ListDevices(c.db)
-	if err != nil {
-		log.Printf("poller portstats: hosts list devices: %v", err)
-		return
-	}
-	c.hostClock.retain(deviceIDs(devices))
-	now := c.now()
-	for _, dev := range devices {
-		if ctx.Err() != nil {
-			return
-		}
-		var fdbIv, relIv time.Duration
-		if dev.Status == "online" {
-			fdbIv = runInterval(c.cadence, dev, devclass.TierBridgeHosts, now)
-			relIv = runInterval(c.cadence, dev, devclass.TierRelations, now)
-		}
-		fdbDue := c.hostClock.due(dev.ID, devclass.TierBridgeHosts, fdbIv, now)
-		relDue := c.hostClock.due(dev.ID, devclass.TierRelations, relIv, now)
-		if fdbDue || relDue {
-			c.visitHosts(dev, fdbDue, relDue, fdbIv, relIv)
-		}
-	}
-}
-
-// visitHosts runs one device's due host tiers: the FDB dump first, then the
-// stacking prints — which a device that just failed its dump is not asked
-// for (they wait their interval), as the dump's failure says the session is
-// unwell.
-func (c *PortStatsCollector) visitHosts(dev queries.Device, fdbDue, relDue bool, fdbIv, relIv time.Duration) {
-	if fdbDue {
-		err := c.collectDeviceHosts(dev)
-		end := c.now()
-		if errors.Is(err, errNoClient) {
-			c.hostClock.retryAt(dev.ID, devclass.TierBridgeHosts, end.Add(portHostsRetryDelay))
-			if relDue {
-				c.hostClock.retryAt(dev.ID, devclass.TierRelations, end.Add(portHostsRetryDelay))
-			}
-			return
-		}
-		c.hostClock.ran(dev.ID, devclass.TierBridgeHosts, fdbIv, end)
-		if err != nil {
-			if relDue {
-				c.hostClock.ran(dev.ID, devclass.TierRelations, relIv, end)
-			}
-			return
-		}
-	}
-	if relDue {
-		err := c.collectDeviceRelations(dev)
-		end := c.now()
-		if errors.Is(err, errNoClient) {
-			c.hostClock.retryAt(dev.ID, devclass.TierRelations, end.Add(portHostsRetryDelay))
-			return
-		}
-		c.hostClock.ran(dev.ID, devclass.TierRelations, relIv, end)
-	}
-}
-
-// collectDeviceHosts dumps one device's FDB into port_hosts. It returns
-// errNoClient when the device had no pooled connection, and the read error
-// (logged here) when the dump failed.
-func (c *PortStatsCollector) collectDeviceHosts(dev queries.Device) (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			log.Printf("poller portstats: panic reading bridge hosts of %s (%s): %v\n%s", dev.Identity, dev.Address, r, debug.Stack())
-			if c.pool != nil {
-				c.pool.Close(dev.ID)
-			}
-			err = errors.New("panic reading bridge hosts")
-		}
-	}()
-
-	hosts, err := c.fetchHosts(dev.ID)
-	if err != nil {
-		if !errors.Is(err, errNoClient) {
-			c.logThrottled("hosts:"+dev.ID, "poller portstats: bridge hosts for %s: %v", dev.Identity, err)
-		}
-		return err
-	}
-	rows := make([]queries.PortHost, 0, len(hosts))
-	for _, h := range hosts {
-		rows = append(rows, queries.PortHost{
-			InterfaceName: h.Interface,
-			MACAddress:    h.MACAddress,
-			VID:           h.VID,
-			Bridge:        h.Bridge,
-		})
-	}
-	at := c.now()
-	if err := queries.UpsertPortHosts(c.db, dev.ID, rows, at); err != nil {
-		log.Printf("poller portstats: store bridge hosts for %s: %v", dev.Identity, err)
-		return nil
-	}
-	// The clients this table lists are on the network now (Presence).
-	if err := queries.MarkSeenInBridgeTable(c.db, dev.ID, at); err != nil {
-		log.Printf("poller portstats: mark clients of %s seen: %v", dev.Identity, err)
-	}
-	return nil
-}
-
-// collectDeviceRelations replaces one device's interface_relations with a
-// fresh read, and keeps its VLAN rows in memory for the flow ifIndex sync
-// (DeviceVLANs). The read prints only the menus the device has an interface
-// for (relationMenus): a device without a VLAN interface has "no VLANs", not
-// an unknown. On a failed read the previous rows stay: stacking rarely
-// changes, and a partial answer must not drop a bond's members. A menu the
-// device refuses (a !trap) keeps that kind's previous rows — and, for the
-// VLAN menu, the VLAN rows in memory — while the kinds it did settle are
-// replaced. It returns errNoClient when the device had no pooled connection.
-func (c *PortStatsCollector) collectDeviceRelations(dev queries.Device) (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			log.Printf("poller portstats: panic reading interface stacking of %s (%s): %v\n%s", dev.Identity, dev.Address, r, debug.Stack())
-			if c.pool != nil {
-				c.pool.Close(dev.ID)
-			}
-			err = errors.New("panic reading interface stacking")
-		}
-	}()
-	read, err := c.fetchRelations(dev.ID)
-	if err != nil {
-		if !errors.Is(err, errNoClient) {
-			c.logThrottled("relations:"+dev.ID, "poller portstats: interface stacking for %s: %v", dev.Identity, err)
-		}
-		return err
-	}
-	if len(read.Refused) > 0 {
-		c.logThrottled("relations-refused:"+dev.ID, "poller portstats: interface stacking for %s: the device refused the %s menus; their previous rows stay",
-			dev.Identity, strings.Join(read.Refused, ", "))
-	}
-	if read.Settled(routeros.RelationVLAN) {
-		c.storeVLANs(dev.ID, read.Relations, c.now().UTC())
-	}
-	rows := make([]queries.InterfaceRelation, 0, len(read.Relations))
-	for _, r := range read.Relations {
-		rows = append(rows, queries.InterfaceRelation{InterfaceName: r.Iface, Kind: r.Kind, Parent: r.Parent})
-	}
-	if err := queries.ReplaceInterfaceRelations(c.db, dev.ID, rows, read.Refused...); err != nil {
-		log.Printf("poller portstats: store interface stacking for %s: %v", dev.Identity, err)
-	}
-	return nil
 }
 
 // logThrottled logs at most once per portStatsLogEvery per key, so a device

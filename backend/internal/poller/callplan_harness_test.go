@@ -341,7 +341,7 @@ func (h *callPlan) wire() {
 	// real-time stagger between two devices of one topology tick.
 	m.now, m.topoReads.stagger = now, 0
 	m.inventory.phase, m.topoReads.clock.phase = noJitter, noJitter
-	m.portStats.now, m.portStats.phase, m.portStats.hostClock.phase = now, noJitter, noJitter
+	m.portStats.now, m.portStats.phase, m.hostReads.clock.phase = now, noJitter, noJitter
 	m.load.started = callPlanStart
 	m.cpu.now, m.cpu.phase, m.cpu.postClock.phase, m.cpu.spawn = now, noJitter, noJitter, inline
 	// "When did the device's last command end" is the routeros observer's
@@ -429,7 +429,7 @@ func (h *callPlan) wire() {
 		base := PortStatsInterval(h.db)
 		return until(m.portStats.safeCycle(ctx, base), t, time.Second, base)
 	})
-	h.add("hosts", portHostsStartupDelay, every(pollerTick, func() { m.portStats.safeHostsTick(ctx) }))
+	h.add("hosts", portHostsStartupDelay, every(pollerTick, func() { m.hostReads.safeTick(ctx) }))
 	h.add("wifi", 15*time.Second, every(pollerTick, func() { wifi.safePoll(ctx) }))
 	h.add("clients", 10*time.Second, every(pollerTick, func() { clients.safePoll(ctx) }))
 	h.add("health", 20*time.Second, every(pollerTick, func() { health.safePoll(ctx) }))

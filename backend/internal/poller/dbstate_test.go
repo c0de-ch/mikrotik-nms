@@ -193,9 +193,10 @@ var dbTables = []dbTable{
 		times:   map[string]dbClock{"last_checked": sqliteNow, "updated_at": sqliteNow},
 	},
 	{
-		name:    "interface_relations",
-		writers: []string{"PortStatsCollector.collectDeviceRelations (Tier 3c) → queries.ReplaceInterfaceRelations"},
-		times:   map[string]dbClock{"updated_at": sqliteNow},
+		name: "interface_relations",
+		writers: []string{"HostsPoller.collectDeviceRelations (Tier 3c) → ingest.Sink.Emit → ingest.ApplyRelationsSeen → " +
+			"queries.ReplaceInterfaceRelations"},
+		times: map[string]dbClock{"updated_at": sqliteNow},
 	},
 	{
 		name: "interface_state",
@@ -219,7 +220,7 @@ var dbTables = []dbTable{
 		writers: []string{
 			"ClientDiscoveryPoller.store → ingest.Sink.Emit → ingest.ApplyClientSeen → queries.UpsertMACLookup",
 			"WifiTracker.poll → queries.UpsertMACLookup",
-			"PortStatsCollector.collectDeviceHosts → queries.MarkSeenInBridgeTable (l2_seen_at, l2_seen_by)",
+			"HostsPoller.collectDeviceHosts → ingest.Sink.Emit → ingest.ApplyBridgePresenceSeen → queries.MarkSeenInBridgeTable (l2_seen_at, l2_seen_by)",
 			"WifiTracker.readController → queries.MarkSeenRegistered (l2_seen_at, l2_seen_by)",
 		},
 		times: map[string]dbClock{"updated_at": sqliteNow, "l2_seen_at": simClock},
@@ -245,7 +246,7 @@ var dbTables = []dbTable{
 	},
 	{
 		name:    "port_hosts",
-		writers: []string{"PortStatsCollector.collectDeviceHosts (Tier 3b) → queries.UpsertPortHosts"},
+		writers: []string{"HostsPoller.collectDeviceHosts (Tier 3b) → ingest.Sink.Emit → ingest.ApplyPortHostsSeen → queries.UpsertPortHosts"},
 		times:   map[string]dbClock{"first_seen": simClock, "last_seen": simClock},
 	},
 	{
