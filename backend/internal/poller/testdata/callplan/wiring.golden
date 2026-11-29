@@ -167,7 +167,7 @@ return
 }
 for {
 now := s.now()
-wake := s.safeTick(now)
+wake := s.safeTick(ctx, now)
 wait := min(max(wake.Sub(now), 200*time.Millisecond), pollerTick)
 if !sleepCtx(ctx, wait) {
 return

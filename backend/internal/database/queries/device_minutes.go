@@ -163,17 +163,33 @@ func LastDeviceUptime(db *sql.DB, deviceID string) (uptimeS int64, at time.Time,
 	return uptimeS, time.Unix(bucket, 0).UTC(), true, nil
 }
 
-// UpdateDeviceLoad stores a load sample on the device row: the CPU load, and
-// the memory in use and uptime when the sample carries them (nil / ""
-// leaves the stored value). It never touches status, last_seen or
-// last_error — those belong to the liveness check.
-func UpdateDeviceLoad(db *sql.DB, id string, cpuLoad int, memUsed *int64, uptime string) error {
-	_, err := db.Exec(
-		`UPDATE devices SET cpu_load = ?, memory_used = COALESCE(?, memory_used),
+// UpdateDeviceLoad stores a load sample on the device row: the CPU load; the
+// memory in use — the row's memory_total less freeMemory, never below 0 —
+// when freeMemory is not nil and that total is above 0; and the uptime when
+// not "". What the sample does not carry, or cannot be worked out, keeps its
+// stored value. It never touches status, last_seen or last_error — those
+// belong to the liveness check.
+//
+// memUsed is the memory in use it wrote (nil: none) and memTotal the total it
+// went by; err is sql.ErrNoRows when there is no such device. It is one write
+// that returns what it wrote, so it can come first in a DEFERRED transaction.
+func UpdateDeviceLoad(db DBTX, id string, cpuLoad int, freeMemory *int64, uptime string) (memUsed *int64, memTotal int64, err error) {
+	var used, total sql.NullInt64
+	// With no free memory, or no total above 0, the CASE is NULL.
+	err = db.QueryRow(
+		`UPDATE devices SET cpu_load = ?,
+		        memory_used = COALESCE(CASE WHEN memory_total > 0 THEN MAX(memory_total - ?, 0) END, memory_used),
 		        uptime = COALESCE(NULLIF(?, ''), uptime), updated_at = CURRENT_TIMESTAMP
-		 WHERE id = ?`,
-		cpuLoad, memUsed, uptime, id)
-	return err
+		 WHERE id = ?
+		 RETURNING memory_used, memory_total`,
+		cpuLoad, freeMemory, uptime, id).Scan(&used, &total)
+	if err != nil {
+		return nil, 0, err
+	}
+	if freeMemory != nil && total.Int64 > 0 {
+		memUsed = &used.Int64
+	}
+	return memUsed, total.Int64, nil
 }
 
 // ---- coverage --------------------------------------------------------------

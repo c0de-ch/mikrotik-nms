@@ -14,9 +14,10 @@
 // monolith's wiring imports ingest; and a poller split into its collect half
 // is fenced by type, not by file: every file that declares a struct with a
 // seam field, or a method of one, is listed in collectHalves, its fields
-// have only the types collectHalfFieldTypes allows (one of them, the
-// resolver, still reads dns_servers itself), and none of its files imports
-// database/sql or ingest, uses a queries function that touches the
+// have only the types collectHalfFieldTypes allows (two of them still read
+// the database themselves: the resolver its dns_servers, the CPU sampler's
+// recorder a device's last uptime), and none of its files imports
+// database/sql, ingest or ws, uses a queries function that touches the
 // database, or opens a device session.
 //
 // The fences are a ratchet: what exists today is listed with its reason, a

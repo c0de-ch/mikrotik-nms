@@ -5,9 +5,12 @@
 // same query functions, the same statements in the same order, and the same
 // timestamps — CURRENT_TIMESTAMP where a statement sets one, and
 // Observation.ObservedAt only where a poller stamped rows with its own clock
-// (the FDB dumps: ApplyPortHostsSeen, ApplyBridgePresenceSeen). One read a
-// poller made before its writes now follows the first of them: the interfaces
-// table that stands in for a missing interface list (ApplyUplinksSeen).
+// (the FDB dumps: ApplyPortHostsSeen, ApplyBridgePresenceSeen). What a poller
+// read from the database before writing is read here after the write begins:
+// the interfaces table that stands in for a missing interface list
+// (ApplyUplinksSeen), and the device's memory_total that its memory in use is
+// worked out from, which the CPU sampler took from its device list
+// (ApplyDeviceLoadSeen, in the statement that stores it).
 //
 // What the browsers are told of a write is for its apply function to say
 // (Notice) and for whoever committed the write to publish: an apply function
@@ -42,6 +45,7 @@ var applyFuncs = map[edgeproto.Kind]applyFunc{
 	edgeproto.KindPortHostsSeen:      silent(ApplyPortHostsSeen),
 	edgeproto.KindBridgePresenceSeen: silent(ApplyBridgePresenceSeen),
 	edgeproto.KindRelationsSeen:      silent(ApplyRelationsSeen),
+	edgeproto.KindDeviceLoadSeen:     ApplyDeviceLoadSeen,
 }
 
 // silent is an apply function whose writes tell the browsers nothing.

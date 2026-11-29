@@ -127,9 +127,9 @@ func (e countingExec) Device(ctx context.Context, deviceID string) routeros.Runn
 	return countingRunner{c: e.ports, deviceID: deviceID, inner: run}
 }
 
-// closePooledSession ends a device's pooled session, which the hosts reads do
-// after a panic in one of them; the pool keeps the dial parameters and dials
-// the device again on a later use.
+// closePooledSession ends a device's pooled session, which the hosts reads and
+// the CPU sampler do after a panic in a read of it; the pool keeps the dial
+// parameters and dials the device again on a later use.
 func closePooledSession(pool *routeros.Pool) func(deviceID string) {
 	return func(deviceID string) {
 		if pool != nil {

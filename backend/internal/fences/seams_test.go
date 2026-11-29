@@ -62,6 +62,7 @@ var seamWiring = map[string]string{
 // collectHalfCrossings says what none of them may do.
 var collectHalves = []string{
 	"internal/poller/client_discovery.go",
+	"internal/poller/cpusample.go",
 	"internal/poller/hosts_poller.go",
 	"internal/poller/topology_poller.go",
 }
@@ -87,9 +88,23 @@ var collectHalfFieldTypes = map[string]string{
 	"sessionCloser": "closes one device's session after a panic in a read (Pool.Close in the monolith) and returns " +
 		"nothing — it hands no session out",
 	"logTimes": "when each error was last logged (the log throttle)",
-	// The one database read left in a collect half: the resolver reads the
-	// dns_servers table itself on an uncached lookup. It goes when the
-	// resolver takes its servers from the ConfigSource.
+	"CounterReads": "when each device's last counter read ended, held in memory by the port-stats collector " +
+		"(LastTier0, its one method): no database, no device",
+	"func(deviceID string) uint64": "a device's slot phase (devclass.Phase): pure (a test seam)",
+	"func(func())": "runs a sample (a goroutine; tests run it inline): the closure is the collect half's own " +
+		"(a test seam)",
+	"*ScheduleRegistry":      "when each device's reads run next, in memory, for the device page",
+	"sync.Mutex":             "guards the sampler's per-device memory",
+	"map[string]*cpuDevice":  "the CPU sampler's per-device memory: its slots, quiet-window waits and reads in flight",
+	"[]edgeproto.DeviceSpec": "the devices as the ConfigSource last described them, kept for a pollerTick",
+	// Two database reads are left in collect halves. The CPU sampler's
+	// recorder reads a device's last stored uptime on its first sample, and
+	// the resolver reads the dns_servers table itself on an uncached lookup
+	// (it goes when the resolver takes its servers from the ConfigSource).
+	"SampleRecorder": "what the CPU sampler records in the device-load recorder and asks of it (LoadRecorder: " +
+		"NotePaused, AddSample, AddPostSample, LastCommandEnd). Not memory alone: on a device's first sample " +
+		"AddSample reads its last uptime from device_minutes through the recorder's *sql.DB. No method writes the " +
+		"database or sends a device anything",
 	"*resolver.Resolver": "reverse DNS of the clients — it still reads dns_servers through its own *sql.DB",
 }
 
@@ -108,7 +123,8 @@ var collectHalfForbidden = map[string]string{
 	"settingSeconds": "reads app_settings itself: a collect half reads its settings through ConfigSource.Setting",
 	"Manager":        "the manager holds the database and the pool: a collect half is built from its Seams and what the wiring hands it",
 	"PortStatsCollector": "the collector holds the database and the pool: a collect half is given what it needs of it " +
-		"(InterfaceSnapshots, VLANStore)",
+		"(InterfaceSnapshots, VLANStore, CounterReads)",
+	"LoadRecorder": "the recorder holds the database: a collect half is given what it needs of it (SampleRecorder)",
 }
 
 // sessionNames are the names of internal/routeros that open or hold a device
@@ -475,10 +491,10 @@ func fieldCrossings(f *ast.File, used map[string]bool) []string {
 }
 
 // collectHalfCrossings lists what f does that a collect half must not, each
-// as "<what>: <why>": hold a database handle, apply through ingest, use a
-// name of internal/database/queries that is not a pure helper, open or hold
-// a device session itself, or use a name of package poller that does one of
-// these. used records the allowed names it saw.
+// as "<what>: <why>": hold a database handle, apply through ingest, talk to
+// browsers itself, use a name of internal/database/queries that is not a pure
+// helper, open or hold a device session itself, or use a name of package
+// poller that does one of these. used records the allowed names it saw.
 func collectHalfCrossings(f *ast.File, used map[string]bool) []string {
 	names := importNames(f)
 	out := fieldCrossings(f, used)
@@ -488,6 +504,9 @@ func collectHalfCrossings(f *ast.File, used map[string]bool) []string {
 			out = append(out, "imports database/sql: the collect half reads through its ConfigSource and writes through its Sink")
 		case path == modulePath+"internal/ingest":
 			out = append(out, "imports internal/ingest: the collect half reports to its Sink")
+		case path == modulePath+"internal/ws":
+			out = append(out, "imports internal/ws: a collect half tells browsers nothing itself — it reports to its "+
+				"Sink, whose apply half says what they are told")
 		case path == routerosLibrary || strings.HasPrefix(path, routerosLibrary+"/"):
 			out = append(out, "imports "+path+": only internal/routeros talks to devices")
 		}
@@ -655,17 +674,19 @@ func TestTheCollectHalfCheckNamesWhatExists(t *testing.T) {
 
 // The check itself: a planted collect half that uses every name the check
 // looks for — each session name and method, each forbidden name, a library
-// import, a field that holds the database — is seen on every count; the pure
-// helper, the allowed fields and the read helpers on the link it was given
-// are not.
+// import, a field that holds the database or the hub — is seen on every count;
+// the pure helper, the allowed fields and the read helpers on the link it was
+// given are not.
 func TestTheCollectHalfCheckSeesAPlantedCrossing(t *testing.T) {
 	var body strings.Builder
 	want := []string{
 		"has field p.db of type *sql.DB",
+		"has field p.hub of type *ws.Hub",
 		"has field p.mgr of type *Manager",
 		"has field p.pool of type *routeros.Pool",
 		"imports database/sql",
 		"imports internal/ingest",
+		"imports internal/ws",
 		"imports " + routerosLibrary,
 		"uses queries.UpsertMACLookup",
 	}
@@ -692,6 +713,7 @@ import (
 	"github.com/mikrotik-nms/backend/internal/edgeproto"
 	"github.com/mikrotik-nms/backend/internal/ingest"
 	ros "github.com/mikrotik-nms/backend/internal/routeros"
+	"github.com/mikrotik-nms/backend/internal/ws"
 )
 
 type p struct {
@@ -701,6 +723,7 @@ type p struct {
 	db       *sql.DB
 	pool     *ros.Pool
 	mgr      *Manager
+	hub      *ws.Hub
 }
 
 var _ *lib.Client
@@ -708,7 +731,7 @@ var _ *lib.Client
 func (x *p) poll() {
 	_ = queries.UpsertMACLookup(x.db, nil)
 	_ = queries.PreferIP("192.0.2.1", "")
-	_ = ingest.NewSink(x.db)
+	_ = ingest.NewSink(x.db, x.hub)
 	_, _ = ros.GetARPTable(x.exec.Device(nil, "d1"))
 ` + body.String() + `}
 `

@@ -347,7 +347,7 @@ func (h *callPlan) wire() {
 	// "When did the device's last command end" is the routeros observer's
 	// answer in production — on the wall clock. Here the fake device says
 	// when it last heard from the NMS, on the simulated one.
-	m.cpu.lastCommandEnd = func(id string) time.Time { return h.device(id).fake.LastExchangeAt() }
+	m.cpu.load = heardByTheFake{SampleRecorder: m.load, h: h}
 	m.audit.now, m.audit.clock.phase, m.audit.spawn = now, noJitter, inline
 	// The address the NMS's sessions come from, as the personalities' session
 	// tables list it (a routing-table lookup of the test host otherwise).
@@ -417,7 +417,7 @@ func (h *callPlan) wire() {
 		return t.Add(2 * h.hour) // nothing timed: past the end of the plan
 	})
 	h.add("cpu", cpuStartupDelay, func(t time.Time) time.Time {
-		return until(m.cpu.safeTick(t), t, 200*time.Millisecond, pollerTick)
+		return until(m.cpu.safeTick(ctx, t), t, 200*time.Millisecond, pollerTick)
 	})
 	h.add("liveness", 0, func(t time.Time) time.Time {
 		h.livenessTick(ctx, t)
@@ -440,6 +440,17 @@ func (h *callPlan) wire() {
 	h.add("audit", auditLoopDelay, func(t time.Time) time.Time {
 		return until(m.audit.safeTick(t), t, 200*time.Millisecond, pollerTick)
 	})
+}
+
+// heardByTheFake is the CPU sampler's device-load recorder with the end of a
+// device's last command answered by its fake: when it last heard from the NMS.
+type heardByTheFake struct {
+	SampleRecorder
+	h *callPlan
+}
+
+func (f heardByTheFake) LastCommandEnd(id string) time.Time {
+	return f.h.device(id).fake.LastExchangeAt()
 }
 
 // simObserver hands the routeros observer's events to the device-load

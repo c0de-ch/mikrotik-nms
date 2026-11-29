@@ -179,8 +179,10 @@ func NewManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cfg *config.Config
 	// The jobs that need no device: built here so the harness and the tests
 	// step the very scheduler Start runs.
 	m.wireCentralJobs()
-	m.cpu = NewCPUSampler(db, pool, hub, m.load, m.portStats)
-	m.cpu.UseCadence(m.cadence)
+	// The CPU samples, built on the seams: they go into the recorder above,
+	// the post-poll one follows the collector's counter reads, and a panic in
+	// a sample closes the device's pooled session.
+	m.cpu = NewCPUSampler(m.seams, m.load, m.portStats, closePooledSession(pool), m.clock)
 	// The hygiene audit and the diagnose pass: they read the device's CPU
 	// samples, interface snapshot and capabilities from the collectors
 	// above, and take the flow collector's "exporter accepted" as the start

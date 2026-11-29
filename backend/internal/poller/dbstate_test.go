@@ -181,7 +181,7 @@ var dbTables = []dbTable{
 			"Manager.refreshDeviceInfo (Tier 6) → queries.UpdateDeviceHealth: cpu_load, memory, uptime, last_seen; " +
 				"queries.UpdateDeviceInfo: platform, board, ros_version, firmware_version, architecture",
 			"Manager.probeClass → queries.SetDeviceClass: device_class, class_probed_at, cpu_count, cpu_mhz_max",
-			"CPUSampler.sample (Tier 1) → queries.UpdateDeviceLoad: cpu_load, memory_used, uptime",
+			"CPUSampler.sample (Tier 1) → ingest.Sink.Emit → ingest.ApplyDeviceLoadSeen → queries.UpdateDeviceLoad: cpu_load, memory_used, uptime",
 		},
 		seedOnly: []string{"address", "identity", "username", "password_enc", "use_tls", "api_port", "tags", "notes",
 			"created_at", "class_override", "poll_profile", "polling_paused_until", "pin_cert_sha256"},
