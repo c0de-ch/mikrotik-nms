@@ -423,7 +423,7 @@ func TestConnectivityAndSpeedTestsSkipPausedDevices(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	NewConnectivityPoller(db, routeros.NewPool(), ws.NewHub(), time.Minute).poll(context.Background())
+	newConnectivityOn(db, routeros.NewPool(), ws.NewHub()).poll(context.Background())
 	NewSpeedTestPoller(monolithSeams(db, nil, ws.NewHub(), NewCadence(db, nil), time.Now), time.Hour, nil).
 		poll(context.Background())
 

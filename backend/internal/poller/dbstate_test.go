@@ -132,7 +132,7 @@ var dbTables = []dbTable{
 	},
 	{
 		name:    "client_signal_samples",
-		writers: []string{"ConnectivityPoller.collectSignals → queries.InsertClientSignalSample"},
+		writers: []string{"ConnectivityPoller.collectSignals → ingest.Sink.Emit → ingest.ApplyProbeSignal → queries.InsertClientSignalSample"},
 		times:   map[string]dbClock{"recorded_at": simClock},
 	},
 	{
@@ -233,15 +233,15 @@ var dbTables = []dbTable{
 	},
 	{
 		name: "ping_samples",
-		writers: []string{"ConnectivityPoller.persistAndPublish (the device groups' /ping, probeFromHost's host bursts) " +
-			"→ queries.InsertPingSample"},
+		writers: []string{"ConnectivityPoller.report (the device groups' /ping, probeFromHost's host bursts) " +
+			"→ ingest.Sink.Emit → ingest.ApplyProbePing → queries.InsertPingSample"},
 		times: map[string]dbClock{"recorded_at": goNow},
 		unstable: map[string]string{"id": "ConnectivityPoller.poll probes from the host and from each device on goroutines " +
 			"of their own: the order of their inserts is random"},
 	},
 	{
 		name:     "ping_targets",
-		writers:  []string{"ConnectivityPoller.poll → queries.UpdatePingTargetAddress: a client watch's address"},
+		writers:  []string{"ConnectivityPoller.poll → dbConfig.Probes → queries.UpdatePingTargetAddress: a client watch's address"},
 		seedOnly: []string{"kind", "mac_address", "label", "device_id", "enabled", "created_at", "src_address", "src_interface", "probe_from"},
 	},
 	{

@@ -2,16 +2,14 @@ package poller
 
 import (
 	"context"
-	"database/sql"
 	"log"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/mikrotik-nms/backend/internal/database/queries"
+	"github.com/mikrotik-nms/backend/internal/edgeproto"
 	"github.com/mikrotik-nms/backend/internal/routeros"
-	"github.com/mikrotik-nms/backend/internal/ws"
 )
 
 // defaultConnectivityInterval is the probe-cycle period when the admin hasn't
@@ -26,50 +24,57 @@ const defaultConnectivityPingCount = 5
 // ConnectivityPoller runs periodic ICMP probes against the configured
 // ping_targets — from the NMS host's own prober for a target whose
 // EffectiveProbeFrom is "host" (the plain internet targets and the client
-// watches), FROM RouterOS devices (/ping over the API) for the rest —
-// persisting loss/RTT/jitter time series and broadcasting each sample on the
-// "connectivity.sample" topic.
+// watches), FROM RouterOS devices (/ping over the API) for the rest — and
+// reports each probe's outcome, so the loss/RTT/jitter series are stored and
+// each sample is told to the browsers on connectivity.sample.
+//
+// It is a collect half built on the seams: the targets come from Config
+// already resolved (Config.Probes: a watch's address, probing device and
+// presence are central's to judge), a device's /ping runs on its link from
+// Exec and a traceroute on a session of its own from Dedicated, and each
+// outcome is reported to Sink — a KindProbePing per probe, a KindTracerouteRun
+// per traceroute, a KindProbeSignal per new signal reading of a watched
+// client — whose apply half stores it and tells the browsers.
 //
 // Per cycle:
-//  1. Resolve each enabled target to (probing device, address). Internet
-//     targets carry both; client targets resolve their current IP from
-//     mac_lookup (cached back into ping_targets.address). A host-sourced
-//     target needs no device (hostTask).
-//  2. Group probes by probing device and run the groups concurrently — the
-//     per-client mutex in routeros.RunCommand serializes same-device commands
-//     anyway, so targets within a group run sequentially — and the host's
-//     beside them (probeFromHost).
-//  3. If any client target is watched, snapshot wifi signal readings for those
-//     MACs from the CAPsMAN/wifi registration tables (client_signal_samples).
+//  1. Take the resolved probes and group the device-sourced ones by probing
+//     device; a host-sourced one needs no device.
+//  2. Run the groups concurrently — the per-client mutex in
+//     routeros.RunCommand serializes same-device commands anyway, so probes
+//     within a group run sequentially — and the host's beside them
+//     (probeFromHost).
+//  3. Record the watched clients' wifi signal from the wifi tracker's reads.
 //
-// Unresolvable/offline targets still persist a sample (sent=0, error set) so
-// the time series shows "no data" gaps honestly. A target whose probing
-// device's polling is paused is skipped without a sample: paused minutes are
-// gaps with no rows, and the device gets nothing but liveness pings.
+// A probe that cannot run still reports a sample (sent=0, error set) so the
+// time series shows "no data" gaps honestly. A probe whose probing device's
+// polling is paused is skipped without a sample: paused minutes are gaps
+// with no rows, and the device gets nothing but liveness pings.
 type ConnectivityPoller struct {
-	db       *sql.DB
-	pool     *routeros.Pool
-	hub      *ws.Hub
-	interval time.Duration
+	config    edgeproto.ConfigSource
+	exec      routeros.DeviceExec
+	dedicated routeros.DedicatedExec
+	sink      edgeproto.Sink
+	// closeSession ends a device's session after a panic while probing from
+	// it.
+	closeSession sessionCloser
+	interval     time.Duration
+	now          func() time.Time
 
 	// Auto-traceroute state: per-target cooldown so a sustained dropoff doesn't
 	// re-trace every cycle, plus a small global semaphore so a flood of lossy
-	// targets can't spawn unbounded dedicated-connection goroutines.
+	// targets can't spawn unbounded dedicated-session goroutines.
 	traceMu      sync.Mutex
 	traceLastRun map[string]time.Time
 	traceSem     chan struct{}
 
 	// wifi is where a watched client's signal comes from (UseWifiReadings);
-	// signalAt is the registration read each watched MAC's last sample was
-	// taken from. Both belong to the poll goroutine.
+	// signalAt is the registration read each watched MAC's last stored sample
+	// was taken from. Both belong to the poll goroutine.
 	wifi     WifiReadings
 	signalAt map[string]time.Time
 
 	// host is the NMS host's prober (UseHostProber).
 	host HostProber
-
-	// cadence is what a watch's presence is judged by (UseCadence).
-	cadence CadenceSource
 }
 
 // WifiReadings is the wifi tracker as the connectivity poller sees it: the
@@ -77,10 +82,6 @@ type ConnectivityPoller struct {
 type WifiReadings interface {
 	Reading(mac string) (WifiReading, bool)
 }
-
-// UseCadence sets the device cadences a watch's presence is judged by (the
-// manager's; the fleet-wide schedule without).
-func (cp *ConnectivityPoller) UseCadence(cs CadenceSource) { cp.cadence = cs }
 
 // UseWifiReadings names the source of the watched clients' signal samples.
 // Without one no signal is recorded. Call before Run.
@@ -96,60 +97,56 @@ const autoTracerouteCooldown = 10 * time.Minute
 // an unresponsive path stays under this).
 const tracerouteTimeout = 45 * time.Second
 
-func NewConnectivityPoller(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, interval time.Duration) *ConnectivityPoller {
+// NewConnectivityPoller builds the loop on s; Run starts it. interval is the
+// cycle period while connectivity_interval is unset; closeSession ends a
+// device's session after a panic while probing from it (nil: none is
+// ended); now is the loop's clock (nil: time.Now).
+func NewConnectivityPoller(s Seams, interval time.Duration, closeSession sessionCloser, now func() time.Time) *ConnectivityPoller {
+	if now == nil {
+		now = time.Now
+	}
 	return &ConnectivityPoller{
-		db:           db,
-		pool:         pool,
-		hub:          hub,
+		config:       s.Config,
+		exec:         s.Exec,
+		dedicated:    s.Dedicated,
+		sink:         s.Sink,
+		closeSession: closeSession,
 		interval:     interval,
+		now:          now,
 		traceLastRun: make(map[string]time.Time),
 		traceSem:     make(chan struct{}, 2),
 		signalAt:     make(map[string]time.Time),
 	}
 }
 
-// currentInterval reads the runtime-tunable connectivity_interval (seconds)
-// from app_settings, falling back to the constructed interval. Re-read each
-// cycle so a Settings change applies without a backend restart. Values are
-// bounded to a day: a huge pasted number would overflow the Duration multiply
-// into a negative timer, turning the loop into a device-flooding hot loop.
+// currentInterval reads the runtime-tunable connectivity_interval (seconds),
+// falling back to the constructed interval. Re-read each cycle so a Settings
+// change applies without a backend restart. Values are bounded to a day: a
+// huge pasted number would overflow the Duration multiply into a negative
+// timer, turning the loop into a device-flooding hot loop.
 func (cp *ConnectivityPoller) currentInterval() time.Duration {
-	if v, err := queries.GetSetting(cp.db, "connectivity_interval"); err == nil {
-		if n, e := strconv.Atoi(strings.TrimSpace(v)); e == nil && n > 0 && n <= 86400 {
-			return time.Duration(n) * time.Second
-		}
+	if n, err := strconv.Atoi(strings.TrimSpace(cp.config.Setting("connectivity_interval"))); err == nil && n > 0 && n <= 86400 {
+		return time.Duration(n) * time.Second
 	}
 	return cp.interval
 }
 
-// pingCount reads the runtime-tunable connectivity_ping_count from
-// app_settings, clamped to 1..10, falling back to the package default.
+// pingCount reads the runtime-tunable connectivity_ping_count, clamped to
+// 1..10, falling back to the package default.
 func (cp *ConnectivityPoller) pingCount() int {
 	count := defaultConnectivityPingCount
-	if v, err := queries.GetSetting(cp.db, "connectivity_ping_count"); err == nil {
-		if n, e := strconv.Atoi(strings.TrimSpace(v)); e == nil {
-			count = n
-		}
+	if n, err := strconv.Atoi(strings.TrimSpace(cp.config.Setting("connectivity_ping_count"))); err == nil {
+		count = n
 	}
-	if count < 1 {
-		count = 1
-	}
-	if count > 10 {
-		count = 10
-	}
-	return count
+	return min(max(count, 1), 10)
 }
 
 // tracerouteLossThreshold reads the runtime-tunable traceroute_loss_threshold
-// (percent) from app_settings. A returned 0 means auto-capture is DISABLED —
-// unset, unparseable or out-of-range (outside 0..100) values all disable it
-// rather than guessing.
+// (percent). A returned 0 means auto-capture is DISABLED — unset,
+// unparseable or out-of-range (outside 0..100) values all disable it rather
+// than guessing.
 func (cp *ConnectivityPoller) tracerouteLossThreshold() float64 {
-	v, err := queries.GetSetting(cp.db, "traceroute_loss_threshold")
-	if err != nil {
-		return 0
-	}
-	n, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+	n, err := strconv.ParseFloat(strings.TrimSpace(cp.config.Setting("traceroute_loss_threshold")), 64)
 	if err != nil || n <= 0 || n > 100 {
 		return 0
 	}
@@ -183,117 +180,68 @@ func (cp *ConnectivityPoller) safePoll(ctx context.Context) {
 			log.Printf("connectivity: panic: %v", r)
 		}
 	}()
-	start := time.Now()
+	start := cp.now()
 	cp.poll(ctx)
 	// The next timer only starts after poll() returns, so an overlong cycle
 	// silently stretches the effective sampling interval. Make that visible.
-	if elapsed, want := time.Since(start), cp.currentInterval(); elapsed > want {
+	if elapsed, want := cp.now().Sub(start), cp.currentInterval(); elapsed > want {
 		log.Printf("connectivity: poll cycle took %s, longer than the %s interval — samples will be spaced further apart (reduce targets per device or the ping count)", elapsed.Round(time.Second), want)
 	}
 }
 
-// probeTask is one resolved probe: a target plus the address it resolved to.
-type probeTask struct {
-	target  queries.PingTarget
-	address string
-	absence Absence // a watch's, while its client is away
-}
-
 func (cp *ConnectivityPoller) poll(ctx context.Context) {
-	targets, err := queries.ListEnabledPingTargets(cp.db)
+	probes, err := cp.config.Probes()
 	if err != nil {
 		log.Printf("connectivity: list targets: %v", err)
 		return
 	}
-	if len(targets) == 0 {
+	if len(probes) == 0 {
 		return // nothing watched — keep the idle cycle free of any device traffic
 	}
-
-	devices, err := queries.ListDevices(cp.db)
+	specs, err := cp.config.Devices()
 	if err != nil {
 		log.Printf("connectivity: list devices: %v", err)
 		return
 	}
-	deviceByID := make(map[string]queries.Device, len(devices))
-	for _, d := range devices {
-		deviceByID[d.ID] = d
-	}
-	now := time.Now()
-	paused := func(id string) bool {
-		d, ok := deviceByID[id]
-		if ok && d.PollingPaused(now) {
-			pauseLog.skip("connectivity probes", d)
-			return true
-		}
-		return false
+	devices := make(map[string]*edgeproto.DeviceSpec, len(specs))
+	for i := range specs {
+		devices[specs[i].ID] = &specs[i]
 	}
 
-	presence := cp.presence(targets, now)
-
-	// Resolve every target to (probing device, address), grouping by device;
-	// a host-sourced one needs no device.
-	groups := make(map[string][]probeTask)
-	var hostTasks []probeTask
-	watchedMACs := make(map[string]bool)
-	for _, t := range targets {
+	// Group the device-sourced probes by probing device; a host-sourced one
+	// needs no device.
+	groups := make(map[string][]edgeproto.ProbeSpec)
+	var hostProbes []edgeproto.ProbeSpec
+	watched := make(map[string]bool)
+	for _, p := range probes {
 		select {
 		case <-ctx.Done():
 			return
 		default:
 		}
 		// Every watch's signal is recorded, wherever it pings from.
-		if t.Kind == "client" && t.MACAddress != "" {
-			watchedMACs[strings.ToUpper(t.MACAddress)] = true
+		if p.Watch && p.MAC != "" {
+			watched[p.MAC] = true
 		}
-		// A watch of an away client still pings, unless the address it left
-		// behind is another client's by now.
-		absence := cp.watchAbsence(t, presence)
-		if absence.Reused {
-			cp.recordReused(t, absence)
-			continue
-		}
-		if t.EffectiveProbeFrom() == queries.ProbeFromHost {
-			if task, ok := cp.hostTask(t); ok {
-				task.absence = absence
-				hostTasks = append(hostTasks, task)
+		switch {
+		case p.AddressReused:
+			// A watch of an away client still pings, unless the address it
+			// left behind is another client's by now.
+			cp.report(ctx, p, edgeproto.ProbePing{FromHost: p.FromHost, Address: p.Address,
+				Error: ClientAwayError, AwaySince: p.AwaySince})
+		case p.Unresolved != "":
+			cp.report(ctx, p, notRun(p, p.Unresolved))
+		case p.FromHost:
+			hostProbes = append(hostProbes, p)
+		default:
+			reason, paused := probingDevice(p, devices)
+			switch {
+			case paused:
+			case reason != "":
+				cp.report(ctx, p, notRun(p, reason))
+			default:
+				groups[p.DeviceID] = append(groups[p.DeviceID], p)
 			}
-			continue
-		}
-
-		switch t.Kind {
-		case "client":
-			devID, addr, _, reason := queries.ResolveClientProbe(cp.db, &t)
-			if addr != "" && addr != t.Address {
-				// Cache the freshly-resolved IP for the UI.
-				_ = queries.UpdatePingTargetAddress(cp.db, t.ID, addr)
-			}
-			if paused(devID) {
-				continue
-			}
-			if reason != "" {
-				cp.recordError(t, devID, addr, reason)
-				continue
-			}
-			groups[devID] = append(groups[devID], probeTask{target: t, address: addr, absence: absence})
-
-		default: // "internet"
-			if t.DeviceID == "" {
-				cp.recordError(t, "", t.Address, "no probing device configured")
-				continue
-			}
-			dev, ok := deviceByID[t.DeviceID]
-			if !ok {
-				cp.recordError(t, t.DeviceID, t.Address, "probing device no longer exists")
-				continue
-			}
-			if paused(t.DeviceID) {
-				continue
-			}
-			if dev.Status != "online" {
-				cp.recordError(t, t.DeviceID, t.Address, "probing device is "+dev.Status)
-				continue
-			}
-			groups[t.DeviceID] = append(groups[t.DeviceID], probeTask{target: t, address: t.Address})
 		}
 	}
 
@@ -303,69 +251,23 @@ func (cp *ConnectivityPoller) poll(ctx context.Context) {
 	// Probe each device's group concurrently; within a group sequentially (the
 	// per-client mutex serializes same-device API commands anyway).
 	var wg sync.WaitGroup
-	for devID, tasks := range groups {
+	for devID, group := range groups {
 		wg.Add(1)
-		go func(devID string, tasks []probeTask) {
+		go func() {
 			defer wg.Done()
 			defer func() {
 				if r := recover(); r != nil {
 					log.Printf("connectivity: panic probing via device %s: %v", devID, r)
-					cp.pool.Close(devID)
-				}
-			}()
-
-			client := cp.pool.GetLive(devID)
-			if client == nil {
-				for _, task := range tasks {
-					cp.recordError(task.target, devID, task.address, "no API connection to probing device")
-				}
-				return
-			}
-
-			for _, task := range tasks {
-				select {
-				case <-ctx.Done():
-					return
-				default:
-				}
-				res, err := routeros.RunPing(client, routeros.PingOptions{
-					Address:    task.address,
-					Count:      count,
-					SrcAddress: task.target.SrcAddress,
-					Interface:  task.target.SrcInterface,
-				})
-				if err != nil {
-					cp.recordError(task.target, devID, task.address, err.Error())
-					continue
-				}
-				sample := &queries.PingSample{
-					TargetID:  task.target.ID,
-					DeviceID:  devID,
-					Address:   task.address,
-					Sent:      res.Sent,
-					Received:  res.Received,
-					LossPct:   res.LossPct,
-					RTTMinMs:  res.RTTMinMs,
-					RTTAvgMs:  res.RTTAvgMs,
-					RTTMaxMs:  res.RTTMaxMs,
-					JitterMs:  res.JitterMs,
-					ProbeFrom: queries.ProbeFromDevice,
-				}
-				task.absence.Mark(sample)
-				cp.persistAndPublish(sample)
-				// Auto-capture the path during a dropoff: an internet target whose
-				// probe RAN (error=="") but lost >= threshold gets an async
-				// traceroute, so the lossy route is recorded while it's happening.
-				if task.target.Kind != "client" && lossThreshold > 0 && res.LossPct >= lossThreshold {
-					if dev, ok := deviceByID[devID]; ok {
-						cp.maybeAutoTraceroute(ctx, task.target, dev)
+					if cp.closeSession != nil {
+						cp.closeSession(devID)
 					}
 				}
-			}
-		}(devID, tasks)
+			}()
+			cp.probeFromDevice(ctx, devID, group, count, lossThreshold)
+		}()
 	}
-	// The host's targets, beside the devices'.
-	if len(hostTasks) > 0 {
+	// The host's probes, beside the devices'.
+	if len(hostProbes) > 0 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -374,79 +276,105 @@ func (cp *ConnectivityPoller) poll(ctx context.Context) {
 					log.Printf("connectivity: panic probing from the host: %v", r)
 				}
 			}()
-			cp.probeFromHost(ctx, hostTasks, count, lossThreshold)
+			cp.probeFromHost(ctx, hostProbes, count, lossThreshold)
 		}()
 	}
 	wg.Wait()
 
 	// Signal phase: the watched clients' wifi signal, from the wifi tracker.
-	cp.collectSignals(watchedMACs)
+	cp.collectSignals(ctx, watched)
 }
 
-// presence is the judgement the pass's watches go by: nil without a watch to
-// judge, or when it cannot be read — every watch is then pinged.
-func (cp *ConnectivityPoller) presence(targets []queries.PingTarget, now time.Time) *Presence {
-	for _, t := range targets {
-		if t.Kind != "client" {
-			continue
+// probingDevice judges the device a device-sourced probe is to run on: the
+// reason the probe cannot run, or paused when the device's polling is paused
+// (the probe is skipped without a sample, which is logged once per pause).
+func probingDevice(p edgeproto.ProbeSpec, devices map[string]*edgeproto.DeviceSpec) (reason string, paused bool) {
+	if p.DeviceID == "" {
+		return "no probing device configured", false
+	}
+	dev := devices[p.DeviceID]
+	switch {
+	case dev == nil:
+		return "probing device no longer exists", false
+	case dev.Paused:
+		pauseLog.skipUntil("connectivity probes", dev.ID, dev.Name, dev.PausedUntil)
+		return "", true
+	case !dev.Online:
+		return "probing device is " + dev.Status, false
+	}
+	return "", false
+}
+
+// probeFromDevice runs a device's probes one after the other on its link
+// from Exec, and reports each.
+func (cp *ConnectivityPoller) probeFromDevice(ctx context.Context, deviceID string, probes []edgeproto.ProbeSpec, count int, lossThreshold float64) {
+	link := cp.exec.Device(ctx, deviceID)
+	if link == nil {
+		for _, p := range probes {
+			cp.report(ctx, p, notRun(p, "no API connection to probing device"))
 		}
-		p, err := LoadPresence(cp.db, cp.cadence, now)
-		if err != nil {
-			log.Printf("connectivity: client presence: %v", err)
-		}
-		return p
-	}
-	return nil
-}
-
-// watchAbsence is the absence t's probe goes by: none for an internet target
-// or a client the cache does not know (the resolver records why).
-func (cp *ConnectivityPoller) watchAbsence(t queries.PingTarget, presence *Presence) Absence {
-	if t.Kind != "client" {
-		return Absence{}
-	}
-	lookup, err := queries.GetMACLookup(cp.db, t.MACAddress)
-	if err != nil {
-		return Absence{}
-	}
-	return presence.WatchAbsence(cp.db, lookup)
-}
-
-// recordReused records the away sample of a watch whose address is another
-// client's now: nothing was pinged.
-func (cp *ConnectivityPoller) recordReused(t queries.PingTarget, absence Absence) {
-	since := absence.Since
-	cp.persistAndPublish(&queries.PingSample{
-		TargetID:  t.ID,
-		Address:   absence.Address,
-		Error:     ClientAwayError,
-		ProbeFrom: t.EffectiveProbeFrom(),
-		AwaySince: &since,
-	})
-}
-
-// recordError persists (and broadcasts) a probe-couldn't-run sample: sent=0,
-// error set, no RTTs. Keeps the series honest about gaps.
-func (cp *ConnectivityPoller) recordError(t queries.PingTarget, deviceID, address, reason string) {
-	cp.persistAndPublish(&queries.PingSample{
-		TargetID:  t.ID,
-		DeviceID:  deviceID,
-		Address:   address,
-		Sent:      0,
-		Received:  0,
-		Error:     reason,
-		ProbeFrom: t.EffectiveProbeFrom(),
-	})
-}
-
-// persistAndPublish writes the sample to SQLite FIRST (the WS publish drops for
-// slow clients, so the DB is the source of truth), then broadcasts it.
-func (cp *ConnectivityPoller) persistAndPublish(s *queries.PingSample) {
-	if err := queries.InsertPingSample(cp.db, s); err != nil {
-		log.Printf("connectivity: insert sample for target %s: %v", s.TargetID, err)
 		return
 	}
-	cp.hub.Publish("connectivity.sample", s)
+	for _, p := range probes {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		res, err := routeros.RunPing(link, routeros.PingOptions{
+			Address:    p.Address,
+			Count:      count,
+			SrcAddress: p.SrcAddress,
+			Interface:  p.SrcInterface,
+		})
+		if err != nil {
+			cp.report(ctx, p, notRun(p, err.Error()))
+			continue
+		}
+		body := edgeproto.ProbePing{
+			DeviceID: deviceID, Address: p.Address, Sent: res.Sent, Received: res.Received, LossPct: res.LossPct,
+			RTTMinMs: res.RTTMinMs, RTTAvgMs: res.RTTAvgMs, RTTMaxMs: res.RTTMaxMs, JitterMs: res.JitterMs,
+		}
+		markAway(&body, p.AwaySince)
+		cp.report(ctx, p, body)
+		// Auto-capture the path during a dropoff: an internet target whose
+		// probe RAN (no error) but lost >= threshold gets an async
+		// traceroute, so the lossy route is recorded while it's happening.
+		if !p.Watch && lossThreshold > 0 && res.LossPct >= lossThreshold {
+			cp.maybeAutoTraceroute(ctx, p)
+		}
+	}
+}
+
+// notRun is the sample of a probe that could not run: sent=0, no RTTs, and
+// why, from where it was to run.
+func notRun(p edgeproto.ProbeSpec, reason string) edgeproto.ProbePing {
+	return edgeproto.ProbePing{FromHost: p.FromHost, DeviceID: p.DeviceID, Address: p.Address, Error: reason}
+}
+
+// markAway turns the sample of an away client's unanswered probe into an
+// away sample: the client is not there, which is not packet loss. A probe
+// that was answered, or could not run, is left as it is, and so is every
+// sample of a client that is not away (since zero). The rule is
+// Absence.Mark's, which the API's run-now applies to its sample.
+func markAway(b *edgeproto.ProbePing, since time.Time) {
+	if since.IsZero() || b.Error != "" || b.Received > 0 {
+		return
+	}
+	b.Sent, b.LossPct = 0, 0
+	b.RTTMinMs, b.RTTAvgMs, b.RTTMaxMs, b.JitterMs = nil, nil, nil, nil
+	b.Error, b.AwaySince = ClientAwayError, since
+}
+
+// report hands a probe's sample to Sink. What was measured is stored even
+// while the loop is stopping.
+func (cp *ConnectivityPoller) report(ctx context.Context, p edgeproto.ProbeSpec, body edgeproto.ProbePing) {
+	err := cp.sink.Emit(context.WithoutCancel(ctx), nil, edgeproto.Observation{
+		Kind: edgeproto.KindProbePing, Subject: p.TargetID, ObservedAt: cp.now().UTC(), Body: body,
+	})
+	if err != nil {
+		log.Printf("connectivity: store sample for target %s: %v", p.TargetID, err)
+	}
 }
 
 // maybeAutoTraceroute fires an async traceroute for a lossy internet target.
@@ -458,14 +386,13 @@ func (cp *ConnectivityPoller) persistAndPublish(s *queries.PingSample) {
 // run-now traceroute for the same target.
 //
 // The trace runs where the target pings from: a host-sourced target's from
-// the host (HostTracerouteRun; dev is unused), a device-sourced one's on a
-// dedicated DialOnce connection to dev — a 20-hop run against an
-// unresponsive path takes up to ~45s, and on the pooled session every other
-// poller's command would wait behind it, past its own deadline. dev comes
-// from the cycle's ListDevices snapshot, credentials already decrypted.
-func (cp *ConnectivityPoller) maybeAutoTraceroute(ctx context.Context, t queries.PingTarget, dev queries.Device) {
+// the host (traceFromHost), a device-sourced one's on a session of its own
+// from Dedicated (traceFromDevice) — a 20-hop run against an unresponsive
+// path takes up to ~45s, and on the pooled session every other poller's
+// command would wait behind it, past its own deadline.
+func (cp *ConnectivityPoller) maybeAutoTraceroute(ctx context.Context, p edgeproto.ProbeSpec) {
 	cp.traceMu.Lock()
-	if last, ok := cp.traceLastRun[t.ID]; ok && time.Since(last) < autoTracerouteCooldown {
+	if last, ok := cp.traceLastRun[p.TargetID]; ok && cp.now().Sub(last) < autoTracerouteCooldown {
 		cp.traceMu.Unlock()
 		return
 	}
@@ -478,62 +405,77 @@ func (cp *ConnectivityPoller) maybeAutoTraceroute(ctx context.Context, t queries
 	// Shared run guard with the API's run-now endpoint: if a manual traceroute
 	// for this target is mid-flight, skip WITHOUT recording the cooldown so the
 	// next cycle retries.
-	if !TryBeginRun("traceroute:" + t.ID) {
+	if !TryBeginRun("traceroute:" + p.TargetID) {
 		<-cp.traceSem
 		cp.traceMu.Unlock()
 		return
 	}
-	cp.traceLastRun[t.ID] = time.Now()
+	cp.traceLastRun[p.TargetID] = cp.now()
 	cp.traceMu.Unlock()
 
 	go func() {
-		defer EndRun("traceroute:" + t.ID)
+		defer EndRun("traceroute:" + p.TargetID)
 		defer func() { <-cp.traceSem }()
 		defer func() {
 			if r := recover(); r != nil {
-				log.Printf("connectivity: panic in auto-traceroute for target %s: %v", t.ID, r)
+				log.Printf("connectivity: panic in auto-traceroute for target %s: %v", p.TargetID, r)
 			}
 		}()
 
-		run := &queries.TracerouteRun{TargetID: t.ID, Address: t.Address, ProbeFrom: queries.ProbeFromDevice, DeviceID: dev.ID}
-		if t.EffectiveProbeFrom() == queries.ProbeFromHost {
+		var run edgeproto.TracerouteRun
+		if p.FromHost {
 			tctx, cancel := context.WithTimeout(ctx, tracerouteTimeout)
-			run, _ = HostTracerouteRun(tctx, cp.host, t)
+			traced, _ := traceFromHost(tctx, cp.host, p.Address)
 			cancel()
-			if run == nil {
+			if traced == nil {
 				return // shutting down
 			}
-		} else if client, err := routeros.DialOnce(DialTarget(dev), dev.Username, dev.PasswordEnc); err != nil {
-			run.Error = err.Error()
+			run = *traced
 		} else {
-			hops, err := routeros.Traceroute(client, t.Address, t.SrcAddress, t.SrcInterface, tracerouteTimeout)
-			client.Close()
-			if err != nil {
-				run.Error = err.Error()
-			} else {
-				run.Hops = hops
-			}
+			run = traceFromDevice(ctx, cp.dedicated, p)
 		}
-
-		// Persist FIRST (the WS publish drops for slow clients), then broadcast.
-		if err := queries.InsertTracerouteRun(cp.db, run); err != nil {
-			log.Printf("connectivity: insert traceroute run for target %s: %v", t.ID, err)
-			return
+		err := cp.sink.Emit(context.WithoutCancel(ctx), nil, edgeproto.Observation{
+			Kind: edgeproto.KindTracerouteRun, Subject: p.TargetID, ObservedAt: cp.now().UTC(), Body: run,
+		})
+		if err != nil {
+			log.Printf("connectivity: store traceroute run for target %s: %v", p.TargetID, err)
 		}
-		cp.hub.Publish("connectivity.traceroute", run)
 	}()
 }
 
-// collectSignals records a ClientSignalSample for each watched MAC from the
-// wifi tracker's registration reads. It sends no command: the tables are
-// read once, by the tracker, on each controller's own cadence and only on
-// devices with a wireless package — this loop used to print them on every
-// online device every cycle, three trapping prints on a switch.
+// traceFromDevice traces the path to p's address from its probing device,
+// on a session of its own (exec), from p's source address and interface: the
+// final hop table, or — no hops — why there is none (no session, a trap, a
+// timeout).
+func traceFromDevice(ctx context.Context, exec routeros.DedicatedExec, p edgeproto.ProbeSpec) edgeproto.TracerouteRun {
+	run := edgeproto.TracerouteRun{DeviceID: p.DeviceID, Address: p.Address}
+	link, end, err := exec.Dedicated(ctx, p.DeviceID, tracerouteTimeout)
+	if err != nil {
+		run.Error = err.Error()
+		return run
+	}
+	defer end()
+	hops, err := routeros.Traceroute(link, p.Address, p.SrcAddress, p.SrcInterface)
+	if err != nil {
+		run.Error = err.Error()
+		return run
+	}
+	run.Hops = hops
+	return run
+}
+
+// collectSignals reports a ProbeSignal for each watched MAC from the wifi
+// tracker's registration reads. It sends no command: the tables are read
+// once, by the tracker, on each controller's own cadence and only on devices
+// with a wireless package — this loop used to print them on every online
+// device every cycle, three trapping prints on a switch.
 //
 // One sample per registration read, stamped with the time of that read: a
 // client on a C1 access point gets a point every 5 minutes, one whose
-// controller is paused or unreachable gets none until it is read again.
-func (cp *ConnectivityPoller) collectSignals(watched map[string]bool) {
+// controller is paused or unreachable gets none until it is read again. A
+// sample that could not be stored is reported again on the next cycle while
+// it is still the latest read.
+func (cp *ConnectivityPoller) collectSignals(ctx context.Context, watched map[string]bool) {
 	for mac := range cp.signalAt {
 		if !watched[mac] {
 			delete(cp.signalAt, mac)
@@ -547,20 +489,16 @@ func (cp *ConnectivityPoller) collectSignals(watched map[string]bool) {
 		if !ok || !r.At.After(cp.signalAt[mac]) {
 			continue
 		}
-		cp.signalAt[mac] = r.At
-		err := queries.InsertClientSignalSample(cp.db, &queries.ClientSignalSample{
-			MACAddress: mac,
-			APName:     r.AP,
-			SSID:       r.SSID,
-			Band:       r.Band,
-			SignalDBm:  parseSignalDBm(r.Signal),
-			TxRate:     r.TxRate,
-			RxRate:     r.RxRate,
-			RecordedAt: r.At.UTC(),
+		err := cp.sink.Emit(context.WithoutCancel(ctx), nil, edgeproto.Observation{
+			Kind: edgeproto.KindProbeSignal, Subject: mac, ObservedAt: r.At,
+			Body: edgeproto.ProbeSignal{AP: r.AP, SSID: r.SSID, Band: r.Band, SignalDBm: parseSignalDBm(r.Signal),
+				TxRate: r.TxRate, RxRate: r.RxRate},
 		})
 		if err != nil {
-			log.Printf("connectivity: insert signal sample for %s: %v", mac, err)
+			log.Printf("connectivity: store signal sample for %s: %v", mac, err)
+			continue
 		}
+		cp.signalAt[mac] = r.At
 	}
 }
 

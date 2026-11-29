@@ -1,6 +1,6 @@
 # DB state after the fleet's hour: table client_signal_samples, 122 rows.
 #
-# Written by: ConnectivityPoller.collectSignals → queries.InsertClientSignalSample
+# Written by: ConnectivityPoller.collectSignals → ingest.Sink.Emit → ingest.ApplyProbeSignal → queries.InsertClientSignalSample
 # The hour:   the call-plan fleet of 5 fake devices (callplan_harness_test.go), every scheduled loop,
 #             one simulated hour and a minute from 2026-01-05 12:00 UTC; the devices' counters, CPU,
 #             memory and uptime move with the clock (callplan_motion_test.go)

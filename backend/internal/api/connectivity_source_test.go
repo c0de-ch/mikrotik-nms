@@ -346,3 +346,64 @@ func TestProberState(t *testing.T) {
 		t.Errorf("no prober = %s, want off with a detail", rec.Body.String())
 	}
 }
+
+// A device-sourced target's run-now pings on the device's pooled session —
+// its address, the default count, 0.2 s apart, from its source interface —
+// and stores and returns the sample; its traceroute runs on a session of its
+// own and is stored. The host prober is not asked.
+func TestRunNowFromADevice(t *testing.T) {
+	s, h, probe, fake := hostRunFixture(t)
+	fake.SetReply("/ping", map[string]string{"seq": "0", "time": "7ms", "sent": "1", "received": "1", "packet-loss": "0",
+		"min-rtt": "7ms", "avg-rtt": "7ms", "max-rtt": "7ms"})
+	fake.SetReply("/tool/traceroute", map[string]string{".section": "0", "address": "192.0.2.254", "loss": "0%", "sent": "1",
+		"last": "1.2ms", "avg": "1.2", "best": "1.2", "worst": "1.2"})
+	if err := queries.CreatePingTarget(s.db, &queries.PingTarget{ID: "isp", Kind: "internet", Address: "203.0.113.53",
+		DeviceID: "rtr", SrcInterface: "ether1", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := doJSON(t, h, http.MethodPost, "/connectivity/targets/isp/run", "")
+	var got sampleResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || rec.Code != http.StatusOK || got.DeviceID != "rtr" ||
+		got.ProbeFrom != queries.ProbeFromDevice || got.Sent != 1 || got.Received != 1 || got.Error != "" {
+		t.Fatalf("run-now = %d %s", rec.Code, rec.Body.String())
+	}
+	wantPing := "=address=203.0.113.53 =count=5 =interval=0.2 =interface=ether1"
+	if cmds, args := fake.Commands(), fake.Args(); len(cmds) != 1 || cmds[0] != "/ping" || strings.Join(args[0], " ") != wantPing {
+		t.Fatalf("the device was sent %q %q, want one /ping %s", cmds, args, wantPing)
+	}
+	if stored, err := queries.GetLatestPingSamples(s.db); err != nil || stored["isp"] == nil || stored["isp"].DeviceID != "rtr" {
+		t.Fatalf("stored = %+v (%v)", stored, err)
+	}
+
+	if rec := doJSON(t, h, http.MethodPost, "/connectivity/targets/isp/traceroute", ""); rec.Code != http.StatusAccepted {
+		t.Fatalf("traceroute = %d %s", rec.Code, rec.Body.String())
+	}
+	var runs []queries.TracerouteRun
+	for deadline := time.Now().Add(5 * time.Second); len(runs) == 0; {
+		if time.Now().After(deadline) {
+			t.Fatal("no traceroute run stored")
+		}
+		time.Sleep(5 * time.Millisecond)
+		var err error
+		if runs, err = queries.GetTracerouteRuns(s.db, "isp", 10); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r := runs[0]; r.ProbeFrom != queries.ProbeFromDevice || r.DeviceID != "rtr" || r.Error != "" || len(r.Hops) != 1 ||
+		r.Hops[0].Address != "192.0.2.254" {
+		t.Fatalf("run = %+v", r)
+	}
+	if fake.Logins() != 2 {
+		t.Fatalf("logins = %d, want the pooled session's and the traceroute's own", fake.Logins())
+	}
+	wantTrace := "=address=203.0.113.53 =count=1 =max-hops=20 =interface=ether1"
+	if cmds, args := fake.Commands(), fake.Args(); len(cmds) != 2 || cmds[1] != "/tool/traceroute" || strings.Join(args[1], " ") != wantTrace {
+		t.Fatalf("the device was sent %q %q, want a /tool/traceroute %s", cmds, args, wantTrace)
+	}
+	probe.mu.Lock()
+	defer probe.mu.Unlock()
+	if len(probe.pings) != 0 || len(probe.traces) != 0 {
+		t.Fatalf("the host prober was asked %+v %+v", probe.pings, probe.traces)
+	}
+}

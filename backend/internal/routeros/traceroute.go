@@ -3,9 +3,6 @@ package routeros
 import (
 	"strconv"
 	"strings"
-	"time"
-
-	ros "github.com/go-routeros/routeros/v3"
 
 	"github.com/mikrotik-nms/backend/internal/edgeproto"
 )
@@ -15,15 +12,15 @@ import (
 // not link this package).
 type TracerouteHop = edgeproto.TracerouteHop
 
-// Traceroute runs /tool/traceroute on the RouterOS device and returns the
-// final hop table. srcAddress / iface are optional probe-source selectors
-// (=src-address= / =interface=), mirroring PingOptions.
+// Traceroute runs /tool/traceroute on run and returns the final hop table.
+// srcAddress / iface are optional probe-source selectors (=src-address= /
+// =interface=), mirroring PingOptions.
 //
-// MUST be called on a dedicated DialOnce connection: a 20-hop trace against an
-// unresponsive path can run for ~45s, past the shared CommandTimeout, and
-// would otherwise hold a pooled client's mutex and force-close it under every
-// other poller.
-func Traceroute(client *ros.Client, address, srcAddress, iface string, timeout time.Duration) ([]TracerouteHop, error) {
+// run MUST be a link on a session of its own (DedicatedExec, an OnceRunner)
+// whose deadline covers the trace: a 20-hop trace against an unresponsive
+// path can run for ~45s, past the shared CommandTimeout, and would otherwise
+// hold a pooled client's mutex and force-close it under every other poller.
+func Traceroute(run Runner, address, srcAddress, iface string) ([]TracerouteHop, error) {
 	args := []string{
 		"=address=" + address,
 		"=count=1",
@@ -35,7 +32,7 @@ func Traceroute(client *ros.Client, address, srcAddress, iface string, timeout t
 	if iface != "" {
 		args = append(args, "=interface="+iface)
 	}
-	reply, err := RunCommandWithTimeout(client, timeout, "/tool/traceroute", args...)
+	reply, err := run.Run("/tool/traceroute", args...)
 	if err != nil {
 		return nil, err
 	}

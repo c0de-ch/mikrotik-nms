@@ -107,7 +107,7 @@ func connectivityFixture(t *testing.T) (db *sql.DB, cp *ConnectivityPoller, host
 	router.Dial(t, pool, "rtr")
 	sw.Dial(t, pool, "sw")
 	host = &fakeHostProber{}
-	cp = NewConnectivityPoller(db, pool, ws.NewHub(), time.Minute)
+	cp = newConnectivityOn(db, pool, ws.NewHub())
 	cp.UseHostProber(host)
 	return db, cp, host, router, sw
 }

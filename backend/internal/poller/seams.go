@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log"
+	"strings"
 	"time"
 
 	"github.com/mikrotik-nms/backend/internal/database/queries"
@@ -29,7 +31,8 @@ type Seams struct {
 }
 
 // monolithSeams are the seams over the paths the pollers always took: the
-// device table, the settings, the speed tests and cadence for Config; the
+// device table, the settings, the speed tests, the ping targets (resolved as
+// the connectivity loop resolved them) and cadence for Config; the
 // pooled sessions for Exec; a one-shot dial with the stored login for
 // Dedicated; ingest, applying every Emit in one transaction and then
 // publishing on hub what the writes give browsers to know (nil: nothing is
@@ -196,4 +199,113 @@ func RunSpeedTest(db *sql.DB, test queries.SpeedTest) *queries.SpeedSample {
 	}
 	run := measureSpeed(context.Background(), storedLoginDial{db: db}, speedTestSpec(test), spec)
 	return ingest.SpeedSample(test.ID, run, time.Time{})
+}
+
+// Probes lists the enabled ping targets, the oldest first, each resolved as
+// the connectivity loop always resolved them at the start of its pass: a
+// watch's client judged present or away (LoadPresence, on the loops' clock
+// and cadence), its address taken from the client cache and cached in its
+// row for the UI, and — when it pings from a device — its probing device
+// chosen (queries.ResolveClientProbe). A watch whose client's address is
+// another client's now is resolved no further.
+func (c *dbConfig) Probes() ([]edgeproto.ProbeSpec, error) {
+	targets, err := queries.ListEnabledPingTargets(c.db)
+	if err != nil {
+		return nil, err
+	}
+	presence := c.watchPresence(targets)
+	specs := make([]edgeproto.ProbeSpec, 0, len(targets))
+	for _, t := range targets {
+		specs = append(specs, c.probeSpec(t, presence))
+	}
+	return specs, nil
+}
+
+// watchPresence is the judgement a pass's watches go by: nil without a watch
+// to judge, or when it cannot be read — every watch is then pinged.
+func (c *dbConfig) watchPresence(targets []queries.PingTarget) *Presence {
+	for _, t := range targets {
+		if t.Kind != "client" {
+			continue
+		}
+		p, err := LoadPresence(c.db, c.cadence, c.now())
+		if err != nil {
+			log.Printf("connectivity: client presence: %v", err)
+		}
+		return p
+	}
+	return nil
+}
+
+// probeSpec resolves t for a probe pass (Probes).
+func (c *dbConfig) probeSpec(t queries.PingTarget, presence *Presence) edgeproto.ProbeSpec {
+	spec := edgeproto.ProbeSpec{
+		TargetID: t.ID, Watch: t.Kind == "client", FromHost: t.EffectiveProbeFrom() == queries.ProbeFromHost,
+		SrcAddress: t.SrcAddress, SrcInterface: t.SrcInterface,
+	}
+	if !spec.Watch {
+		spec.Address = t.Address
+		if !spec.FromHost {
+			spec.DeviceID = t.DeviceID
+		}
+		return spec
+	}
+	spec.MAC = strings.ToUpper(t.MACAddress)
+	absence := watchAbsence(c.db, t, presence)
+	spec.AwaySince = absence.Since
+	if absence.Reused {
+		spec.AddressReused, spec.Address = true, absence.Address
+		return spec
+	}
+	var address, reason string
+	if spec.FromHost {
+		address, _, reason = queries.ResolveClientAddress(c.db, &t)
+	} else {
+		spec.DeviceID, address, _, reason = queries.ResolveClientProbe(c.db, &t)
+	}
+	if address != "" && address != t.Address {
+		// Cache the freshly-resolved IP for the UI.
+		_ = queries.UpdatePingTargetAddress(c.db, t.ID, address)
+	}
+	spec.Address, spec.Unresolved = address, reason
+	return spec
+}
+
+// watchAbsence is the absence a watch t's probe goes by: none for a client
+// the cache does not know (the resolver records why).
+func watchAbsence(db *sql.DB, t queries.PingTarget, presence *Presence) Absence {
+	lookup, err := queries.GetMACLookup(db, t.MACAddress)
+	if err != nil {
+		return Absence{}
+	}
+	return presence.WatchAbsence(db, lookup)
+}
+
+// HostPingSample runs one burst from the host to address, for t, as the
+// scheduled loop does (pingFromHost), for the API's run-now. The sample is
+// never nil unless ctx was cancelled (shutdown, a client gone): the
+// statistics, or — sent 0 — the error that kept the burst from running:
+// polling off, outside MIKROTIK_NMS_PROBE_CIDRS, not permitted (with the
+// fix), an unresolvable name, no route. No device is used, whatever the
+// error. err is the prober's, for the API's mapping. The caller marks an
+// away client's sample, stores and publishes it.
+func HostPingSample(ctx context.Context, p HostProber, t queries.PingTarget, address string, count int) (*queries.PingSample, error) {
+	s, err := pingFromHost(ctx, p, address, count)
+	if s == nil {
+		return nil, err
+	}
+	return ingest.PingSample(t.ID, *s), err
+}
+
+// HostTracerouteRun traces the path to t.Address from the host, as the
+// scheduled loop does (traceFromHost), for the API's run-now: the same
+// vantage point as its pings. The run is nil only when ctx was cancelled; an
+// error is stored in the run, with no hops. The caller stores and publishes
+// it.
+func HostTracerouteRun(ctx context.Context, p HostProber, t queries.PingTarget) (*queries.TracerouteRun, error) {
+	run, err := traceFromHost(ctx, p, t.Address)
+	if run == nil {
+		return nil, err
+	}
+	return ingest.TracerouteRun(t.ID, *run), err
 }

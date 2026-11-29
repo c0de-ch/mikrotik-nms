@@ -19,6 +19,14 @@ import (
 	"github.com/mikrotik-nms/backend/internal/ws"
 )
 
+// newConnectivityOn is the loop as the manager builds it, on db, pool and
+// hub: its seams the monolith's, judging presence and pause on the wall
+// clock with the fleet-wide cadence, its interval a minute.
+func newConnectivityOn(db *sql.DB, pool *routeros.Pool, hub *ws.Hub) *ConnectivityPoller {
+	return NewConnectivityPoller(monolithSeams(db, pool, hub, newFleetCadence(db), time.Now), time.Minute,
+		closePooledSession(pool), nil)
+}
+
 // connRig is a connectivity loop on a database, a pool and a hub, with a
 // fake host prober and what the loop published on connectivity.sample and
 // connectivity.traceroute.
@@ -49,7 +57,7 @@ func newConnRig(t *testing.T) *connRig {
 		defer r.mu.Unlock()
 		r.traced = append(r.traced, *data.(*queries.TracerouteRun))
 	}))
-	r.cp = NewConnectivityPoller(r.db, r.pool, hub, time.Minute)
+	r.cp = newConnectivityOn(r.db, r.pool, hub)
 	r.cp.UseHostProber(r.host)
 	return r
 }

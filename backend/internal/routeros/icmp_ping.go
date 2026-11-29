@@ -4,8 +4,6 @@ import (
 	"strconv"
 	"strings"
 
-	ros "github.com/go-routeros/routeros/v3"
-
 	"github.com/mikrotik-nms/backend/internal/pingstats"
 )
 
@@ -17,11 +15,11 @@ import (
 type PingResult = pingstats.Result
 
 // pingProbeInterval is the spacing between probes within one burst. It is
-// deliberately sub-second: RunCommand holds the device's per-client mutex for
-// the whole burst, serializing every other poller (traffic streams, wifi,
-// topology) touching that device. At 0.2s a count=10 burst occupies the
-// connection ~2-3s even against an unreachable target, instead of ~11s at the
-// CLI-default 1s spacing.
+// deliberately sub-second: on the pooled session the burst holds the
+// device's per-client mutex for its whole length, serializing every other
+// poller (traffic streams, wifi, topology) touching that device. At 0.2s a
+// count=10 burst occupies the connection ~2-3s even against an unreachable
+// target, instead of ~11s at the CLI-default 1s spacing.
 const pingProbeInterval = "0.2"
 
 // PingOptions parameterizes one RunPing burst. SrcAddress / Interface are
@@ -36,14 +34,15 @@ type PingOptions struct {
 	Interface  string
 }
 
-// RunPing executes the RouterOS /ping command from the device the client is
-// connected to and summarizes the replies. Count is clamped to 1..10 so the
-// burst (count × pingProbeInterval) stays far under the command's deadline
+// RunPing executes the RouterOS /ping command on run — the device's pooled
+// session (ClientRunner, or a collect half's DeviceExec link) — and
+// summarizes the replies. Count is clamped to 1..10 so the burst (count ×
+// pingProbeInterval) stays far under the command's deadline
 // (SlowCommandTimeout: a host-name target is resolved by the device first).
 //
 // Not to be confused with Ping (the plain TCP liveness dial): RunPing sends
 // real ICMP from the RouterOS device to an arbitrary address.
-func RunPing(client *ros.Client, opts PingOptions) (*PingResult, error) {
+func RunPing(run Runner, opts PingOptions) (*PingResult, error) {
 	count := opts.Count
 	if count < 1 {
 		count = 1
@@ -62,7 +61,7 @@ func RunPing(client *ros.Client, opts PingOptions) (*PingResult, error) {
 	if opts.Interface != "" {
 		args = append(args, "=interface="+opts.Interface)
 	}
-	reply, err := RunCommand(client, "/ping", args...)
+	reply, err := run.Run("/ping", args...)
 	if err != nil {
 		return nil, err
 	}

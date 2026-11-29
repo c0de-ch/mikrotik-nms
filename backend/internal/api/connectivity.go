@@ -453,7 +453,7 @@ func (s *Server) handleRunPingTarget(w http.ResponseWriter, r *http.Request) {
 		Address:   address,
 		ProbeFrom: queries.ProbeFromDevice,
 	}
-	res, err := routeros.RunPing(client, routeros.PingOptions{
+	res, err := routeros.RunPing(routeros.ClientRunner{Client: client}, routeros.PingOptions{
 		Address:    address,
 		Count:      s.connectivityPingCount(),
 		SrcAddress: t.SrcAddress,
@@ -610,7 +610,8 @@ func (s *Server) handleRunTraceroute(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			run.Error = err.Error()
 		} else {
-			hops, err := routeros.Traceroute(client, t.Address, t.SrcAddress, t.SrcInterface, tracerouteRunTimeout)
+			hops, err := routeros.Traceroute(routeros.OnceRunner{Client: client, Timeout: tracerouteRunTimeout},
+				t.Address, t.SrcAddress, t.SrcInterface)
 			client.Close()
 			if err != nil {
 				run.Error = err.Error()

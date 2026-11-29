@@ -6,7 +6,9 @@
 // timestamps — CURRENT_TIMESTAMP where a statement sets one, and
 // Observation.ObservedAt only where a poller stamped rows with its own clock
 // (the FDB dumps: ApplyPortHostsSeen, ApplyBridgePresenceSeen; a speed test's
-// recorded_at: ApplySpeedTestRun). What a poller
+// recorded_at: ApplySpeedTestRun; a watched client's signal, stamped with its
+// registration read: ApplyProbeSignal) — a ping sample and a traceroute keep
+// the time of their insert. What a poller
 // read from the database before writing is read here after the write begins:
 // the interfaces table that stands in for a missing interface list
 // (ApplyUplinksSeen), and the device's memory_total that its memory in use is
@@ -48,6 +50,9 @@ var applyFuncs = map[edgeproto.Kind]applyFunc{
 	edgeproto.KindRelationsSeen:      silent(ApplyRelationsSeen),
 	edgeproto.KindDeviceLoadSeen:     ApplyDeviceLoadSeen,
 	edgeproto.KindSpeedTestRun:       ApplySpeedTestRun,
+	edgeproto.KindProbePing:          ApplyProbePing,
+	edgeproto.KindProbeSignal:        silent(ApplyProbeSignal),
+	edgeproto.KindTracerouteRun:      ApplyTracerouteRun,
 }
 
 // silent is an apply function whose writes tell the browsers nothing.
