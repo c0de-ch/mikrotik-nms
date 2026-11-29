@@ -3,16 +3,23 @@ package poller
 import (
 	"context"
 	"database/sql"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/mikrotik-nms/backend/internal/database/queries"
+	"github.com/mikrotik-nms/backend/internal/edgeproto"
 	"github.com/mikrotik-nms/backend/internal/routeros"
 	"github.com/mikrotik-nms/backend/internal/routeros/routerostest"
 	"github.com/mikrotik-nms/backend/internal/ws"
 )
+
+// newSpeedTestOn is the loop as the manager builds it, on db and hub.
+func newSpeedTestOn(db *sql.DB, hub *ws.Hub, interval time.Duration) *SpeedTestPoller {
+	return NewSpeedTestPoller(monolithSeams(db, nil, hub, NewCadence(db, nil), time.Now), interval, nil)
+}
 
 // speedRig is a speed-test loop on a database and a hub, with what it
 // published on connectivity.speed.
@@ -30,7 +37,7 @@ func newSpeedRig(t *testing.T) *speedRig {
 	t.Cleanup(hub.Listen("connectivity.speed", func(data any) {
 		r.published = append(r.published, *data.(*queries.SpeedSample))
 	}))
-	p := NewSpeedTestPoller(r.db, hub, time.Hour)
+	p := newSpeedTestOn(r.db, hub, time.Hour)
 	r.poll = func() { p.poll(context.Background()) }
 	return r
 }
@@ -205,7 +212,7 @@ func withStatus(d queries.Device, status string) *queries.Device {
 // and a week, anything unreadable the constructed default.
 func TestSpeedTestIntervalSetting(t *testing.T) {
 	db := pollerTestDB(t)
-	p := NewSpeedTestPoller(db, ws.NewHub(), 6*time.Hour)
+	p := newSpeedTestOn(db, ws.NewHub(), 6*time.Hour)
 	for _, tc := range []struct {
 		value string
 		want  time.Duration
@@ -219,5 +226,98 @@ func TestSpeedTestIntervalSetting(t *testing.T) {
 		if got := p.currentInterval(); got != tc.want {
 			t.Errorf("speedtest_interval %q = %v, want %v", tc.value, got, tc.want)
 		}
+	}
+}
+
+// The monolith's ConfigSource lists the enabled tests and says of each device
+// what a speed test needs to know: its liveness verdict and the end of its
+// pause.
+func TestDBConfigListsTheSpeedTestsAndThePauseAndStatus(t *testing.T) {
+	db := pollerTestDB(t)
+	mustCreateDevice(t, db, &queries.Device{ID: "held", Address: "192.0.2.30"})
+	mustCreateDevice(t, db, &queries.Device{ID: "quiet", Address: "192.0.2.31", Status: "unknown"})
+	until := time.Now().Add(time.Hour).Truncate(time.Second)
+	if err := queries.PauseDevicePolling(db, "held", until); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []queries.SpeedTest{
+		{ID: "a", DeviceID: "quiet", URL: "http://192.0.2.1/a", SrcAddress: "192.0.2.77", Enabled: true},
+		{ID: "b", DeviceID: "held", URL: "http://192.0.2.1/b", Enabled: false},
+	} {
+		if err := queries.CreateSpeedTest(db, &test); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := monolithSeams(db, nil, nil, NewCadence(db, nil), time.Now).Config
+
+	tests, err := cfg.SpeedTests()
+	want := []edgeproto.SpeedTestSpec{{ID: "a", DeviceID: "quiet", URL: "http://192.0.2.1/a", SrcAddress: "192.0.2.77"}}
+	if err != nil || !slices.Equal(tests, want) {
+		t.Fatalf("SpeedTests = %+v, %v; want %+v", tests, err, want)
+	}
+	specs, err := cfg.Devices()
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]edgeproto.DeviceSpec{}
+	for _, s := range specs {
+		byID[s.ID] = s
+	}
+	if s := byID["held"]; !s.Paused || !s.PausedUntil.Equal(until) || s.Status != "online" {
+		t.Errorf("held = paused %v until %v status %q, want until %v", s.Paused, s.PausedUntil, s.Status, until)
+	}
+	if s := byID["quiet"]; s.Paused || !s.PausedUntil.IsZero() || s.Status != "unknown" || s.Online {
+		t.Errorf("quiet = paused %v until %v status %q online %v", s.Paused, s.PausedUntil, s.Status, s.Online)
+	}
+
+	db.Close()
+	if tests, err := cfg.SpeedTests(); err == nil {
+		t.Errorf("SpeedTests on a closed database = %+v and no error", tests)
+	}
+}
+
+// When the device list cannot be read nothing is known of the device: the
+// test is not run and nothing is reported — not "device no longer exists".
+func TestSpeedTestReportsNothingWithoutTheDeviceList(t *testing.T) {
+	db := pollerTestDB(t)
+	mustCreateDevice(t, db, &queries.Device{ID: "d1", Address: "192.0.2.30"})
+	if err := queries.CreateSpeedTest(db, &queries.SpeedTest{ID: "st", DeviceID: "d1", URL: "http://192.0.2.1/x", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	seams := monolithSeams(db, nil, nil, NewCadence(db, nil), time.Now)
+	rec := &emitRecorder{}
+	cfg := &failingConfig{ConfigSource: seams.Config, fail: true}
+	NewSpeedTestPoller(Seams{Config: cfg, Dedicated: seams.Dedicated, Sink: rec}, time.Hour, nil).poll(context.Background())
+	if len(rec.emits) != 0 {
+		t.Fatalf("reported %+v", rec.emits)
+	}
+}
+
+// One run is one Emit of its own, without a transaction: what was measured,
+// about the test, observed when the run ended on the loop's clock.
+func TestSpeedTestReportsTheRunToTheSink(t *testing.T) {
+	db := pollerTestDB(t)
+	mustCreateDevice(t, db, &queries.Device{ID: "down", Address: "192.0.2.30", Status: "offline"})
+	if err := queries.CreateSpeedTest(db, &queries.SpeedTest{ID: "st", DeviceID: "down", URL: "http://192.0.2.1/x", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	seams := monolithSeams(db, nil, nil, NewCadence(db, nil), time.Now)
+	rec := &emitRecorder{}
+	clock := &testClock{t: at(12, 0, 0)}
+	NewSpeedTestPoller(Seams{Config: seams.Config, Dedicated: seams.Dedicated, Sink: rec}, time.Hour, clock.now).
+		poll(context.Background())
+	want := edgeproto.Observation{Kind: edgeproto.KindSpeedTestRun, Subject: "st", ObservedAt: at(12, 0, 0).UTC(),
+		Body: edgeproto.SpeedTestRun{DeviceID: "down", Error: "device is offline"}}
+	if len(rec.emits) != 1 || rec.txs[0] != nil || len(rec.emits[0]) != 1 || !reflect.DeepEqual(rec.emits[0][0], want) {
+		t.Fatalf("emits = %+v (txs %v), want one of %+v", rec.emits, rec.txs, want)
+	}
+}
+
+// The stored-login dial of a device whose row is gone says so, and dials
+// nothing.
+func TestStoredLoginDialOfAMissingDevice(t *testing.T) {
+	link, end, err := storedLoginDial{db: pollerTestDB(t)}.Dedicated(context.Background(), "ghost", time.Second)
+	if err == nil || err.Error() != "device no longer exists" || link != nil || end != nil {
+		t.Fatalf("Dedicated = %v, %v, %v", link, end != nil, err)
 	}
 }

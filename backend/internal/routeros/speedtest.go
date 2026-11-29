@@ -5,8 +5,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	ros "github.com/go-routeros/routeros/v3"
 )
 
 // SpeedResult summarizes one /tool/fetch download measurement. Mbps is nil
@@ -22,20 +20,20 @@ type SpeedResult struct {
 // output=none (payload is discarded device-side) and measures throughput from
 // the reported downloaded/duration fields.
 //
-// MUST be called on a dedicated DialOnce connection with a generous timeout: a
-// download can take 60-120s, far past the shared CommandTimeout, and would
-// otherwise hold a pooled client's mutex and force-close it under every other
-// poller.
+// run MUST be a link on a session of its own (DedicatedExec, an OnceRunner)
+// with a generous timeout: a download can take 60-120s, far past the shared
+// CommandTimeout, and would otherwise hold a pooled client's mutex and
+// force-close it under every other poller.
 // A non-empty srcAddress sources the download from that address (the device's
 // IP on a specific VLAN) — fetch's only source selector; it has no
 // interface/vrf parameter (verified on RouterOS 7.23).
-func FetchSpeedTest(client *ros.Client, url, srcAddress string, timeout time.Duration) (*SpeedResult, error) {
+func FetchSpeedTest(run Runner, url, srcAddress string) (*SpeedResult, error) {
 	args := []string{"=url=" + url, "=output=none"}
 	if srcAddress != "" {
 		args = append(args, "=src-address="+srcAddress)
 	}
 	start := time.Now()
-	reply, err := RunCommandWithTimeout(client, timeout, "/tool/fetch", args...)
+	reply, err := run.Run("/tool/fetch", args...)
 	if err != nil {
 		return nil, err
 	}

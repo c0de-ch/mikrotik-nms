@@ -1,6 +1,9 @@
 package routeros
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // DeviceExec is how a collect half reaches a device: the one choke point of
 // device I/O (design 3.5). It hands out the device's link — the Runner every
@@ -42,4 +45,17 @@ func (e PoolExec) Device(_ context.Context, deviceID string) Runner {
 		return ClientRunner{Client: client}
 	}
 	return nil
+}
+
+// DedicatedExec is DeviceExec for a read too long for the shared session (a
+// speed-test download, a traceroute): every other read of the device would
+// wait behind it there, past its own deadline.
+type DedicatedExec interface {
+	// Dedicated opens a session of its own to deviceID — dial and log in,
+	// within the dial deadlines — and returns the link on it, whose commands
+	// may each run for up to timeout, and the func that ends the session,
+	// which the caller calls once. The error says why there is no session
+	// and is fit to store as the reason the read did not run; link and end
+	// are nil then.
+	Dedicated(ctx context.Context, deviceID string, timeout time.Duration) (link Runner, end func(), err error)
 }

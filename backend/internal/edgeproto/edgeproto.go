@@ -37,7 +37,7 @@ type Kind string
 // Kinds lists every kind there is.
 func Kinds() []Kind {
 	return []Kind{KindClientSeen, KindNeighborSeen, KindUplinksSeen,
-		KindPortHostsSeen, KindBridgePresenceSeen, KindRelationsSeen, KindDeviceLoadSeen}
+		KindPortHostsSeen, KindBridgePresenceSeen, KindRelationsSeen, KindDeviceLoadSeen, KindSpeedTestRun}
 }
 
 // Observation is one thing a collect half saw.
@@ -52,7 +52,8 @@ type Observation struct {
 	// keep the timestamps they had before the split (CURRENT_TIMESTAMP where
 	// the statement sets one), so an apply function reads it only where that
 	// timestamp was the collect half's clock: the FDB dumps (KindPortHostsSeen,
-	// KindBridgePresenceSeen).
+	// KindBridgePresenceSeen) and a speed test's recorded_at
+	// (KindSpeedTestRun).
 	ObservedAt time.Time
 	// UID identifies the record so that applying it twice is harmless; ""
 	// until the edge's outbox stamps one.
@@ -122,6 +123,9 @@ type ConfigSource interface {
 	// keeps its floor helper (TopologyFloor, NetworkHealthFloor,
 	// RetentionDays) until ConfigSource answers effective values.
 	Setting(key string) string
+	// SpeedTests lists the enabled speed tests, as they stand at the call,
+	// the oldest first.
+	SpeedTests() ([]SpeedTestSpec, error)
 }
 
 // DeviceSpec is one device as a ConfigSource describes it at the call.
@@ -134,9 +138,16 @@ type DeviceSpec struct {
 	// answers is read. It is not configuration — on the edge it will come
 	// from the edge's own liveness.
 	Online bool
+	// Status is that verdict as stored ("online", "offline", or "unknown":
+	// not responding, not yet offline), for a record that has to say why the
+	// device was not read.
+	Status string
 	// Paused: an admin pause of the device's polling is in force; nothing
 	// but liveness runs.
 	Paused bool
+	// PausedUntil is when that pause ends; zero while the device is not
+	// paused.
+	PausedUntil time.Time
 	// Cadence is the interval each tier of the device's plan runs at — the
 	// class cadence, floored by the fleet setting — paused or not: a
 	// staleness rule needs the cadence the rows were written at. A tier

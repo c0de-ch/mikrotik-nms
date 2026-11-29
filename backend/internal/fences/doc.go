@@ -18,7 +18,8 @@
 // the database themselves: the resolver its dns_servers, the CPU sampler's
 // recorder a device's last uptime), and none of its files imports
 // database/sql, ingest or ws, uses a queries function that touches the
-// database, or opens a device session.
+// database, or opens a device session (a long read's own session comes from
+// routeros.DedicatedExec).
 //
 // The fences are a ratchet: what exists today is listed with its reason, a
 // new crossing fails the test, and so does a listed crossing that is gone

@@ -120,7 +120,7 @@ func DeleteSpeedTest(db *sql.DB, id string) error {
 
 // InsertSpeedSample persists a sample, filling in RecordedAt (now, if unset)
 // and ID so the same struct can be broadcast over WebSocket afterwards.
-func InsertSpeedSample(db *sql.DB, s *SpeedSample) error {
+func InsertSpeedSample(db DBTX, s *SpeedSample) error {
 	if s.RecordedAt.IsZero() {
 		s.RecordedAt = time.Now().UTC()
 	}
