@@ -2,6 +2,7 @@ package queries
 
 import (
 	"database/sql"
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -267,9 +268,14 @@ func TestUpdateDeviceLoadLeavesStatusAlone(t *testing.T) {
 	if _, err := db.Exec(`UPDATE devices SET memory_total = ? WHERE id = '1'`, total); err != nil {
 		t.Fatal(err)
 	}
-	used := int64(40 << 20)
-	if err := UpdateDeviceLoad(db, "1", 37, &used, "1d2h"); err != nil {
+	free := int64(24 << 20)
+	used := total - free
+	got, gotTotal, err := UpdateDeviceLoad(db, "1", 37, &free, "1d2h")
+	if err != nil {
 		t.Fatal(err)
+	}
+	if got == nil || *got != used || gotTotal != total {
+		t.Errorf("wrote memory %v of %d, want %d of %d", got, gotTotal, used, total)
 	}
 	d, err := GetDevice(db, "1")
 	if err != nil {
@@ -281,13 +287,33 @@ func TestUpdateDeviceLoadLeavesStatusAlone(t *testing.T) {
 	if d.Status != "unknown" || d.LastError == nil || d.LastSeen != nil || *d.MemoryTotal != total {
 		t.Errorf("a load sample must not touch status, last_seen, last_error or memory_total: %+v", d)
 	}
-	// Memory unknown (total not read yet): cpu and uptime only.
-	if err := UpdateDeviceLoad(db, "1", 12, nil, ""); err != nil {
-		t.Fatal(err)
+	// A sample without free memory or uptime: cpu only.
+	if got, _, err = UpdateDeviceLoad(db, "1", 12, nil, ""); err != nil || got != nil {
+		t.Fatalf("without free memory: wrote %v, %v", got, err)
 	}
 	d, _ = GetDevice(db, "1")
 	if *d.CPULoad != 12 || *d.MemoryUsed != used || *d.Uptime != "1d2h" {
 		t.Errorf("partial sample overwrote what it did not carry: cpu %v mem %v uptime %v", *d.CPULoad, *d.MemoryUsed, *d.Uptime)
+	}
+	// More free than the total there is: nothing in use, never below 0.
+	free = total + 4096
+	if got, _, err = UpdateDeviceLoad(db, "1", 12, &free, ""); err != nil || got == nil || *got != 0 {
+		t.Errorf("free above the total: wrote %v, %v; want 0", got, err)
+	}
+	// The total not read yet, or 0: the memory in use stays.
+	for _, none := range []any{nil, 0} {
+		if _, err := db.Exec(`UPDATE devices SET memory_total = ?, memory_used = 7 WHERE id = '1'`, none); err != nil {
+			t.Fatal(err)
+		}
+		if got, _, err = UpdateDeviceLoad(db, "1", 13, &free, ""); err != nil || got != nil {
+			t.Errorf("total %v: wrote memory %v, %v; want none", none, got, err)
+		}
+		if d, _ = GetDevice(db, "1"); *d.MemoryUsed != 7 || *d.CPULoad != 13 {
+			t.Errorf("total %v: mem %v cpu %v, want 7 kept and 13", none, *d.MemoryUsed, *d.CPULoad)
+		}
+	}
+	if _, _, err := UpdateDeviceLoad(db, "gone", 1, &free, "1s"); !errors.Is(err, sql.ErrNoRows) {
+		t.Errorf("a device that is not there: %v, want sql.ErrNoRows", err)
 	}
 }
 

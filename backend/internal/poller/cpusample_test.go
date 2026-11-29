@@ -1,14 +1,22 @@
 package poller
 
 import (
+	"bytes"
+	"context"
 	"database/sql"
+	"log"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	ros "github.com/go-routeros/routeros/v3"
+
+	"github.com/mikrotik-nms/backend/internal/config"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/devclass"
+	"github.com/mikrotik-nms/backend/internal/edgeproto"
 	"github.com/mikrotik-nms/backend/internal/routeros"
 	"github.com/mikrotik-nms/backend/internal/routeros/routerostest"
 	"github.com/mikrotik-nms/backend/internal/ws"
@@ -28,7 +36,9 @@ func cpuRunner(cpu string) *fakeRunner {
 	}}
 }
 
-// samplerHarness is a CPUSampler on a fake clock: scripted devices, a
+// samplerHarness is a CPUSampler on the monolith's seams — its device list
+// from the database with a stub cadence, its samples stored by the ingest
+// sink and told on a real hub — with scripted device links, a fake clock, a
 // settable "last command ended" and "last Tier 0 read" per device, slots on
 // the full minute and no jitter.
 type samplerHarness struct {
@@ -40,15 +50,56 @@ type samplerHarness struct {
 	hub    *ws.Hub
 	mu     sync.Mutex
 	runner map[string]*fakeRunner
+	panics map[string]bool // devices whose next command panics
+	closed []string        // devices whose session the sampler closed
 	cmdEnd map[string]time.Time
 	tier0  map[string]time.Time
 }
+
+// harnessRecorder is the harness's load recorder with the end of a device's
+// last command set by the test.
+type harnessRecorder struct {
+	*LoadRecorder
+	h *samplerHarness
+}
+
+func (r harnessRecorder) LastCommandEnd(id string) time.Time {
+	r.h.mu.Lock()
+	defer r.h.mu.Unlock()
+	return r.h.cmdEnd[id]
+}
+
+// LastTier0 makes the harness the sampler's CounterReads.
+func (h *samplerHarness) LastTier0(id string) time.Time {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.tier0[id]
+}
+
+// device is the harness's device link (routeros.DeviceExec).
+func (h *samplerHarness) device(id string) routeros.Runner {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.panics[id] {
+		delete(h.panics, id)
+		return panickingRunner{}
+	}
+	if r := h.runner[id]; r != nil {
+		return r
+	}
+	return nil
+}
+
+// panickingRunner panics on whatever it is asked.
+type panickingRunner struct{}
+
+func (panickingRunner) Run(string, ...string) (*ros.Reply, error) { panic("reply gone wrong") }
 
 func newSamplerHarness(t *testing.T, ids ...string) *samplerHarness {
 	t.Helper()
 	db := pollerTestDB(t)
 	h := &samplerHarness{
-		db: db, clock: &testClock{t: at(12, 0, 20)}, hub: ws.NewHub(),
+		db: db, clock: &testClock{t: at(12, 0, 20)}, hub: ws.NewHub(), panics: map[string]bool{},
 		runner: map[string]*fakeRunner{}, cmdEnd: map[string]time.Time{}, tier0: map[string]time.Time{},
 		cs: &stubCadence{
 			iv:     map[devclass.Tier]time.Duration{devclass.TierCPU: time.Minute, devclass.TierCPUPost: 10 * time.Minute},
@@ -64,32 +115,19 @@ func newSamplerHarness(t *testing.T, ids ...string) *samplerHarness {
 	}
 	h.load = NewLoadRecorder(db)
 	h.load.started = at(12, 0, 0)
-	s := NewCPUSampler(db, nil, h.hub, h.load, nil)
-	s.UseCadence(h.cs)
-	s.now = h.clock.now
+	seams := monolithSeams(db, nil, h.hub, h.cs, h.clock.now)
+	seams.Exec = execFunc(h.device)
+	closeSession := func(id string) {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.closed = append(h.closed, id)
+	}
+	s := NewCPUSampler(seams, harnessRecorder{LoadRecorder: h.load, h: h}, h, closeSession, h.clock.now)
 	s.spawn = func(f func()) { f() }
 	s.phase = func(string) uint64 { return 0 }
 	s.reg = NewScheduleRegistry()
 	s.postClock = newTierClock(s.reg)
 	s.postClock.phase, s.postClock.spread = noJitter, noSpread
-	s.runner = func(id string) routeros.Runner {
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		if r := h.runner[id]; r != nil {
-			return r
-		}
-		return nil
-	}
-	s.lastCommandEnd = func(id string) time.Time {
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		return h.cmdEnd[id]
-	}
-	s.tier0At = func(id string) time.Time {
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		return h.tier0[id]
-	}
 	h.s = s
 	return h
 }
@@ -97,7 +135,7 @@ func newSamplerHarness(t *testing.T, ids ...string) *samplerHarness {
 // tickAt moves the clock to ts and runs one tick.
 func (h *samplerHarness) tickAt(ts time.Time) time.Time {
 	h.clock.set(ts)
-	return h.s.tick(ts)
+	return h.s.tick(context.Background(), ts)
 }
 
 func (h *samplerHarness) calls(id string) []string {
@@ -386,12 +424,13 @@ func TestCPUSamplerOnAPooledSessionFeedsTheSelfMetrics(t *testing.T) {
 	pool.Close("sw")
 	fake.Dial(t, pool, "sw") // a reconnect
 
-	s := NewCPUSampler(db, pool, ws.NewHub(), load, nil)
+	s := NewCPUSampler(monolithSeams(db, pool, ws.NewHub(), newFleetCadence(db), time.Now), load, nil,
+		closePooledSession(pool), nil)
 	s.spawn = func(f func()) { f() }
 	s.reg = NewScheduleRegistry()
 	s.postClock = newTierClock(s.reg)
-	s.tick(start)                  // first sight
-	s.tick(start.Add(time.Minute)) // the next slot: nothing ran since, so it is quiet
+	s.tick(context.Background(), start)                  // first sight
+	s.tick(context.Background(), start.Add(time.Minute)) // the next slot: nothing ran since, so it is quiet
 
 	if got := fake.Commands(); len(got) != 1 || got[0] != "/system/resource/print" {
 		t.Fatalf("device commands = %q, want one resource print", got)
@@ -401,6 +440,9 @@ func TestCPUSamplerOnAPooledSessionFeedsTheSelfMetrics(t *testing.T) {
 	}
 	if end := load.LastCommandEnd("sw"); end.Before(start) {
 		t.Errorf("LastCommandEnd = %v, want the sample's end", end)
+	}
+	if d, err := queries.GetDevice(db, "sw"); err != nil || d.CPULoad == nil || *d.CPULoad != 33 {
+		t.Errorf("device row after the sample = %+v (%v), want cpu_load 33", d, err)
 	}
 
 	load.FlushMinutes(time.Now().UTC().Add(2*time.Minute), nil)
@@ -417,5 +459,223 @@ func TestCPUSamplerOnAPooledSessionFeedsTheSelfMetrics(t *testing.T) {
 	}
 	if cmds != 1 || reconnects != 1 || samples != 1 || cpu != 33 {
 		t.Errorf("recorded cmds %d reconnects %d samples %d cpu %d, want 1 / 1 / 1 / 33", cmds, reconnects, samples, cpu)
+	}
+}
+
+// The browsers are told of a sample only once it is stored: while the store
+// fails there is no device.health and the failure is logged (once), though
+// the recorder has the reading; the next sample that is stored is told.
+func TestCPUSampleIsToldOnlyOnceStored(t *testing.T) {
+	h := newSamplerHarness(t, "sw")
+	h.cs.iv[devclass.TierCPUPost] = 0
+	var health []any
+	defer h.hub.Listen("device.health", func(v any) { health = append(health, v) })()
+	var logged bytes.Buffer
+	orig := log.Writer()
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(orig) })
+	if _, err := h.db.Exec(`CREATE TRIGGER planted BEFORE UPDATE OF cpu_load ON devices
+		BEGIN SELECT RAISE(ABORT, 'planted'); END`); err != nil {
+		t.Fatal(err)
+	}
+
+	h.tickAt(at(12, 0, 20))
+	h.tickAt(at(12, 1, 0))
+	h.tickAt(at(12, 2, 0))
+	if n := len(h.calls("sw")); n != 2 {
+		t.Fatalf("samples = %d, want 2", n)
+	}
+	if len(health) != 0 {
+		t.Errorf("device.health of samples that were not stored: %v", health)
+	}
+	if n := strings.Count(logged.String(), "poller cpu: store load of sw: "); n != 1 || !strings.Contains(logged.String(), "planted") {
+		t.Errorf("the failed store was logged %d times, want once with its error: %q", n, logged.String())
+	}
+	if r, ok := h.load.CPUOf("sw"); !ok || r.CPU != 12 {
+		t.Errorf("the recorder has %+v (%v), want the reading", r, ok)
+	}
+
+	if _, err := h.db.Exec(`DROP TRIGGER planted`); err != nil {
+		t.Fatal(err)
+	}
+	h.tickAt(at(12, 3, 0))
+	if len(health) != 1 {
+		t.Errorf("device.health once stored = %v, want one", health)
+	}
+}
+
+// A sample read while the loop is stopping is still stored and told.
+func TestCPUSampleReadWhileStoppingIsStored(t *testing.T) {
+	h := newSamplerHarness(t, "sw")
+	h.cs.iv[devclass.TierCPUPost] = 0
+	var health []any
+	defer h.hub.Listen("device.health", func(v any) { health = append(health, v) })()
+	h.tickAt(at(12, 0, 20))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	h.clock.set(at(12, 1, 0))
+	h.s.tick(ctx, at(12, 1, 0))
+	d, err := queries.GetDevice(h.db, "sw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.CPULoad == nil || *d.CPULoad != 12 || len(health) != 1 {
+		t.Errorf("cpu_load %v, device.health %v; want the sample stored and told", d.CPULoad, health)
+	}
+}
+
+// A panic while a sample is handled — quiet-window or post-poll — closes the
+// device's session and leaves the loop going.
+func TestCPUSamplerClosesTheSessionAfterAPanic(t *testing.T) {
+	h := newSamplerHarness(t, "sw")
+	orig := log.Writer()
+	log.SetOutput(&bytes.Buffer{})
+	t.Cleanup(func() { log.SetOutput(orig) })
+	panicNext := func() {
+		h.mu.Lock()
+		h.panics["sw"] = true
+		h.mu.Unlock()
+	}
+
+	h.tickAt(at(12, 0, 20))
+	panicNext()
+	h.tickAt(at(12, 1, 0)) // the quiet-window sample panics
+	if !slices.Equal(h.closed, []string{"sw"}) {
+		t.Fatalf("sessions closed = %q, want sw's", h.closed)
+	}
+	panicNext()
+	h.setTier0("sw", at(12, 1, 10))
+	h.tickAt(at(12, 1, 13)) // the post-poll sample panics
+	if !slices.Equal(h.closed, []string{"sw", "sw"}) {
+		t.Fatalf("sessions closed = %q, want sw's twice", h.closed)
+	}
+	h.tickAt(at(12, 2, 0))
+	if got := h.calls("sw"); len(got) != 1 || got[0] != tier1Call {
+		t.Errorf("calls after the panics = %q, want the next quiet-window sample", got)
+	}
+}
+
+// countingConfig counts the device lists asked of a ConfigSource.
+type countingConfig struct {
+	edgeproto.ConfigSource
+	n int
+}
+
+func (c *countingConfig) Devices() ([]edgeproto.DeviceSpec, error) {
+	c.n++
+	return c.ConfigSource.Devices()
+}
+
+// The devices are asked of Config at most once per pollerTick, however often
+// the loop wakes, and their pause is judged then: a pause that ends is seen at
+// the next listing.
+func TestCPUSamplerAsksForTheDevicesOncePerPollerTick(t *testing.T) {
+	h := newSamplerHarness(t, "sw")
+	h.cs.iv[devclass.TierCPUPost] = 0
+	cfg := &countingConfig{ConfigSource: h.s.config}
+	h.s.config = cfg
+	h.cs.paused["sw"] = true
+
+	for s := 0; s < 30; s++ {
+		if s == 12 {
+			h.cs.paused["sw"] = false // the pause ends at 12:00:12
+		}
+		h.tickAt(at(12, 0, s))
+		if _, planned := h.s.reg.NextRuns("sw")["cpu"]; planned != (s >= 15) {
+			t.Fatalf("12:00:%02d: a next cpu run is listed: %v; want one from the 12:00:15 listing on", s, planned)
+		}
+	}
+	if cfg.n != 6 {
+		t.Errorf("30 ticks a second apart asked for the devices %d times, want 6", cfg.n)
+	}
+}
+
+// A device list that cannot be read skips the tick and forgets nothing: once
+// it is read again, the slot that is open is sampled.
+func TestCPUSamplerKeepsWhatItKnowsWhenTheListFails(t *testing.T) {
+	h := newSamplerHarness(t, "sw")
+	h.cs.iv[devclass.TierCPUPost] = 0
+	orig := log.Writer()
+	log.SetOutput(&bytes.Buffer{})
+	t.Cleanup(func() { log.SetOutput(orig) })
+	cfg := &failingConfig{ConfigSource: h.s.config}
+	h.s.config = cfg
+
+	h.tickAt(at(12, 0, 20)) // first sight
+	h.tickAt(at(12, 1, 0))
+	cfg.fail = true
+	h.tickAt(at(12, 2, 0))
+	if n := len(h.calls("sw")); n != 1 {
+		t.Fatalf("samples with a list that failed = %d, want 1", n)
+	}
+	cfg.fail = false
+	h.tickAt(at(12, 2, 5))
+	if n := len(h.calls("sw")); n != 2 {
+		t.Errorf("samples once the list is read again = %d, want the 12:02 slot sampled", n)
+	}
+}
+
+// NewManager wires the sampler: a quiet-window sample goes over the device's
+// pooled session into the manager's load recorder, onto the device row and out
+// on the manager's hub; the post-poll sample follows the port-stats
+// collector's counter read; and its session closer ends the pooled session.
+func TestTheManagerWiresTheCPUSampler(t *testing.T) {
+	db := pollerTestDB(t)
+	fake := routerostest.NewDevice(t)
+	fake.SetReply("/system/resource/print", map[string]string{"cpu-load": "21", "free-memory": "1048576", "uptime": "5m"})
+	mustCreateDevice(t, db, &queries.Device{ID: "sw", Identity: "sw", Address: fake.Host, APIPort: fake.Port})
+	if _, err := db.Exec(`UPDATE devices SET memory_total = 4194304 WHERE id = 'sw'`); err != nil {
+		t.Fatal(err)
+	}
+	pool := routeros.NewPool()
+	t.Cleanup(pool.CloseAll)
+	fake.Dial(t, pool, "sw")
+	hub := ws.NewHub()
+	var health []map[string]any
+	defer hub.Listen("device.health", func(v any) { health = append(health, v.(map[string]any)) })()
+	m := NewManager(db, pool, hub, &config.Config{Pollers: config.PollersLocal,
+		HealthInterval: 30 * time.Second, TopologyInterval: time.Minute, NetworkHealthInterval: time.Minute,
+		RetentionInterval: time.Hour})
+	clock := &testClock{t: at(12, 0, 0)}
+	m.now, m.cpu.now = clock.now, clock.now
+	m.cpu.spawn = func(f func()) { f() }
+	m.cpu.phase = func(string) uint64 { return 0 }
+	m.cpu.reg = NewScheduleRegistry()
+	m.cpu.postClock = newTierClock(m.cpu.reg)
+	m.cpu.postClock.spread = noSpread
+	tick := func(ts time.Time) {
+		clock.set(ts)
+		m.cpu.tick(context.Background(), ts)
+	}
+
+	tick(at(12, 0, 0)) // first sight
+	tick(at(12, 1, 0))
+	m.portStats.ingest("sw", []routeros.InterfaceStats{{Name: "ether1", Type: "ether"}}, at(12, 1, 10), time.Minute)
+	tick(at(12, 1, 13)) // 3 s after the counter read
+
+	if got := fake.Args(); len(got) != 2 || strings.Join(got[0], " ") != "=.proplist=cpu-load,free-memory,uptime" ||
+		strings.Join(got[1], " ") != "=.proplist=cpu-load" {
+		t.Fatalf("commands = %q %q, want the quiet-window sample, then the post-poll one", fake.Commands(), got)
+	}
+	d, err := queries.GetDevice(db, "sw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.CPULoad == nil || *d.CPULoad != 21 || d.MemoryUsed == nil || *d.MemoryUsed != 3<<20 {
+		t.Errorf("device row = cpu %v mem %v, want 21 and %d", d.CPULoad, d.MemoryUsed, 3<<20)
+	}
+	if len(health) != 1 || health[0]["memory_pct"] != 75 || health[0]["cpu_load"] != 21 {
+		t.Errorf("device.health on the manager's hub = %v, want the stored sample", health)
+	}
+	if r, ok := m.load.CPUOf("sw"); !ok || r.CPU != 21 {
+		t.Errorf("the manager's recorder has %+v (%v)", r, ok)
+	}
+
+	if pool.Get("sw") == nil {
+		t.Fatal("no pooled session to close")
+	}
+	m.cpu.closeSession("sw")
+	if pool.Get("sw") != nil {
+		t.Error("the sampler's session closer left the device's pooled session open")
 	}
 }

@@ -24,7 +24,7 @@ device_uplinks               5 rows  TopologyPoller.readUplinks (Tier 3e) → in
 devices                      5 rows  Manager.pollDevice (liveness) → queries.MarkDeviceOnline: status, last_seen, last_error
                                      Manager.refreshDeviceInfo (Tier 6) → queries.UpdateDeviceHealth: cpu_load, memory, uptime, last_seen; queries.UpdateDeviceInfo: platform, board, ros_version, firmware_version, architecture
                                      Manager.probeClass → queries.SetDeviceClass: device_class, class_probed_at, cpu_count, cpu_mhz_max
-                                     CPUSampler.sample (Tier 1) → queries.UpdateDeviceLoad: cpu_load, memory_used, uptime
+                                     CPUSampler.sample (Tier 1) → ingest.Sink.Emit → ingest.ApplyDeviceLoadSeen → queries.UpdateDeviceLoad: cpu_load, memory_used, uptime
 firmware_status              5 rows  Manager.refreshDeviceInfo (Tier 6) → FirmwareChecker.RecordDevice → queries.UpsertDeviceFirmware
 interface_relations          6 rows  HostsPoller.collectDeviceRelations (Tier 3c) → ingest.Sink.Emit → ingest.ApplyRelationsSeen → queries.ReplaceInterfaceRelations
 interface_state            109 rows  NetworkHealthPoller.monitorPorts → queries.UpsertInterfaceState (stale rows: NetworkHealthPoller.maintain → queries.DeleteStaleInterfaceStates)

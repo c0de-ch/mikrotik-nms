@@ -333,7 +333,7 @@ func TestClientDiscoveryPerClassCadenceAndPause(t *testing.T) {
 	}
 	runners := map[string]*fakeRunner{"r3": device("02:00:00:00:B0:01"), "s2": device("02:00:00:00:B0:02"), "held": device("02:00:00:00:B0:03")}
 	clock := &testClock{t: at(12, 0, 0)}
-	seams := monolithSeams(db, nil, NewCadence(db, nil), clock.now)
+	seams := monolithSeams(db, nil, nil, NewCadence(db, nil), clock.now)
 	seams.Exec = scriptedExec(runners)
 	cdp := NewClientDiscoveryPoller(seams, nil, nil, 15*time.Minute)
 	cdp.now = clock.now

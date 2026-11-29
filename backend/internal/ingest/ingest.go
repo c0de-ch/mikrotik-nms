@@ -5,14 +5,21 @@
 // same query functions, the same statements in the same order, and the same
 // timestamps — CURRENT_TIMESTAMP where a statement sets one, and
 // Observation.ObservedAt only where a poller stamped rows with its own clock
-// (the FDB dumps: ApplyPortHostsSeen, ApplyBridgePresenceSeen). One read a
-// poller made before its writes now follows the first of them: the interfaces
-// table that stands in for a missing interface list (ApplyUplinksSeen).
+// (the FDB dumps: ApplyPortHostsSeen, ApplyBridgePresenceSeen). What a poller
+// read from the database before writing is read here after the write begins:
+// the interfaces table that stands in for a missing interface list
+// (ApplyUplinksSeen), and the device's memory_total that its memory in use is
+// worked out from, which the CPU sampler took from its device list
+// (ApplyDeviceLoadSeen, in the statement that stores it).
+//
+// What the browsers are told of a write is for its apply function to say
+// (Notice) and for whoever committed the write to publish: an apply function
+// publishes nothing, and a collect half never talks to browsers.
 //
 // Sink is the monolith's edgeproto.Sink: each Emit applied in one
 // transaction, all of it or none (what that asks of a collect half is in
 // edgeproto.Sink; what it asks of an apply function — write before you read —
-// in Sink.Emit).
+// in Sink.Emit), and its notices published once that transaction committed.
 //
 // The package reaches no device and no network: of this module it imports
 // only edgeproto and database/queries, and nothing they link reaches
@@ -26,24 +33,39 @@ import (
 	"github.com/mikrotik-nms/backend/internal/edgeproto"
 )
 
-// applyFunc writes one observation of its kind within tx.
-type applyFunc func(tx queries.DBTX, o edgeproto.Observation) error
+// applyFunc writes one observation of its kind within tx and returns the
+// notices of that write, in the order they are to be published.
+type applyFunc func(tx queries.DBTX, o edgeproto.Observation) ([]Notice, error)
 
 // applyFuncs holds every kind's one apply function.
 var applyFuncs = map[edgeproto.Kind]applyFunc{
-	edgeproto.KindClientSeen:         ApplyClientSeen,
-	edgeproto.KindNeighborSeen:       ApplyNeighborSeen,
-	edgeproto.KindUplinksSeen:        ApplyUplinksSeen,
-	edgeproto.KindPortHostsSeen:      ApplyPortHostsSeen,
-	edgeproto.KindBridgePresenceSeen: ApplyBridgePresenceSeen,
-	edgeproto.KindRelationsSeen:      ApplyRelationsSeen,
+	edgeproto.KindClientSeen:         silent(ApplyClientSeen),
+	edgeproto.KindNeighborSeen:       silent(ApplyNeighborSeen),
+	edgeproto.KindUplinksSeen:        silent(ApplyUplinksSeen),
+	edgeproto.KindPortHostsSeen:      silent(ApplyPortHostsSeen),
+	edgeproto.KindBridgePresenceSeen: silent(ApplyBridgePresenceSeen),
+	edgeproto.KindRelationsSeen:      silent(ApplyRelationsSeen),
+	edgeproto.KindDeviceLoadSeen:     ApplyDeviceLoadSeen,
 }
 
-// Apply writes o within tx through its kind's apply function.
-func Apply(tx queries.DBTX, o edgeproto.Observation) error {
+// silent is an apply function whose writes tell the browsers nothing.
+func silent(apply func(queries.DBTX, edgeproto.Observation) error) applyFunc {
+	return func(tx queries.DBTX, o edgeproto.Observation) ([]Notice, error) {
+		return nil, apply(tx, o)
+	}
+}
+
+// Apply writes o within tx through its kind's apply function and returns the
+// notices of the write: whoever commits tx publishes them once it has
+// committed, and only then. A failed apply has none.
+func Apply(tx queries.DBTX, o edgeproto.Observation) ([]Notice, error) {
 	apply, ok := applyFuncs[o.Kind]
 	if !ok {
-		return fmt.Errorf("ingest: no apply function for kind %q", o.Kind)
+		return nil, fmt.Errorf("ingest: no apply function for kind %q", o.Kind)
 	}
-	return apply(tx, o)
+	notices, err := apply(tx, o)
+	if err != nil {
+		return nil, err
+	}
+	return notices, nil
 }

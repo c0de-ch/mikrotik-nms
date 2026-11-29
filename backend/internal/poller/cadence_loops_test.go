@@ -128,7 +128,7 @@ func topoTestManager(t *testing.T, db *sql.DB, devices map[string]*fakeRunner) (
 		portStats: NewPortStatsCollector(db, nil, nil),
 		now:       clock.now,
 	}
-	seams := monolithSeams(db, nil, m.cadence, m.clock)
+	seams := monolithSeams(db, nil, nil, m.cadence, m.clock)
 	seams.Exec = scriptedExec(devices)
 	m.topoReads = NewTopologyPoller(seams, m.portStats, m.clock)
 	m.topoReads.clock, m.topoReads.stagger = newTierClock(reg), 0

@@ -26,7 +26,7 @@ import (
 // and its commands counted by c, c's interface snapshot and VLAN rows, and no
 // session to close. Every read is due at the first tick.
 func hostsReadsOn(c *PortStatsCollector, exec routeros.DeviceExec, cadence CadenceSource) *HostsPoller {
-	seams := monolithSeams(c.db, nil, cadence, c.now)
+	seams := monolithSeams(c.db, nil, nil, cadence, c.now)
 	seams.Exec = exec
 	p := NewHostsPoller(hostsSeams(seams, c), c, c, nil, c.now)
 	p.clock = newTierClock(NewScheduleRegistry())

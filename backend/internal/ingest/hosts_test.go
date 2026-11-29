@@ -44,7 +44,7 @@ func relationRows(t *testing.T, db *sql.DB) []string {
 
 func emit(t *testing.T, db *sql.DB, obs ...edgeproto.Observation) {
 	t.Helper()
-	if err := NewSink(db).Emit(context.Background(), nil, obs...); err != nil {
+	if err := NewSink(db, nil).Emit(context.Background(), nil, obs...); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -161,7 +161,7 @@ func TestAHostsEmitIsStoredWholeOrNot(t *testing.T) {
 			{Interface: "ether2", Kind: "bond", Parent: "bond2"}, {Interface: "ether9", Kind: "bond", Parent: "bond2"},
 		}}),
 	} {
-		if err := NewSink(db).Emit(context.Background(), nil, o); err == nil || !strings.Contains(err.Error(), "planted") {
+		if err := NewSink(db, nil).Emit(context.Background(), nil, o); err == nil || !strings.Contains(err.Error(), "planted") {
 			t.Errorf("%s with a row that fails: Emit = %v, want its error", name, err)
 		}
 	}
@@ -198,7 +198,7 @@ func TestTheHostsApplyFunctionsWaitForAnotherWriter(t *testing.T) {
 				}
 			}
 			done := make(chan error, 1)
-			go func() { done <- NewSink(db).Emit(ctx, nil, o) }()
+			go func() { done <- NewSink(db, nil).Emit(ctx, nil, o) }()
 			select {
 			case err := <-done:
 				_, _ = writer.ExecContext(ctx, "ROLLBACK")
@@ -233,7 +233,7 @@ func TestTheHostsApplyFunctionsRefuseWhatIsNotTheirs(t *testing.T) {
 		"a stacking without a device": relationsSeen("", edgeproto.RelationsSeen{}),
 		"a stacking with no body":     {Kind: edgeproto.KindRelationsSeen, Subject: "sw"},
 	} {
-		if err := Apply(db, o); err == nil {
+		if _, err := Apply(db, o); err == nil {
 			t.Errorf("%s: applied, want an error", name)
 		}
 	}

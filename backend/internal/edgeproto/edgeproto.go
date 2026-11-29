@@ -4,9 +4,11 @@
 // apply half, internal/ingest, writes them to the database.
 //
 // In the monolith the Sink applies each Emit through ingest in one
-// transaction, with the write semantics the pollers had before the split.
-// From M2 the edge's Sink writes them to its outbox instead and central
-// applies the records it receives — the collect halves do not change.
+// transaction, with the write semantics the pollers had before the split, and
+// once it has committed publishes what the writes give browsers to know: a
+// collect half never talks to them. From M2 the edge's Sink writes them to
+// its outbox instead and central applies the records it receives — the
+// collect halves do not change.
 //
 // The package is shared by both sides, so it imports nothing but the
 // standard library and internal/devclass (internal/fences). That is why the
@@ -35,7 +37,7 @@ type Kind string
 // Kinds lists every kind there is.
 func Kinds() []Kind {
 	return []Kind{KindClientSeen, KindNeighborSeen, KindUplinksSeen,
-		KindPortHostsSeen, KindBridgePresenceSeen, KindRelationsSeen}
+		KindPortHostsSeen, KindBridgePresenceSeen, KindRelationsSeen, KindDeviceLoadSeen}
 }
 
 // Observation is one thing a collect half saw.
@@ -78,7 +80,11 @@ type Sink interface {
 	// none. With a nil tx the sink commits them itself. With a collect
 	// half's tx they are written into it, and the collect half commits or
 	// rolls back its own writes and them together; Emit never ends a tx it
-	// is given, and after an error that tx must be rolled back.
+	// is given, and after an error that tx must be rolled back. A sink that
+	// tells browsers of writes (the monolith's) does so after its own
+	// commit, and so refuses with an error, in a collect half's tx, an
+	// observation with something to tell: it cannot know when that tx
+	// commits.
 	//
 	// So an Emit is the unit that fails together, and a collect half
 	// chooses it by what may fail alone:

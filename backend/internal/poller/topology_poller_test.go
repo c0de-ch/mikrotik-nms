@@ -39,7 +39,7 @@ func topoReadsOn(t *testing.T, db *sql.DB, sink edgeproto.Sink, portStats *PortS
 	devices map[string]*fakeRunner) (*TopologyPoller, *testClock) {
 	t.Helper()
 	clock := &testClock{t: at(12, 0, 0)}
-	seams := monolithSeams(db, nil, NewCadence(db, nil), clock.now)
+	seams := monolithSeams(db, nil, nil, NewCadence(db, nil), clock.now)
 	seams.Exec = scriptedExec(devices)
 	if sink != nil {
 		seams.Sink = sink

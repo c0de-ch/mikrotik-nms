@@ -11,6 +11,7 @@ import (
 	"github.com/mikrotik-nms/backend/internal/ingest"
 	"github.com/mikrotik-nms/backend/internal/leasesource"
 	"github.com/mikrotik-nms/backend/internal/routeros"
+	"github.com/mikrotik-nms/backend/internal/ws"
 )
 
 // Seams are what a poller split into its collect half is built on (design
@@ -27,13 +28,18 @@ type Seams struct {
 
 // monolithSeams are the seams over the paths the pollers always took: the
 // device table, the settings and cadence for Config; the pooled sessions for
-// Exec; ingest, applying every Emit in one transaction, for Sink. now is the
-// loops' clock the cadence and the pause are judged at.
-func monolithSeams(db *sql.DB, pool *routeros.Pool, cadence CadenceSource, now func() time.Time) Seams {
+// Exec; ingest, applying every Emit in one transaction and then publishing on
+// hub what the writes give browsers to know (nil: nothing is published), for
+// Sink. now is the loops' clock the cadence and the pause are judged at.
+func monolithSeams(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cadence CadenceSource, now func() time.Time) Seams {
+	var publisher ingest.Publisher
+	if hub != nil {
+		publisher = hub // a nil *ws.Hub would not be a nil Publisher
+	}
 	return Seams{
 		Config: &dbConfig{db: db, cadence: cadence, now: now},
 		Exec:   routeros.PoolExec{Pool: pool},
-		Sink:   ingest.NewSink(db),
+		Sink:   ingest.NewSink(db, publisher),
 	}
 }
 
@@ -121,9 +127,9 @@ func (e countingExec) Device(ctx context.Context, deviceID string) routeros.Runn
 	return countingRunner{c: e.ports, deviceID: deviceID, inner: run}
 }
 
-// closePooledSession ends a device's pooled session, which the hosts reads do
-// after a panic in one of them; the pool keeps the dial parameters and dials
-// the device again on a later use.
+// closePooledSession ends a device's pooled session, which the hosts reads and
+// the CPU sampler do after a panic in a read of it; the pool keeps the dial
+// parameters and dials the device again on a later use.
 func closePooledSession(pool *routeros.Pool) func(deviceID string) {
 	return func(deviceID string) {
 		if pool != nil {
