@@ -28,6 +28,12 @@ type VLANStore interface {
 	StoreVLANs(deviceID string, rels []routeros.InterfaceRelation, at time.Time)
 }
 
+// sessionCloser ends one device's session. It hands no session out.
+type sessionCloser func(deviceID string)
+
+// logTimes is when each error was last logged: the log throttle.
+type logTimes map[string]time.Time
+
 // HostsPoller reads, per device, what lies behind its ports at layer 2: the
 // bridge FDB (/interface/bridge/host, Tier 3b) and the interface stacking —
 // bond members and the carriers of VLAN and PPPoE-client interfaces (Tier 3c)
@@ -53,14 +59,14 @@ type HostsPoller struct {
 	vlans  VLANStore
 	// closeSession closes a device's session after a panic while one of its
 	// reads was handled.
-	closeSession func(deviceID string)
+	closeSession sessionCloser
 
 	// clock schedules the reads per device and now is the loop's time (test
 	// seams, both). lastLog is when each device's error was last logged; only
 	// the loop's goroutine uses it.
 	clock   *tierClock
 	now     func() time.Time
-	lastLog map[string]time.Time
+	lastLog logTimes
 }
 
 // NewHostsPoller builds the hosts reads on s. ifaces serves the latest
@@ -77,7 +83,7 @@ func NewHostsPoller(s Seams, ifaces InterfaceSnapshots, vlans VLANStore, closeSe
 		config: s.Config, exec: s.Exec, sink: s.Sink, ifaces: ifaces, vlans: vlans, closeSession: closeSession,
 		clock:   newTierClock(Schedule()),
 		now:     now,
-		lastLog: make(map[string]time.Time),
+		lastLog: make(logTimes),
 	}
 }
 

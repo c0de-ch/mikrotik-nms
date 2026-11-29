@@ -84,9 +84,9 @@ var collectHalfFieldTypes = map[string]string{
 		"(DeviceSnapshot, its one method): it reads no database and sends no device anything",
 	"VLANStore": "keeps the VLAN rows of a stacking read in the port-stats collector's memory (StoreVLANs, its one " +
 		"method, which returns nothing): no database, no device",
-	"func(deviceID string)": "acts on one device and returns nothing: closes its session after a panic in a read " +
-		"(Pool.Close in the monolith) — it hands no session out",
-	"map[string]time.Time": "when each error was last logged (the log throttle)",
+	"sessionCloser": "closes one device's session after a panic in a read (Pool.Close in the monolith) and returns " +
+		"nothing — it hands no session out",
+	"logTimes": "when each error was last logged (the log throttle)",
 	// The one database read left in a collect half: the resolver reads the
 	// dns_servers table itself on an uncached lookup. It goes when the
 	// resolver takes its servers from the ConfigSource.

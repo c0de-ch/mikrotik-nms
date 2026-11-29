@@ -19,11 +19,18 @@ type InterfaceRelation struct {
 // DeviceID on each row is ignored (the deviceID argument wins); rows without
 // an interface, parent or kind are skipped, and a duplicate (interface, kind)
 // keeps the last one. The device's rows of the kinds in keep stay as they are:
-// the dump did not read them (the device refused that menu). It deletes, then
-// inserts row by row and stops at the first row it cannot store: call it in a
-// transaction, as ingest does (ingest.Sink), so that a dump replaces the rows
-// whole or not at all.
+// the dump did not read them (the device refused that menu). The rows are
+// replaced whole or not at all: in the caller's transaction (ingest.Sink), or
+// in one of its own when db is the database.
 func ReplaceInterfaceRelations(db DBTX, deviceID string, rels []InterfaceRelation, keep ...string) error {
+	return inOwnTx(db, func(db DBTX) error {
+		return replaceRelationRows(db, deviceID, rels, keep)
+	})
+}
+
+// replaceRelationRows deletes the device's rows of the kinds read and inserts
+// the dump's, stopping at the first it cannot store.
+func replaceRelationRows(db DBTX, deviceID string, rels []InterfaceRelation, keep []string) error {
 	del, args := `DELETE FROM interface_relations WHERE device_id = ?`, []any{deviceID}
 	if len(keep) > 0 {
 		del += ` AND kind NOT IN (?` + strings.Repeat(`, ?`, len(keep)-1) + `)`

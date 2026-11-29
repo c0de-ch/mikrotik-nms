@@ -23,9 +23,8 @@ type PortHost struct {
 // wins). MACs are uppercased; rows without an interface or MAC are skipped; a
 // duplicate (interface, MAC) in one dump keeps the last one. Rows the dump no
 // longer contains are left alone — readers filter on last_seen and retention
-// drops them once stale. It writes a row at a time and stops at the first it
-// cannot store: call it in a transaction, as ingest does (ingest.Sink), so
-// that a dump is stored whole or not at all.
+// drops them once stale. A dump is stored whole or not at all: in the caller's
+// transaction (ingest.Sink), or in one of its own when db is the database.
 func UpsertPortHosts(db DBTX, deviceID string, hosts []PortHost, seenAt time.Time) error {
 	type key struct{ iface, mac string }
 	idx := make(map[key]int, len(hosts))
@@ -47,6 +46,14 @@ func UpsertPortHosts(db DBTX, deviceID string, hosts []PortHost, seenAt time.Tim
 		return nil
 	}
 
+	return inOwnTx(db, func(db DBTX) error {
+		return upsertPortHostRows(db, deviceID, deduped, seenAt)
+	})
+}
+
+// upsertPortHostRows writes the rows of one dump, stopping at the first it
+// cannot store.
+func upsertPortHostRows(db DBTX, deviceID string, deduped []PortHost, seenAt time.Time) error {
 	stmt, err := db.Prepare(
 		`INSERT INTO port_hosts (device_id, interface_name, mac_address, vid, bridge, first_seen, last_seen)
 		 VALUES (?, ?, ?, ?, ?, ?, ?)
