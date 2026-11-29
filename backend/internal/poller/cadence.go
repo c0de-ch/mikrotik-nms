@@ -319,8 +319,14 @@ func (p *pauseNotices) skip(consumer string, dev queries.Device) {
 	if dev.PollingPausedUntil == nil {
 		return
 	}
-	until := dev.PollingPausedUntil.UTC()
-	key := consumer + "|" + dev.ID
+	p.skipUntil(consumer, dev.ID, nonempty(dev.Identity, dev.Address), *dev.PollingPausedUntil)
+}
+
+// skipUntil is skip for a consumer that knows the device by its spec: its
+// id, its name and when the pause ends.
+func (p *pauseNotices) skipUntil(consumer, deviceID, name string, until time.Time) {
+	until = until.UTC()
+	key := consumer + "|" + deviceID
 	p.mu.Lock()
 	if prev, ok := p.seen[key]; ok && prev.Equal(until) {
 		p.mu.Unlock()
@@ -329,7 +335,7 @@ func (p *pauseNotices) skip(consumer string, dev queries.Device) {
 	p.seen[key] = until
 	p.mu.Unlock()
 	log.Printf("poller: %s skips %s while its polling is paused (until %s)",
-		consumer, nonempty(dev.Identity, dev.Address), until.Format(time.RFC3339))
+		consumer, name, until.Format(time.RFC3339))
 }
 
 // adoptedKey marks a database whose once-dead settings were adopted.

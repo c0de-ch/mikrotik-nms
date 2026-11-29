@@ -424,7 +424,8 @@ func TestConnectivityAndSpeedTestsSkipPausedDevices(t *testing.T) {
 		}
 	}
 	NewConnectivityPoller(db, routeros.NewPool(), ws.NewHub(), time.Minute).poll(context.Background())
-	NewSpeedTestPoller(db, ws.NewHub(), time.Hour).poll(context.Background())
+	NewSpeedTestPoller(monolithSeams(db, nil, ws.NewHub(), NewCadence(db, nil), time.Now), time.Hour, nil).
+		poll(context.Background())
 
 	count := func(table, col, id string) int {
 		var n int

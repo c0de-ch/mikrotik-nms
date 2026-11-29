@@ -311,7 +311,7 @@ func (m *Manager) Start() {
 	connectivity.UseHostProber(m.hostProbe)
 	go connectivity.Run(ctx)
 
-	speedTests := NewSpeedTestPoller(m.db, m.hub, defaultSpeedTestInterval)
+	speedTests := NewSpeedTestPoller(m.seams, defaultSpeedTestInterval, m.clock)
 	go speedTests.Run(ctx)
 
 	// The hygiene audit (every 6 h per device) and the diagnose pass.

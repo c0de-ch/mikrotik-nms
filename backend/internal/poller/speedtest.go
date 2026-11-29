@@ -2,15 +2,13 @@ package poller
 
 import (
 	"context"
-	"database/sql"
 	"log"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/mikrotik-nms/backend/internal/database/queries"
+	"github.com/mikrotik-nms/backend/internal/edgeproto"
 	"github.com/mikrotik-nms/backend/internal/routeros"
-	"github.com/mikrotik-nms/backend/internal/ws"
 )
 
 // defaultSpeedTestInterval is the cycle period when the admin hasn't
@@ -27,42 +25,45 @@ const speedTestStartupDelay = 10 * time.Minute
 // connection.
 const speedTestFetchTimeout = 120 * time.Second
 
-// SpeedTestPoller runs the configured speed_tests on a schedule: a /tool/fetch
+// SpeedTestPoller runs the configured speed tests on a schedule: a /tool/fetch
 // download executed ON the RouterOS device, measured from the device's own
-// downloaded/duration progress fields, persisted as speed_samples and
-// broadcast on the "connectivity.speed" topic.
+// downloaded/duration progress fields. It is a collect half built on the
+// seams: the tests and devices come from Config, each run has a session of its
+// own through Dedicated, and its outcome is reported to Sink as one
+// KindSpeedTestRun, whose apply half stores the sample (speed_samples) and
+// then broadcasts it on connectivity.speed.
 //
 // Tests run SEQUENTIALLY (one device at a time) so parallel downloads don't
-// skew each other's results, and each uses a one-shot dedicated connection
-// (routeros.DialOnce): a download can take 60-120s, and on the pooled session
-// every other poller's command would wait behind it, past its own deadline.
+// skew each other's results, and each uses a one-shot dedicated session: a
+// download can take 60-120s, and on the pooled session every other poller's
+// command would wait behind it, past its own deadline.
 type SpeedTestPoller struct {
-	db       *sql.DB
-	hub      *ws.Hub
-	interval time.Duration
+	config    edgeproto.ConfigSource
+	dedicated routeros.DedicatedExec
+	sink      edgeproto.Sink
+	interval  time.Duration
+	now       func() time.Time
 }
 
-func NewSpeedTestPoller(db *sql.DB, hub *ws.Hub, interval time.Duration) *SpeedTestPoller {
-	return &SpeedTestPoller{db: db, hub: hub, interval: interval}
+// NewSpeedTestPoller builds the loop on s; Run starts it. interval is the
+// cycle period while speedtest_interval is unset, now the loop's clock (nil:
+// time.Now).
+func NewSpeedTestPoller(s Seams, interval time.Duration, now func() time.Time) *SpeedTestPoller {
+	if now == nil {
+		now = time.Now
+	}
+	return &SpeedTestPoller{config: s.Config, dedicated: s.Dedicated, sink: s.Sink, interval: interval, now: now}
 }
 
-// currentInterval reads the runtime-tunable speedtest_interval (seconds) from
-// app_settings, falling back to the constructed interval. Re-read each cycle
-// so a Settings change applies without a backend restart. Parsed values are
-// clamped to 300..604800 (5 minutes to a week): anything more frequent would
-// keep the WAN saturated, anything longer (or a huge pasted number) would
-// overflow into a useless or negative timer.
+// currentInterval reads the runtime-tunable speedtest_interval (seconds),
+// falling back to the constructed interval. Re-read each cycle so a Settings
+// change applies without a backend restart. Parsed values are clamped to
+// 300..604800 (5 minutes to a week): anything more frequent would keep the
+// WAN saturated, anything longer (or a huge pasted number) would overflow
+// into a useless or negative timer.
 func (sp *SpeedTestPoller) currentInterval() time.Duration {
-	if v, err := queries.GetSetting(sp.db, "speedtest_interval"); err == nil {
-		if n, e := strconv.Atoi(strings.TrimSpace(v)); e == nil {
-			if n < 300 {
-				n = 300
-			}
-			if n > 604800 {
-				n = 604800
-			}
-			return time.Duration(n) * time.Second
-		}
+	if n, err := strconv.Atoi(strings.TrimSpace(sp.config.Setting("speedtest_interval"))); err == nil {
+		return time.Duration(min(max(n, 300), 604800)) * time.Second
 	}
 	return sp.interval
 }
@@ -97,7 +98,7 @@ func (sp *SpeedTestPoller) safePoll(ctx context.Context) {
 }
 
 func (sp *SpeedTestPoller) poll(ctx context.Context) {
-	tests, err := queries.ListEnabledSpeedTests(sp.db)
+	tests, err := sp.config.SpeedTests()
 	if err != nil {
 		log.Printf("speedtest: list tests: %v", err)
 		return
@@ -116,22 +117,38 @@ func (sp *SpeedTestPoller) poll(ctx context.Context) {
 		// A scheduled download from a paused device is skipped without a
 		// sample (paused time is a gap, not an error); the API refuses a
 		// run-now with 409 meanwhile.
-		if dev, err := queries.GetDevice(sp.db, test.DeviceID); err == nil && dev.PollingPaused(time.Now()) {
-			pauseLog.skip("speed tests", *dev)
+		if dev, err := sp.device(test.DeviceID); err == nil && dev != nil && dev.Paused {
+			pauseLog.skipUntil("speed tests", dev.ID, dev.Name, dev.PausedUntil)
 			continue
 		}
 		if ran > 0 {
 			time.Sleep(2 * time.Second) // let the line settle between tests
 		}
-		sp.safeRunTest(test)
+		sp.safeRunTest(ctx, test)
 		ran++
 	}
 }
 
+// device is deviceID as Config describes it now; nil when there is no such
+// device. An error means the list could not be read.
+func (sp *SpeedTestPoller) device(deviceID string) (*edgeproto.DeviceSpec, error) {
+	devices, err := sp.config.Devices()
+	if err != nil {
+		return nil, err
+	}
+	for i := range devices {
+		if devices[i].ID == deviceID {
+			return &devices[i], nil
+		}
+	}
+	return nil, nil
+}
+
 // safeRunTest runs one test with a panic guard so a single bad test can't
-// abort the rest of the cycle. The shared run guard keeps a scheduled run from
-// overlapping an API run-now download for the same test.
-func (sp *SpeedTestPoller) safeRunTest(test queries.SpeedTest) {
+// abort the rest of the cycle, and reports what came of it. The shared run
+// guard keeps a scheduled run from overlapping an API run-now download for
+// the same test.
+func (sp *SpeedTestPoller) safeRunTest(ctx context.Context, test edgeproto.SpeedTestSpec) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("speedtest: panic running test %s: %v", test.ID, r)
@@ -142,53 +159,55 @@ func (sp *SpeedTestPoller) safeRunTest(test queries.SpeedTest) {
 		return
 	}
 	defer EndRun("speedtest:" + test.ID)
-	sample := RunSpeedTest(sp.db, test)
-	sp.persistAndPublish(sample)
-}
 
-// RunSpeedTest executes one speed test synchronously on a dedicated connection
-// and returns the resulting (unpersisted) sample. Failures — missing/offline
-// device, dial error, fetch trap/timeout/unfinished — come back as error
-// samples (mbps nil, error set) so the time series shows gaps honestly. Shared
-// by the scheduled poller and the API's run-now endpoint so both measure
-// identically.
-func RunSpeedTest(db *sql.DB, test queries.SpeedTest) *queries.SpeedSample {
-	sample := &queries.SpeedSample{TestID: test.ID, DeviceID: test.DeviceID}
-
-	dev, err := queries.GetDevice(db, test.DeviceID)
+	// Asked again, after the pause between tests: the device as it is now.
+	dev, err := sp.device(test.DeviceID)
 	if err != nil {
-		sample.Error = "device no longer exists"
-		return sample
-	}
-	if dev.Status != "online" {
-		sample.Error = "device is " + dev.Status
-		return sample
-	}
-
-	client, err := routeros.DialOnce(DialTarget(*dev), dev.Username, dev.PasswordEnc)
-	if err != nil {
-		sample.Error = err.Error()
-		return sample
-	}
-	defer client.Close()
-
-	res, err := routeros.FetchSpeedTest(client, test.URL, test.SrcAddress, speedTestFetchTimeout)
-	if err != nil {
-		sample.Error = err.Error()
-		return sample
-	}
-	sample.Mbps = res.Mbps
-	sample.Bytes = res.Bytes
-	sample.DurationMs = res.DurationMs
-	return sample
-}
-
-// persistAndPublish writes the sample to SQLite FIRST (the WS publish drops
-// for slow clients, so the DB is the source of truth), then broadcasts it.
-func (sp *SpeedTestPoller) persistAndPublish(s *queries.SpeedSample) {
-	if err := queries.InsertSpeedSample(sp.db, s); err != nil {
-		log.Printf("speedtest: insert sample for test %s: %v", s.TestID, err)
+		// Nothing is known of the device, so there is nothing to report.
+		log.Printf("speedtest: list devices for test %s: %v", test.ID, err)
 		return
 	}
-	sp.hub.Publish("connectivity.speed", s)
+	run := measureSpeed(ctx, sp.dedicated, test, dev)
+	// What was measured is stored even while the loop is stopping.
+	if err := sp.sink.Emit(context.WithoutCancel(ctx), nil, edgeproto.Observation{
+		Kind: edgeproto.KindSpeedTestRun, Subject: test.ID, ObservedAt: sp.now().UTC(), Body: run,
+	}); err != nil {
+		log.Printf("speedtest: store sample for test %s: %v", test.ID, err)
+	}
+}
+
+// measureSpeed runs test once, on a session of its own to dev, and says what
+// came of it; dev nil means there is no such device. Failures — a missing or
+// offline device, no session, a fetch trap, timeout or unfinished download —
+// come back as a run without a figure (Mbps nil, Error set), so the time
+// series shows why it has a hole. The scheduled loop and the API's run-now
+// (RunSpeedTest) measure through it alike.
+func measureSpeed(ctx context.Context, exec routeros.DedicatedExec, test edgeproto.SpeedTestSpec,
+	dev *edgeproto.DeviceSpec) edgeproto.SpeedTestRun {
+	run := edgeproto.SpeedTestRun{DeviceID: test.DeviceID}
+	if dev == nil {
+		run.Error = "device no longer exists"
+		return run
+	}
+	if !dev.Online {
+		run.Error = "device is " + dev.Status
+		return run
+	}
+
+	link, end, err := exec.Dedicated(ctx, test.DeviceID, speedTestFetchTimeout)
+	if err != nil {
+		run.Error = err.Error()
+		return run
+	}
+	defer end()
+
+	res, err := routeros.FetchSpeedTest(link, test.URL, test.SrcAddress)
+	if err != nil {
+		run.Error = err.Error()
+		return run
+	}
+	run.Mbps = res.Mbps
+	run.Bytes = res.Bytes
+	run.DurationMs = res.DurationMs
+	return run
 }

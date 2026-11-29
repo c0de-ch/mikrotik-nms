@@ -15,11 +15,11 @@ import (
 
 // The seams of the collect/apply split (design 3.5; M1 converts one poller
 // per PR): a collect half learns what to read from an edgeproto.ConfigSource,
-// reaches a device only through the routeros.DeviceExec it is given and
-// reports what it saw to an edgeproto.Sink; the apply half, internal/ingest,
-// does the writing. These fences keep the pieces apart. Like the others they
-// are ratchets: a new crossing fails, and so does a listed entry that is no
-// longer true.
+// reaches a device only through the routeros.DeviceExec (or DedicatedExec) it
+// is given and reports what it saw to an edgeproto.Sink; the apply half,
+// internal/ingest, does the writing. These fences keep the pieces apart. Like
+// the others they are ratchets: a new crossing fails, and so does a listed
+// entry that is no longer true.
 //
 // They read the source, they do not type-check it: what they see is what the
 // files say — imports, the names a file uses, the types its structs declare.
@@ -64,6 +64,7 @@ var collectHalves = []string{
 	"internal/poller/client_discovery.go",
 	"internal/poller/cpusample.go",
 	"internal/poller/hosts_poller.go",
+	"internal/poller/speedtest.go",
 	"internal/poller/topology_poller.go",
 }
 
@@ -74,6 +75,7 @@ var collectHalves = []string{
 var collectHalfFieldTypes = map[string]string{
 	"edgeproto.ConfigSource":     "the seam it learns its devices and settings from",
 	"routeros.DeviceExec":        "the seam it reaches a device through",
+	"routeros.DedicatedExec":     "the seam it reaches a device through for a read too long for the shared session",
 	"edgeproto.Sink":             "the seam it reports to",
 	"time.Duration":              "a period",
 	"time.Time":                  "a time it keeps",
@@ -124,7 +126,9 @@ var collectHalfForbidden = map[string]string{
 	"Manager":        "the manager holds the database and the pool: a collect half is built from its Seams and what the wiring hands it",
 	"PortStatsCollector": "the collector holds the database and the pool: a collect half is given what it needs of it " +
 		"(InterfaceSnapshots, VLANStore, CounterReads)",
-	"LoadRecorder": "the recorder holds the database: a collect half is given what it needs of it (SampleRecorder)",
+	"DialTarget":      "a dial target from a device row: a collect half dials through its routeros.DedicatedExec",
+	"storedLoginDial": "dials with the stored login, reading the database: a collect half is given its routeros.DedicatedExec",
+	"LoadRecorder":    "the recorder holds the database: a collect half is given what it needs of it (SampleRecorder)",
 }
 
 // sessionNames are the names of internal/routeros that open or hold a device
@@ -373,7 +377,7 @@ func TestOnlyTheMonolithWiringImportsIngest(t *testing.T) {
 
 // seamField reports whether a field of type expr (in a file with the import
 // names names) is a seam: an edgeproto.Sink or ConfigSource, a
-// routeros.DeviceExec, or package poller's Seams.
+// routeros.DeviceExec or DedicatedExec, or package poller's Seams.
 func seamField(expr ast.Expr, names map[string]string) bool {
 	switch e := expr.(type) {
 	case *ast.StarExpr:
@@ -389,7 +393,7 @@ func seamField(expr ast.Expr, names map[string]string) bool {
 		case modulePath + "internal/edgeproto":
 			return e.Sel.Name == "Sink" || e.Sel.Name == "ConfigSource"
 		case modulePath + "internal/routeros":
-			return e.Sel.Name == "DeviceExec"
+			return e.Sel.Name == "DeviceExec" || e.Sel.Name == "DedicatedExec"
 		case modulePath + "internal/poller":
 			return e.Sel.Name == "Seams"
 		}
