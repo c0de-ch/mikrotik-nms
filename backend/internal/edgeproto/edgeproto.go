@@ -39,7 +39,8 @@ func Kinds() []Kind {
 	return []Kind{KindClientSeen, KindNeighborSeen, KindUplinksSeen,
 		KindPortHostsSeen, KindBridgePresenceSeen, KindRelationsSeen, KindDeviceLoadSeen, KindSpeedTestRun,
 		KindProbePing, KindProbeSignal, KindTracerouteRun, KindDeviceInfoSeen, KindFirmwareSeen, KindLivenessChecked,
-		KindBridgesSeen, KindBridgeVLANsSeen, KindPortStatesSeen, KindLoopEvent, KindDeviceFindingSeen, KindNetworkHealthSummary}
+		KindBridgesSeen, KindBridgeVLANsSeen, KindPortStatesSeen, KindLoopEvent, KindDeviceFindingSeen, KindNetworkHealthSummary,
+		KindWifiEvent, KindWifiClientSeen, KindWifiRegistrationsSeen}
 }
 
 // Observation is one thing a collect half saw.
@@ -54,9 +55,11 @@ type Observation struct {
 	// keep the timestamps they had before the split (CURRENT_TIMESTAMP where
 	// the statement sets one), so an apply function reads it only where that
 	// timestamp was the collect half's clock: the FDB dumps (KindPortHostsSeen,
-	// KindBridgePresenceSeen), a speed test's recorded_at (KindSpeedTestRun)
-	// and a watched client's signal (KindProbeSignal: the time of the
-	// registration read).
+	// KindBridgePresenceSeen), a speed test's recorded_at (KindSpeedTestRun),
+	// a watched client's signal (KindProbeSignal: the time of the
+	// registration read) and the wifi registration read's presence mark
+	// (KindWifiRegistrationsSeen); a notice may carry it too (KindWifiEvent:
+	// the time of the tracker's tick).
 	ObservedAt time.Time
 	// UID identifies the record so that applying it twice is harmless; ""
 	// until the edge's outbox stamps one.

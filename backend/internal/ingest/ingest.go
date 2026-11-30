@@ -7,13 +7,16 @@
 // Observation.ObservedAt only where a poller stamped rows with its own clock
 // (the FDB dumps: ApplyPortHostsSeen, ApplyBridgePresenceSeen; a speed test's
 // recorded_at: ApplySpeedTestRun; a watched client's signal, stamped with its
-// registration read: ApplyProbeSignal) — a ping sample and a traceroute keep
+// registration read: ApplyProbeSignal; the wifi registration read's presence
+// mark: ApplyWifiRegistrationsSeen) — a ping sample and a traceroute keep
 // the time of their insert. What a poller
 // read from the database before writing is read here after the write begins:
 // the interfaces table that stands in for a missing interface list
-// (ApplyUplinksSeen), and the device's memory_total that its memory in use is
+// (ApplyUplinksSeen), the device's memory_total that its memory in use is
 // worked out from, which the CPU sampler took from its device list
-// (ApplyDeviceLoadSeen, in the statement that stores it).
+// (ApplyDeviceLoadSeen, in the statement that stores it), and the client
+// cache's name and address of a wireless client, which the wifi tracker read
+// once per tick (ApplyWifiEvent, in the statement that stores the row).
 //
 // What the browsers are told of a write is for its apply function to say
 // (Notice) and for whoever committed the write to publish: an apply function
@@ -42,26 +45,29 @@ type applyFunc func(tx queries.DBTX, o edgeproto.Observation) ([]Notice, error)
 
 // applyFuncs holds every kind's one apply function.
 var applyFuncs = map[edgeproto.Kind]applyFunc{
-	edgeproto.KindClientSeen:           silent(ApplyClientSeen),
-	edgeproto.KindNeighborSeen:         silent(ApplyNeighborSeen),
-	edgeproto.KindUplinksSeen:          silent(ApplyUplinksSeen),
-	edgeproto.KindPortHostsSeen:        silent(ApplyPortHostsSeen),
-	edgeproto.KindBridgePresenceSeen:   silent(ApplyBridgePresenceSeen),
-	edgeproto.KindRelationsSeen:        silent(ApplyRelationsSeen),
-	edgeproto.KindDeviceLoadSeen:       ApplyDeviceLoadSeen,
-	edgeproto.KindSpeedTestRun:         ApplySpeedTestRun,
-	edgeproto.KindProbePing:            ApplyProbePing,
-	edgeproto.KindProbeSignal:          silent(ApplyProbeSignal),
-	edgeproto.KindTracerouteRun:        ApplyTracerouteRun,
-	edgeproto.KindDeviceInfoSeen:       ApplyDeviceInfoSeen,
-	edgeproto.KindFirmwareSeen:         ApplyFirmwareSeen,
-	edgeproto.KindLivenessChecked:      ApplyLivenessChecked,
-	edgeproto.KindBridgesSeen:          silent(ApplyBridgesSeen),
-	edgeproto.KindBridgeVLANsSeen:      silent(ApplyBridgeVLANsSeen),
-	edgeproto.KindPortStatesSeen:       silent(ApplyPortStatesSeen),
-	edgeproto.KindLoopEvent:            ApplyLoopEvent,
-	edgeproto.KindDeviceFindingSeen:    silent(ApplyDeviceFindingSeen),
-	edgeproto.KindNetworkHealthSummary: ApplyNetworkHealthSummary,
+	edgeproto.KindClientSeen:            silent(ApplyClientSeen),
+	edgeproto.KindNeighborSeen:          silent(ApplyNeighborSeen),
+	edgeproto.KindUplinksSeen:           silent(ApplyUplinksSeen),
+	edgeproto.KindPortHostsSeen:         silent(ApplyPortHostsSeen),
+	edgeproto.KindBridgePresenceSeen:    silent(ApplyBridgePresenceSeen),
+	edgeproto.KindRelationsSeen:         silent(ApplyRelationsSeen),
+	edgeproto.KindDeviceLoadSeen:        ApplyDeviceLoadSeen,
+	edgeproto.KindSpeedTestRun:          ApplySpeedTestRun,
+	edgeproto.KindProbePing:             ApplyProbePing,
+	edgeproto.KindProbeSignal:           silent(ApplyProbeSignal),
+	edgeproto.KindTracerouteRun:         ApplyTracerouteRun,
+	edgeproto.KindDeviceInfoSeen:        ApplyDeviceInfoSeen,
+	edgeproto.KindFirmwareSeen:          ApplyFirmwareSeen,
+	edgeproto.KindLivenessChecked:       ApplyLivenessChecked,
+	edgeproto.KindBridgesSeen:           silent(ApplyBridgesSeen),
+	edgeproto.KindBridgeVLANsSeen:       silent(ApplyBridgeVLANsSeen),
+	edgeproto.KindPortStatesSeen:        silent(ApplyPortStatesSeen),
+	edgeproto.KindLoopEvent:             ApplyLoopEvent,
+	edgeproto.KindDeviceFindingSeen:     silent(ApplyDeviceFindingSeen),
+	edgeproto.KindNetworkHealthSummary:  ApplyNetworkHealthSummary,
+	edgeproto.KindWifiEvent:             ApplyWifiEvent,
+	edgeproto.KindWifiClientSeen:        silent(ApplyWifiClientSeen),
+	edgeproto.KindWifiRegistrationsSeen: silent(ApplyWifiRegistrationsSeen),
 }
 
 // silent is an apply function whose writes tell the browsers nothing.

@@ -255,6 +255,7 @@ type stubState struct {
 	stp     []edgeproto.BridgeKey
 	types   map[string]map[string]string
 	typeErr error
+	wifi    []edgeproto.WifiClientPosition
 }
 
 func (s stubState) PortStates() ([]edgeproto.PortState, error) { return s.ports, nil }
@@ -262,6 +263,7 @@ func (s stubState) STPBridges() ([]edgeproto.BridgeKey, error) { return s.stp, n
 func (s stubState) InterfaceTypes(id string) (map[string]string, error) {
 	return s.types[id], s.typeErr
 }
+func (s stubState) WifiClients() ([]edgeproto.WifiClientPosition, error) { return s.wifi, nil }
 
 // After a start the detectors resume from State: a port stored running and
 // now down is reported down at the first scan, a bridge stored as running
