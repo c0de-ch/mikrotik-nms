@@ -311,9 +311,7 @@ func TestLivenessEnrichesANewDeviceUnlessPaused(t *testing.T) {
 	pool := routeros.NewPool()
 	t.Cleanup(pool.CloseAll)
 	cadence := NewCadence(db, nil)
-	m := &Manager{db: db, pool: pool, hub: ws.NewHub(), cadence: cadence,
-		info: NewInfoPoller(monolithSeams(db, pool, nil, cadence, time.Now), closePooledSession(pool), nil)}
-	m.info.clock = newTierClock(NewScheduleRegistry())
+	lv := livenessOn(db, pool, cadence)
 	stored := func() queries.Device {
 		d, err := queries.GetDevice(db, "new")
 		if err != nil {
@@ -322,14 +320,14 @@ func TestLivenessEnrichesANewDeviceUnlessPaused(t *testing.T) {
 		return *d
 	}
 
-	m.pollDevice(stored())
+	lv.pass(context.Background())
 	if d := stored(); d.Status != "online" || d.Board != "" || fake.Logins() != 0 {
 		t.Fatalf("paused: status %q, board %q, logins %d; want the ping alone", d.Status, d.Board, fake.Logins())
 	}
 	if err := queries.ResumeDevicePolling(db, "new"); err != nil {
 		t.Fatal(err)
 	}
-	m.pollDevice(stored())
+	lv.pass(context.Background())
 	if d := stored(); d.Board != "CRS326" || d.ROSVersion != "7.20" || d.DeviceClass == "" {
 		t.Fatalf("not enriched: board %q, version %q, class %q", d.Board, d.ROSVersion, d.DeviceClass)
 	}

@@ -27,6 +27,7 @@ type Seams struct {
 	Config    edgeproto.ConfigSource
 	Exec      routeros.DeviceExec
 	Connect   routeros.DeviceConnect
+	Reach     routeros.DeviceReach
 	Dedicated routeros.DedicatedExec
 	Sink      edgeproto.Sink
 }
@@ -36,7 +37,7 @@ type Seams struct {
 // the connectivity loop resolved them) and cadence for Config; the
 // pooled sessions for Exec, and for Connect, dialled with the stored login
 // when the pool has none; a one-shot dial with the stored login for
-// Dedicated; ingest, applying every Emit in one transaction and then
+// Dedicated; a TCP connect to the stored address and API port for Reach; ingest, applying every Emit in one transaction and then
 // publishing on hub what the writes give browsers to know (nil: nothing is
 // published), for Sink. now is the loops' clock the cadence and the pause are
 // judged at.
@@ -49,6 +50,7 @@ func monolithSeams(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cadence Cadence
 		Config:    &dbConfig{db: db, cadence: cadence, now: now},
 		Exec:      routeros.PoolExec{Pool: pool},
 		Connect:   storedLoginConnect{db: db, pool: pool},
+		Reach:     storedAddressReach{db: db},
 		Dedicated: storedLoginDial{db: db},
 		Sink:      ingest.NewSink(db, publisher),
 	}
@@ -80,13 +82,15 @@ func (c *dbConfig) Devices() ([]edgeproto.DeviceSpec, error) {
 // and its pause as cadence judges them (CadenceSource.Interval, .Paused).
 func deviceSpec(dev queries.Device, cadence CadenceSource, now time.Time) edgeproto.DeviceSpec {
 	spec := edgeproto.DeviceSpec{
-		ID:      dev.ID,
-		Name:    nonempty(dev.Identity, dev.Address),
-		Online:  dev.Status == "online",
-		Status:  dev.Status,
-		Paused:  cadence.Paused(dev, now),
-		Class:   devclass.Class(dev.DeviceClass),
-		Cadence: make(map[devclass.Tier]time.Duration),
+		ID:     dev.ID,
+		Name:   nonempty(dev.Identity, dev.Address),
+		Online: dev.Status == "online",
+		Status: dev.Status,
+		Paused: cadence.Paused(dev, now),
+		Class:  devclass.Class(dev.DeviceClass),
+		// HasDetails as the liveness check judged it: board and version.
+		HasDetails: dev.Board != "" && dev.ROSVersion != "",
+		Cadence:    make(map[devclass.Tier]time.Duration),
 	}
 	if dev.CPUMHzMax != nil {
 		spec.CPUMHzMax = *dev.CPUMHzMax
@@ -157,6 +161,16 @@ func closePooledSession(pool *routeros.Pool) func(deviceID string) {
 	}
 }
 
+// resetPoolBackoff ends a device's reconnect backoff in the pool, which the
+// liveness check does when a device it had reported down answers again.
+func resetPoolBackoff(pool *routeros.Pool) func(deviceID string) {
+	return func(deviceID string) {
+		if pool != nil {
+			pool.ResetBackoff(deviceID)
+		}
+	}
+}
+
 // SpeedTests lists the enabled speed_tests, the oldest first.
 func (c *dbConfig) SpeedTests() ([]edgeproto.SpeedTestSpec, error) {
 	tests, err := queries.ListEnabledSpeedTests(c.db)
@@ -216,6 +230,23 @@ func (c storedLoginConnect) Connect(_ context.Context, deviceID string) (routero
 		return nil, err
 	}
 	return routeros.ClientRunner{Client: client}, nil
+}
+
+// storedAddressReach is the monolith's routeros.DeviceReach: a TCP connect
+// (routeros.Ping, through the dial policy) to the address and API port of
+// the device's row.
+type storedAddressReach struct {
+	db *sql.DB
+}
+
+// Reach connects to deviceID's API port. A device whose row is gone is the
+// error.
+func (r storedAddressReach) Reach(_ context.Context, deviceID string, timeout time.Duration) error {
+	dev, err := queries.GetDevice(r.db, deviceID)
+	if err != nil {
+		return errors.New("device no longer exists")
+	}
+	return routeros.Ping(dev.Address, dev.APIPort, timeout)
 }
 
 // applyNow applies obs as the monolith's Sink does — in one transaction,

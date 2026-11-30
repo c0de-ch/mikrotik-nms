@@ -38,7 +38,7 @@ type Kind string
 func Kinds() []Kind {
 	return []Kind{KindClientSeen, KindNeighborSeen, KindUplinksSeen,
 		KindPortHostsSeen, KindBridgePresenceSeen, KindRelationsSeen, KindDeviceLoadSeen, KindSpeedTestRun,
-		KindProbePing, KindProbeSignal, KindTracerouteRun, KindDeviceInfoSeen, KindFirmwareSeen}
+		KindProbePing, KindProbeSignal, KindTracerouteRun, KindDeviceInfoSeen, KindFirmwareSeen, KindLivenessChecked}
 }
 
 // Observation is one thing a collect half saw.
@@ -160,6 +160,10 @@ type DeviceSpec struct {
 	// saw, 0 when none did. The info pass judges a new probe against them.
 	Class     devclass.Class
 	CPUMHzMax int
+	// HasDetails: the info pass has stored the device's board and RouterOS
+	// version. A device without them is new to the NMS, and the liveness
+	// check that first reaches it starts its info pass at once.
+	HasDetails bool
 	// Cadence is the interval each tier of the device's plan runs at — the
 	// class cadence, floored by the fleet setting — paused or not: a
 	// staleness rule needs the cadence the rows were written at. A tier

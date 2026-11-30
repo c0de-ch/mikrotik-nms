@@ -486,7 +486,7 @@ func (h *callPlan) livenessTick(ctx context.Context, now time.Time) {
 	for i, d := range h.devices {
 		before[i] = d.fake.Conns()
 	}
-	h.m.pollAllDevices(ctx)
+	h.m.liveness.pass(ctx)
 	deadline := time.Now().Add(10 * time.Second)
 	for i, d := range h.devices {
 		for d.fake.Conns() == before[i] {

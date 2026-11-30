@@ -164,7 +164,7 @@ var dbTables = []dbTable{
 		name: "device_minutes",
 		writers: []string{"LoadRecorder.FlushMinutes (the port-stats collector's CoverageSink, from " +
 			"PortStatsCollector.flush) → queries.UpsertDeviceMinutes; fed by the collector's Tier 0 coverage, " +
-			"Manager.pollDevice → LoadRecorder.NoteLiveness, CPUSampler.sample / samplePost → " +
+			"LivenessPoller.check → LoadRecorder.NoteLiveness, CPUSampler.sample / samplePost → " +
 			"LoadRecorder.AddSample / AddPostSample, and the routeros observer → LoadRecorder.Command / Session"},
 		times: map[string]dbClock{"bucket": simClock},
 	},
@@ -177,7 +177,7 @@ var dbTables = []dbTable{
 	{
 		name: "devices",
 		writers: []string{
-			"Manager.pollDevice (liveness) → queries.MarkDeviceOnline: status, last_seen, last_error",
+			"LivenessPoller.check (liveness) → ingest.Sink.Emit → ingest.ApplyLivenessChecked → queries.MarkDeviceOnline: status, last_seen, last_error",
 			"InfoPoller.refresh (Tier 6) → ingest.Sink.Emit → ingest.ApplyDeviceInfoSeen → queries.SetDeviceClass: " +
 				"device_class, class_probed_at, cpu_count, cpu_mhz_max; queries.UpdateDeviceHealth: cpu_load, memory, " +
 				"uptime, last_seen; queries.UpdateDeviceInfo: platform, board, ros_version, firmware_version, architecture",
