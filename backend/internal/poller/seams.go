@@ -20,15 +20,17 @@ import (
 // Seams are what a poller split into its collect half is built on (design
 // 3.5, the M1 series converts one poller at a time): where it learns what to
 // read (Config), how it reaches a device (Exec, or Dedicated for a read too
-// long for the shared session), and where what it saw goes (Sink). Its
-// collect half holds neither the database nor the pool (internal/fences,
-// which list what it may hold). The manager builds the monolith's seams once.
+// long for the shared session), what its detectors resume from after a
+// start (State), and where what it saw goes (Sink). Its collect half holds
+// neither the database nor the pool (internal/fences, which list what it may
+// hold). The manager builds the monolith's seams once.
 type Seams struct {
 	Config    edgeproto.ConfigSource
 	Exec      routeros.DeviceExec
 	Connect   routeros.DeviceConnect
 	Reach     routeros.DeviceReach
 	Dedicated routeros.DedicatedExec
+	State     edgeproto.StateSource
 	Sink      edgeproto.Sink
 }
 
@@ -37,7 +39,9 @@ type Seams struct {
 // the connectivity loop resolved them) and cadence for Config; the
 // pooled sessions for Exec, and for Connect, dialled with the stored login
 // when the pool has none; a one-shot dial with the stored login for
-// Dedicated; a TCP connect to the stored address and API port for Reach; ingest, applying every Emit in one transaction and then
+// Dedicated; a TCP connect to the stored address and API port for Reach; the
+// stored interface states, bridges and interface types for State; ingest,
+// applying every Emit in one transaction and then
 // publishing on hub what the writes give browsers to know (nil: nothing is
 // published), for Sink. now is the loops' clock the cadence and the pause are
 // judged at.
@@ -52,6 +56,7 @@ func monolithSeams(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cadence Cadence
 		Connect:   storedLoginConnect{db: db, pool: pool},
 		Reach:     storedAddressReach{db: db},
 		Dedicated: storedLoginDial{db: db},
+		State:     storedState{db: db},
 		Sink:      ingest.NewSink(db, publisher),
 	}
 }
@@ -82,12 +87,15 @@ func (c *dbConfig) Devices() ([]edgeproto.DeviceSpec, error) {
 // and its pause as cadence judges them (CadenceSource.Interval, .Paused).
 func deviceSpec(dev queries.Device, cadence CadenceSource, now time.Time) edgeproto.DeviceSpec {
 	spec := edgeproto.DeviceSpec{
-		ID:     dev.ID,
-		Name:   nonempty(dev.Identity, dev.Address),
-		Online: dev.Status == "online",
-		Status: dev.Status,
-		Paused: cadence.Paused(dev, now),
-		Class:  devclass.Class(dev.DeviceClass),
+		ID:      dev.ID,
+		Name:    nonempty(dev.Identity, dev.Address),
+		Address: dev.Address,
+		APIPort: dev.APIPort,
+		Version: dev.ROSVersion,
+		Online:  dev.Status == "online",
+		Status:  dev.Status,
+		Paused:  cadence.Paused(dev, now),
+		Class:   devclass.Class(dev.DeviceClass),
 		// HasDetails as the liveness check judged it: board and version.
 		HasDetails: dev.Board != "" && dev.ROSVersion != "",
 		Cadence:    make(map[devclass.Tier]time.Duration),
@@ -118,6 +126,72 @@ func (c *dbConfig) Setting(key string) string {
 		return ""
 	}
 	return v
+}
+
+// LookupSetting is the stored value of key and whether there is one; false
+// also when it cannot be read.
+func (c *dbConfig) LookupSetting(key string) (string, bool) {
+	if c.db == nil {
+		return "", false
+	}
+	v, err := queries.GetSetting(c.db, key)
+	if err != nil {
+		return "", false
+	}
+	return v, true
+}
+
+// storedState is the monolith's edgeproto.StateSource: what the network-health
+// detectors resume from, read from the tables the apply half writes —
+// interface_state, bridge_status and interfaces. On the edge (M2) the collect
+// half keeps it in its own state.db (design 4.12).
+type storedState struct {
+	db *sql.DB
+}
+
+// PortStates are the interface_state rows.
+func (s storedState) PortStates() ([]edgeproto.PortState, error) {
+	rows, err := queries.ListInterfaceStates(s.db)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]edgeproto.PortState, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, edgeproto.PortState{
+			DeviceID: r.DeviceID, Interface: r.InterfaceName, Running: r.Running, Disabled: r.Disabled,
+			LastLinkUp: r.LastLinkUp, LastLinkDown: r.LastLinkDown, LoopProtectStatus: r.LoopProtectStatus,
+		})
+	}
+	return out, nil
+}
+
+// STPBridges are the bridge_status rows whose protocol is stp, rstp or mstp.
+func (s storedState) STPBridges() ([]edgeproto.BridgeKey, error) {
+	rows, err := queries.ListBridgeStatus(s.db)
+	if err != nil {
+		return nil, err
+	}
+	var out []edgeproto.BridgeKey
+	for _, b := range rows {
+		switch strings.ToLower(b.Protocol) {
+		case "stp", "rstp", "mstp":
+			out = append(out, edgeproto.BridgeKey{DeviceID: b.DeviceID, Bridge: b.BridgeName})
+		}
+	}
+	return out, nil
+}
+
+// InterfaceTypes are the device's interfaces rows: name → type.
+func (s storedState) InterfaceTypes(deviceID string) (map[string]string, error) {
+	rows, err := queries.ListInterfacesByDevice(s.db, deviceID)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(rows))
+	for _, r := range rows {
+		out[r.Name] = r.Type
+	}
+	return out, nil
 }
 
 // externalLeases is the client discovery's external lease source in the
