@@ -52,7 +52,7 @@ var ingestImporters = map[string]string{
 // collect half: they build the seams and hand them to the collect halves.
 var seamWiring = map[string]string{
 	"internal/poller/seams.go": "declares Seams and builds the monolith's (dbConfig, PoolExec — its commands counted " +
-		"for the hosts reads —, storedLoginConnect, storedLoginDial, storedAddressReach, ingest.Sink)",
+		"for the hosts reads —, storedLoginConnect, storedLoginDial, storedAddressReach, storedState, ingest.Sink)",
 	"internal/poller/manager.go": "holds the monolith's Seams and hands them to each converted poller",
 }
 
@@ -69,6 +69,9 @@ var collectHalves = []string{
 	"internal/poller/hosts_poller.go",
 	"internal/poller/info.go",
 	"internal/poller/liveness.go",
+	"internal/poller/login_watch.go",
+	"internal/poller/network_health.go",
+	"internal/poller/port_monitor.go",
 	"internal/poller/speedtest.go",
 	"internal/poller/topology_poller.go",
 }
@@ -78,12 +81,14 @@ var collectHalves = []string{
 // session. A field of any other type fails: a wrapper that holds *sql.DB or
 // the pool would carry them past every other check.
 var collectHalfFieldTypes = map[string]string{
-	"edgeproto.ConfigSource":     "the seam it learns its devices and settings from",
-	"routeros.DeviceExec":        "the seam it reaches a device through",
-	"routeros.DedicatedExec":     "the seam it reaches a device through for a read too long for the shared session",
-	"routeros.DeviceConnect":     "the seam that opens a device's shared session (the info pass)",
-	"routeros.DeviceReach":       "the seam of the liveness check's bare TCP connect (no login, no session)",
-	"edgeproto.Sink":             "the seam it reports to",
+	"edgeproto.ConfigSource": "the seam it learns its devices and settings from",
+	"routeros.DeviceExec":    "the seam it reaches a device through",
+	"routeros.DedicatedExec": "the seam it reaches a device through for a read too long for the shared session",
+	"routeros.DeviceConnect": "the seam that opens a device's shared session (the info pass)",
+	"routeros.DeviceReach":   "the seam of the liveness check's bare TCP connect (no login, no session)",
+	"edgeproto.Sink":         "the seam it reports to",
+	"edgeproto.StateSource": "the seam its detectors resume from after a start (the network-health loop: the port " +
+		"monitor's last states, the bridges known to run STP, the stored interface types)",
 	"time.Duration":              "a period",
 	"time.Time":                  "a time it keeps",
 	"func() time.Time":           "its clock (a test seam)",
@@ -130,6 +135,29 @@ var collectHalfFieldTypes = map[string]string{
 		"AddSample reads its last uptime from device_minutes through the recorder's *sql.DB. No method writes the " +
 		"database or sends a device anything",
 	"*resolver.Resolver": "reverse DNS of the clients — it still reads dns_servers through its own *sql.DB",
+	// The network-health loop and its login watch.
+	"*LogReader": "the shared per-device log read, in memory: it reads through the device link the caller hands it " +
+		"(the collect half's own, from Exec) and holds no session, no database",
+	"*LoginWatch": "the login watch: itself a collect half on the seams (its ConfigSource), reading /user/active " +
+		"through the link the caller hands it",
+	"*portMonitor": "the port monitor's per-device interface states and flap marks, in memory",
+	"map[string]int": "counts kept in memory, by key: the TCN samples, the bridges and ports of each device's latest " +
+		"visit",
+	"map[string]routeros.BridgeCaps": "which bridge print and monitor forms each device answers (learned by the " +
+		"bridge reader), in memory",
+	"map[string]string":               "the bridge read path last logged per device, in memory",
+	"map[string]map[string]time.Time": "the bridge-log fingerprints already reported per device, in memory",
+	"int":                             "a count (the events stored since the last summary)",
+	"floorFunc": "answers the network-health floor interval (the manager's floors cache over a setting): it returns " +
+		"a period, and hands out no database or session",
+	"pruneTrigger": "runs the central prune job (Scheduler.Trigger in the monolith) and returns nothing: the job " +
+		"is central's, the collect half only says when",
+	"map[netip.Addr]bool":     "the NMS's configured source addresses, parsed from the setting, in memory",
+	"map[string]outboundAddr": "the outbound address towards each device, cached in memory",
+	"map[string]loginConfirmation": "when each foreign API login was last confirmed, and with what severity, in " +
+		"memory",
+	"outboundFunc": "the address this host would use towards a device (routeros.OutboundAddress in the monolith: a " +
+		"UDP \"connect\" that sends nothing, through the dial policy); it returns an address, no session",
 }
 
 // collectHalfQueries are the names of internal/database/queries a collect
@@ -155,8 +183,12 @@ var collectHalfForbidden = map[string]string{
 	"storedAddressReach": "connects to the address of the device's row, reading the database: a collect half is " +
 		"given its routeros.DeviceReach",
 	"resetPoolBackoff": "takes the pool: a collect half is given the backoffResetter it builds",
-	"applyNow":         "applies observations through ingest itself: a collect half reports to its Sink",
-	"LoadRecorder":     "the recorder holds the database: a collect half is given what it needs of it (SampleRecorder)",
+	"storedState": "reads the stored interface states, bridges and interface types from the database: a collect " +
+		"half is given its edgeproto.StateSource",
+	"healthPrune": "the network-health prune job deletes from the database: a collect half only triggers it, " +
+		"through the pruneTrigger it is given",
+	"applyNow":     "applies observations through ingest itself: a collect half reports to its Sink",
+	"LoadRecorder": "the recorder holds the database: a collect half is given what it needs of it (SampleRecorder)",
 	"LoadPresence": "reads the client cache's sightings and the bridge-table dumps from the database: a watch's " +
 		"presence comes judged in its edgeproto.ProbeSpec",
 	"HostPingSample": "builds the API's queries.PingSample through ingest: a collect half reports an " +
@@ -425,7 +457,7 @@ func seamField(expr ast.Expr, names map[string]string) bool {
 		}
 		switch names[pkg.Name] {
 		case modulePath + "internal/edgeproto":
-			return e.Sel.Name == "Sink" || e.Sel.Name == "ConfigSource"
+			return e.Sel.Name == "Sink" || e.Sel.Name == "ConfigSource" || e.Sel.Name == "StateSource"
 		case modulePath + "internal/routeros":
 			return e.Sel.Name == "DeviceExec" || e.Sel.Name == "DedicatedExec" || e.Sel.Name == "DeviceConnect" ||
 				e.Sel.Name == "DeviceReach"

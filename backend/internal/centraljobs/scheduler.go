@@ -15,6 +15,9 @@ const (
 	JobPortRollup = "port-rollup"
 	JobRetention  = "retention"
 	JobTopology   = "topology"
+	// JobNetworkHealthPrune drops the network-health rows devices stopped
+	// reporting; the network-health loop drives it (polling instances only).
+	JobNetworkHealthPrune = "network-health-prune"
 )
 
 // ErrNotLeading is returned by Trigger while this process does not lead.

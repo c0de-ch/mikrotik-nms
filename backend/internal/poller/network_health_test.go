@@ -130,7 +130,7 @@ func TestNormalizeTCNDelta(t *testing.T) {
 }
 
 func TestBridgeTCNDelta(t *testing.T) {
-	n := NewNetworkHealthPoller(nil, nil, nil, time.Minute)
+	n := NewNetworkHealthPoller(Seams{}, time.Minute, nil)
 	t0 := time.Date(2026, 10, 16, 12, 0, 0, 0, time.UTC)
 	ports := func(a, b int) []routeros.BridgePortInfo {
 		return []routeros.BridgePortInfo{
@@ -168,7 +168,7 @@ func TestBridgeTCNDelta(t *testing.T) {
 	}
 
 	// Pruning a vanished device forgets its samples.
-	n.pruneTCState(map[string]struct{}{"other-device": {}})
+	n.pruneTCState(map[string]bool{"other-device": true})
 	if len(n.prevPortTC) != 0 || len(n.prevTCAt) != 0 {
 		t.Fatalf("prune left %d port samples, %d bridge samples", len(n.prevPortTC), len(n.prevTCAt))
 	}

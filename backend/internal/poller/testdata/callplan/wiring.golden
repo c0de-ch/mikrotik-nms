@@ -30,11 +30,12 @@ wifiTracker.UseCadence(m.cadence)
 go wifiTracker.Run(ctx)
 clientDisc := NewClientDiscoveryPoller(m.seams, m.externalLeases, resolver.New(m.db), 15*time.Minute)
 go clientDisc.Run(ctx)
-netHealth := NewNetworkHealthPoller(m.db, m.pool, m.hub, m.cfg.NetworkHealthInterval)
+netHealth := NewNetworkHealthPoller(m.seams, m.cfg.NetworkHealthInterval, m.clock)
 netHealth.UseFloor(func() time.Duration { return m.floorOf(devclass.TierBridgePorts, time.Now()) })
 netHealth.UseLogReader(logs)
 netHealth.UseInterfaceSnapshots(m.portStats)
-netHealth.UseCadence(m.cadence)
+netHealth.UseLoginWatch(NewLoginWatch(m.seams.Config, routeros.OutboundAddress))
+netHealth.UsePrune(m.triggerHealthPrune)
 go netHealth.Run(ctx)
 connectivity := NewConnectivityPoller(m.seams, defaultConnectivityInterval, closePooledSession(m.pool), m.clock)
 connectivity.UseWifiReadings(wifiTracker)
@@ -232,17 +233,7 @@ return
 
 == (*NetworkHealthPoller).Run in network_health.go
 {
-if err := n.ports.RestoreFromDB(n.db); err != nil {
-log.Printf("network health: restore port state: %v", err)
-}
-if bridges, err := queries.ListBridgeStatus(n.db); err == nil {
-for _, b := range bridges {
-switch strings.ToLower(b.Protocol) {
-case "stp", "rstp", "mstp":
-n.bridgeSTPSeen[b.DeviceID+"|"+b.BridgeName] = true
-}
-}
-}
+n.restore()
 if !sleepCtx(ctx, 20*time.Second) {
 return
 }

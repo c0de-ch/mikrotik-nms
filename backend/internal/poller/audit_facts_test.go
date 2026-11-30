@@ -1,6 +1,7 @@
 package poller
 
 import (
+	"context"
 	"net/netip"
 	"testing"
 	"time"
@@ -29,9 +30,9 @@ func TestBridgeReadStoresHWAndHorizonForTheAudit(t *testing.T) {
 		),
 		"/interface/bridge/monitor": rep(map[string]string{"bridge-id": "0x8000.02:00:00:00:00:01", "root-bridge": "yes", "port-count": "3"}),
 	}}
-	n := NewNetworkHealthPoller(db, nil, ws.NewHub(), time.Minute)
+	n := testHealth(t, db, ws.NewHub(), nil, &testClock{t: at(12, 0, 0)})
 	dev, _ := queries.GetDevice(db, "sw")
-	if !n.readBridges(*dev, run, at(12, 0, 0), 100) {
+	if !n.readBridges(context.Background(), deviceSpec(*dev, NewCadence(db, nil), at(12, 0, 0)), run, at(12, 0, 0), 100) {
 		t.Fatalf("the bridge read failed (calls: %v)", run.calls)
 	}
 	ports, err := queries.ListBridgePortStatusByDevice(db, "sw")
@@ -99,10 +100,8 @@ func TestLoginWatchSelfAddresses(t *testing.T) {
 	if err := queries.SetSetting(db, "nms_source_addresses", "198.51.100.5, 192.0.2.10, junk"); err != nil {
 		t.Fatal(err)
 	}
-	w := NewLoginWatch(db)
-	w.outboundFn = func(string, int) (addr netip.Addr, ok bool) { return netip.MustParseAddr("192.0.2.10"), true }
-	dev := &queries.Device{ID: "d", Address: "192.0.2.1", APIPort: 8728}
-	got := w.SelfAddresses(dev, at(12, 0, 0))
+	w := NewLoginWatch(&dbConfig{db: db}, func(string, int) (addr netip.Addr, ok bool) { return netip.MustParseAddr("192.0.2.10"), true })
+	got := w.SelfAddresses("192.0.2.1", 8728, at(12, 0, 0))
 	if len(got) != 2 || got[0] != netip.MustParseAddr("192.0.2.10") || got[1] != netip.MustParseAddr("198.51.100.5") {
 		t.Fatalf("self addresses = %v", got)
 	}
@@ -110,9 +109,8 @@ func TestLoginWatchSelfAddresses(t *testing.T) {
 	if err := queries.SetSetting(db, "nms_source_addresses", ""); err != nil {
 		t.Fatal(err)
 	}
-	w2 := NewLoginWatch(db)
-	w2.outboundFn = func(string, int) (netip.Addr, bool) { return netip.Addr{}, false }
-	if got := w2.SelfAddresses(dev, at(12, 0, 0)); len(got) != 0 {
+	w2 := NewLoginWatch(&dbConfig{db: db}, func(string, int) (netip.Addr, bool) { return netip.Addr{}, false })
+	if got := w2.SelfAddresses("192.0.2.1", 8728, at(12, 0, 0)); len(got) != 0 {
 		t.Fatalf("self addresses without any source = %v", got)
 	}
 }

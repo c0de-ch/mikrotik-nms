@@ -132,16 +132,30 @@ func TestNetworkHealthTickNotices(t *testing.T) {
 	}
 }
 
-// newHealthUnderTest builds the network-health loop as the tests drive it:
-// on clock, without jitter, with each device's link from runners.
-func newHealthUnderTest(t *testing.T, db *sql.DB, hub *ws.Hub, runners map[string]*fakeRunner, snaps InterfaceSnapshots, clock *testClock) *NetworkHealthPoller {
+// healthCadence is the cadence of the network-health tests: the class
+// cadences, floored by one-minute fleet intervals.
+func healthCadence(db *sql.DB) CadenceSource {
+	return NewCadence(db, &config.Config{TopologyInterval: time.Minute, NetworkHealthInterval: time.Minute})
+}
+
+// testHealth builds the network-health loop as the tests drive it: on the
+// monolith's seams over db and hub (nil: nothing is published), with each
+// device's link from runners (none: no pooled session), on clock, without
+// jitter.
+func testHealth(t *testing.T, db *sql.DB, hub *ws.Hub, runners map[string]*fakeRunner, clock *testClock) *NetworkHealthPoller {
 	t.Helper()
-	n := NewNetworkHealthPoller(db, nil, hub, time.Minute)
-	n.now = clock.now
+	s := monolithSeams(db, nil, hub, healthCadence(db), clock.now)
+	s.Exec = scriptedExec(runners)
+	n := NewNetworkHealthPoller(s, time.Minute, clock.now)
 	n.clock = newTierClock(NewScheduleRegistry())
 	n.clock.phase, n.clock.spread = noJitter, noSpread
-	n.UseCadence(NewCadence(db, &config.Config{TopologyInterval: time.Minute, NetworkHealthInterval: time.Minute}))
-	n.runner = scriptedRunners(runners)
+	return n
+}
+
+// newHealthUnderTest is testHealth fed by snaps.
+func newHealthUnderTest(t *testing.T, db *sql.DB, hub *ws.Hub, runners map[string]*fakeRunner, snaps InterfaceSnapshots, clock *testClock) *NetworkHealthPoller {
+	t.Helper()
+	n := testHealth(t, db, hub, runners, clock)
 	n.UseInterfaceSnapshots(snaps)
 	return n
 }

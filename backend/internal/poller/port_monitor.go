@@ -1,19 +1,20 @@
 package poller
 
 import (
-	"database/sql"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/mikrotik-nms/backend/internal/database/queries"
+	"github.com/mikrotik-nms/backend/internal/edgeproto"
 	"github.com/mikrotik-nms/backend/internal/routeros"
 )
 
 // PortMonitorSettings holds the runtime-tunable knobs for port-state monitoring.
-// Values are read from the app_settings table on each poll cycle so the
+// Values are read from the app settings (ConfigSource) on each poll cycle so the
 // operator can adjust thresholds without restarting the backend.
 type PortMonitorSettings struct {
 	Enabled       bool
@@ -31,13 +32,15 @@ var portMonitorDefaults = PortMonitorSettings{
 	FlapWindow:    5 * time.Minute,
 }
 
-func loadPortMonitorSettings(db *sql.DB) PortMonitorSettings {
+func loadPortMonitorSettings(config edgeproto.ConfigSource) PortMonitorSettings {
 	s := portMonitorDefaults
 
-	if v, err := queries.GetSetting(db, "port_monitor_enabled"); err == nil {
+	if v, ok := config.LookupSetting("port_monitor_enabled"); ok {
 		s.Enabled = v == "true" || v == "1"
 	}
-	if v, err := queries.GetSetting(db, "port_monitor_filter"); err == nil {
+	// An empty filter is a value of its own (every interface): it is told
+	// apart from no row.
+	if v, ok := config.LookupSetting("port_monitor_filter"); ok {
 		v = strings.TrimSpace(v)
 		if v == "" || v == "all" {
 			s.TypeFilter = nil
@@ -52,15 +55,11 @@ func loadPortMonitorSettings(db *sql.DB) PortMonitorSettings {
 			s.TypeFilter = out
 		}
 	}
-	if v, err := queries.GetSetting(db, "port_flap_threshold"); err == nil {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			s.FlapThreshold = n
-		}
+	if n, err := strconv.Atoi(config.Setting("port_flap_threshold")); err == nil && n > 0 {
+		s.FlapThreshold = n
 	}
-	if v, err := queries.GetSetting(db, "port_flap_window_seconds"); err == nil {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			s.FlapWindow = time.Duration(n) * time.Second
-		}
+	if n, err := strconv.Atoi(config.Setting("port_flap_window_seconds")); err == nil && n > 0 {
+		s.FlapWindow = time.Duration(n) * time.Second
 	}
 	return s
 }
@@ -180,7 +179,7 @@ type portEvent struct {
 
 // processInterface compares the current snapshot row against the previous
 // observation and returns events to emit. It also updates the in-memory
-// state and returns the up-to-date interface_state row for persistence. now
+// state and returns the up-to-date interface state to report. now
 // is the observation time — the snapshot's read time — so processing the
 // same snapshot twice changes nothing.
 //
@@ -192,7 +191,7 @@ func (m *portMonitor) processInterface(
 	iface routeros.InterfaceSnapshot,
 	settings PortMonitorSettings,
 	now time.Time,
-) (events []portEvent, state *queries.InterfaceState) {
+) (events []portEvent, state edgeproto.PortStateRow) {
 	dev, ok := m.prev[devID]
 	if !ok {
 		dev = make(map[string]*portState)
@@ -279,11 +278,9 @@ func (m *portMonitor) processInterface(
 	prev.lastDown = iface.LastLinkDown
 	prev.loopProtectStatus = loopProtect
 
-	state = &queries.InterfaceState{
-		ID:                devID + ":" + iface.Name,
-		DeviceID:          devID,
-		InterfaceName:     iface.Name,
-		InterfaceType:     iface.Type,
+	state = edgeproto.PortStateRow{
+		Interface:         iface.Name,
+		Type:              iface.Type,
 		Running:           iface.Running,
 		Disabled:          iface.Disabled,
 		Slave:             iface.Slave,
@@ -317,23 +314,20 @@ func isInLoop(status string) bool {
 	return false
 }
 
-// RestoreFromDB seeds the in-memory state from interface_state rows. Called
-// once on startup so the first poll after a restart doesn't blanket-suppress
-// every transition (the first-run guard treats any device with no in-memory
-// state as brand-new). Without this, ports that were already disabled at
-// boot remain invisible in the events feed until they transition again.
-func (m *portMonitor) RestoreFromDB(db *sql.DB) error {
-	rows, err := queries.ListInterfaceStates(db)
-	if err != nil {
-		return err
-	}
-	for _, r := range rows {
+// Restore seeds the in-memory state from the port monitor's last stored
+// states (StateSource.PortStates). Called once on startup so the first poll
+// after a restart doesn't blanket-suppress every transition (the first-run
+// guard treats any device with no in-memory state as brand-new). Without
+// this, ports that were already disabled at boot remain invisible in the
+// events feed until they transition again.
+func (m *portMonitor) Restore(states []edgeproto.PortState) {
+	for _, r := range states {
 		dev, ok := m.prev[r.DeviceID]
 		if !ok {
 			dev = make(map[string]*portState)
 			m.prev[r.DeviceID] = dev
 		}
-		dev[r.InterfaceName] = &portState{
+		dev[r.Interface] = &portState{
 			running:           r.Running,
 			disabled:          r.Disabled,
 			lastUp:            r.LastLinkUp,
@@ -341,7 +335,34 @@ func (m *portMonitor) RestoreFromDB(db *sql.DB) error {
 			loopProtectStatus: r.LoopProtectStatus,
 		}
 	}
-	return nil
+}
+
+// save copies devID's state and returns what puts the copy back: the scan's
+// Emit failed, and the next scan is judged against what was stored.
+func (m *portMonitor) save(devID string) (restore func()) {
+	prev, hadPrev := m.prev[devID]
+	var saved map[string]*portState
+	if hadPrev {
+		saved = make(map[string]*portState, len(prev))
+		for name, st := range prev {
+			c := *st
+			c.flaps = slices.Clone(st.flaps)
+			saved[name] = &c
+		}
+	}
+	first, hadFirst := m.firstRun[devID]
+	return func() {
+		if hadPrev {
+			m.prev[devID] = saved
+		} else {
+			delete(m.prev, devID)
+		}
+		if hadFirst {
+			m.firstRun[devID] = first
+		} else {
+			delete(m.firstRun, devID)
+		}
+	}
 }
 
 // markDeviceProcessed flips the firstRun guard off for this device so that
@@ -362,11 +383,7 @@ func (m *portMonitor) rememberFirstRun(devID string) {
 // so the maps don't grow unboundedly as devices are added and removed over
 // the lifetime of the backend. Called once per poll cycle with the current
 // set of device IDs.
-func (m *portMonitor) pruneDevices(active map[string]struct{}) {
-	for id := range m.prev {
-		if _, ok := active[id]; !ok {
-			delete(m.prev, id)
-			delete(m.firstRun, id)
-		}
-	}
+func (m *portMonitor) pruneDevices(active map[string]bool) {
+	maps.DeleteFunc(m.prev, func(id string, _ map[string]*portState) bool { return !active[id] })
+	maps.DeleteFunc(m.firstRun, func(id string, _ bool) bool { return !active[id] })
 }

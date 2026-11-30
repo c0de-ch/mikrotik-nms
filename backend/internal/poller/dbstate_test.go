@@ -107,20 +107,23 @@ type dbSummary struct {
 var dbTables = []dbTable{
 	{
 		name: "bridge_port_status",
-		writers: []string{"NetworkHealthPoller.readBridges → queries.UpsertBridgePortStatus " +
-			"(stale rows: NetworkHealthPoller.maintain → queries.DeleteStaleBridgeRows)"},
+		writers: []string{"NetworkHealthPoller.readBridges (Tier 2a–2c) → ingest.Sink.Emit → ingest.ApplyBridgesSeen → " +
+			"queries.UpsertBridgePortStatus (stale rows: healthPrune.run, triggered by NetworkHealthPoller.maintain → " +
+			"queries.DeleteStaleBridgeRows)"},
 		times: map[string]dbClock{"last_polled": sqliteNow},
 	},
 	{
 		name: "bridge_status",
-		writers: []string{"NetworkHealthPoller.readBridges → queries.UpsertBridgeStatus " +
-			"(stale rows: NetworkHealthPoller.maintain → queries.DeleteStaleBridgeRows)"},
+		writers: []string{"NetworkHealthPoller.readBridges (Tier 2a–2c) → ingest.Sink.Emit → ingest.ApplyBridgesSeen → " +
+			"queries.UpsertBridgeStatus (stale rows: healthPrune.run, triggered by NetworkHealthPoller.maintain → " +
+			"queries.DeleteStaleBridgeRows)"},
 		times: map[string]dbClock{"last_polled": sqliteNow},
 	},
 	{
 		name: "bridge_vlans",
-		writers: []string{"NetworkHealthPoller.readVLANs → queries.UpsertBridgeVLAN " +
-			"(stale rows: NetworkHealthPoller.maintain → queries.DeleteStaleBridgeVLANs)"},
+		writers: []string{"NetworkHealthPoller.readVLANs (Tier 3a) → ingest.Sink.Emit → ingest.ApplyBridgeVLANsSeen → " +
+			"queries.UpsertBridgeVLAN (stale rows: healthPrune.run, triggered by NetworkHealthPoller.maintain → " +
+			"queries.DeleteStaleBridgeVLANs)"},
 		times: map[string]dbClock{"last_polled": sqliteNow},
 	},
 	{
@@ -200,8 +203,9 @@ var dbTables = []dbTable{
 	},
 	{
 		name: "interface_state",
-		writers: []string{"NetworkHealthPoller.monitorPorts → queries.UpsertInterfaceState " +
-			"(stale rows: NetworkHealthPoller.maintain → queries.DeleteStaleInterfaceStates)"},
+		writers: []string{"NetworkHealthPoller.monitorPorts → ingest.Sink.Emit → ingest.ApplyPortStatesSeen → " +
+			"queries.UpsertInterfaceState (stale rows: healthPrune.run, triggered by NetworkHealthPoller.maintain → " +
+			"queries.DeleteStaleInterfaceStates)"},
 		times: map[string]dbClock{"last_polled": sqliteNow},
 	},
 	{
