@@ -12,7 +12,7 @@ import (
 	"strings"
 
 	"github.com/mikrotik-nms/backend/internal/devclass"
-	"github.com/mikrotik-nms/backend/internal/firmware"
+	"github.com/mikrotik-nms/backend/internal/rosversion"
 	"github.com/mikrotik-nms/backend/internal/topology"
 )
 
@@ -187,12 +187,12 @@ func GraphingAdvice(days1m, days1h int) string {
 // "improved system stability when disabling traffic flow on a busy system")
 // are deliberately treated as not fixed: the careful text costs a
 // pre-release nothing, the short one could cost it a reboot.
-var fixedSince = firmware.Version{Nums: []int{7, 25}, Pre: 2} // 7.25 (release)
+var fixedSince = rosversion.Version{Nums: []int{7, 25}, Pre: 2} // 7.25 (release)
 
 // DisableIsSafe reports whether a RouterOS version has that fix. known is
 // false when the version cannot be parsed; it is then treated as not fixed.
 func DisableIsSafe(rosVersion string) (fixed, known bool) {
-	v, ok := firmware.ParseVersion(rosVersion)
+	v, ok := rosversion.ParseVersion(rosVersion)
 	if !ok {
 		return false, false
 	}

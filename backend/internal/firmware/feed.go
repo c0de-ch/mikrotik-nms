@@ -1,3 +1,7 @@
+// Package firmware reads MikroTik's public release feed (one small text file
+// per update channel, NEWESTa7.<channel>) so RouterOS update availability is
+// known without asking the devices; the comparison with what a device has
+// installed is internal/rosversion's.
 package firmware
 
 import (
@@ -9,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/mikrotik-nms/backend/internal/rosversion"
 )
 
 // DefaultBaseURL is MikroTik's public upgrade server; the RouterOS v7 feed
@@ -95,7 +101,7 @@ func ParseNewest(body string) (string, time.Time, error) {
 	if len(fields) > 2 {
 		return "", time.Time{}, errors.New("unexpected response format")
 	}
-	if _, ok := ParseVersion(fields[0]); !ok {
+	if _, ok := rosversion.ParseVersion(fields[0]); !ok {
 		return "", time.Time{}, fmt.Errorf("not a RouterOS version: %.32q", fields[0])
 	}
 	var built time.Time
