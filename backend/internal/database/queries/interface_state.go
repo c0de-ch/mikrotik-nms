@@ -21,7 +21,7 @@ type InterfaceState struct {
 	LastPolled        time.Time `json:"last_polled"`
 }
 
-func UpsertInterfaceState(db *sql.DB, s *InterfaceState) error {
+func UpsertInterfaceState(db DBTX, s *InterfaceState) error {
 	running := 0
 	if s.Running {
 		running = 1

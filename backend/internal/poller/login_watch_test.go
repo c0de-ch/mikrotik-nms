@@ -1,6 +1,7 @@
 package poller
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"net/netip"
@@ -40,10 +41,19 @@ func findingsByKind(t *testing.T, db *sql.DB) map[string]queries.DeviceFinding {
 	return out
 }
 
+// process runs w over entries and stores the findings as the network-health
+// loop's Emit does.
+func process(t *testing.T, db *sql.DB, w *LoginWatch, dev *queries.Device, run routeros.Runner, entries []routeros.LogEntry, now time.Time) {
+	t.Helper()
+	findings, _ := w.Process(deviceSpec(*dev, NewCadence(db, nil), now), run, entries, now)
+	if err := applyNow(db, nil, findings...); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestLoginWatchRecordsForeignAPILogins(t *testing.T) {
 	db, dev := loginTestDB(t)
-	w := NewLoginWatch(db)
-	w.outboundFn = func(string, int) (netip.Addr, bool) { return netip.MustParseAddr("192.0.2.1"), true }
+	w := NewLoginWatch(&dbConfig{db: db}, func(string, int) (netip.Addr, bool) { return netip.MustParseAddr("192.0.2.1"), true })
 	now := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
 
 	active := rep(map[string]string{"name": "other", "address": "192.0.2.50", "via": "api", "when": "jan/01 09:59:00"})
@@ -55,7 +65,7 @@ func TestLoginWatchRecordsForeignAPILogins(t *testing.T) {
 		{ID: "*4", Time: "09:59:20", Topics: "system,error,critical", Message: "login failure for user admin from 192.0.2.70 via ssh"},
 	}
 
-	w.Process(dev, f, entries, now)
+	process(t, db, w, dev, f, entries, now)
 	got := findingsByKind(t, db)
 	par, ok := got[FindingParallelAPIPoller]
 	if !ok || par.Severity != "warn" || par.Detail != "user other from 192.0.2.50 via api" || par.Count != 1 {
@@ -71,7 +81,7 @@ func TestLoginWatchRecordsForeignAPILogins(t *testing.T) {
 	// The same poller logging in again within the hour bumps the count
 	// without another /user/active read.
 	again := []routeros.LogEntry{{ID: "*5", Time: "10:00:30", Topics: "system,info,account", Message: "user other logged in from 192.0.2.50 via api"}}
-	w.Process(dev, f, again, now.Add(time.Minute))
+	process(t, db, w, dev, f, again, now.Add(time.Minute))
 	// It keeps the severity of its confirmation: a poller confirmed as a
 	// live session does not drop back to info at its next login.
 	if par := findingsByKind(t, db)[FindingParallelAPIPoller]; par.Count != 2 || par.Severity != "warn" || f.countCalls("/user/active/print") != 1 {
@@ -80,7 +90,7 @@ func TestLoginWatchRecordsForeignAPILogins(t *testing.T) {
 
 	// An hour later it is confirmed again; the session is gone → info.
 	f.byCmd["/user/active/print"] = rep()
-	w.Process(dev, f, again, now.Add(2*time.Hour))
+	process(t, db, w, dev, f, again, now.Add(2*time.Hour))
 	if par := findingsByKind(t, db)[FindingParallelAPIPoller]; par.Severity != "info" || par.Count != 3 || f.countCalls("/user/active/print") != 2 {
 		t.Fatalf("reconfirm: %+v active reads=%d", par, f.countCalls("/user/active/print"))
 	}
@@ -91,8 +101,7 @@ func TestLoginWatchSelfAddressesFromSetting(t *testing.T) {
 	if err := queries.SetSetting(db, "nms_source_addresses", "198.51.100.7, 2001:db8::7"); err != nil {
 		t.Fatal(err)
 	}
-	w := NewLoginWatch(db)
-	w.outboundFn = func(string, int) (netip.Addr, bool) { return netip.Addr{}, false } // no route knowledge
+	w := NewLoginWatch(&dbConfig{db: db}, func(string, int) (netip.Addr, bool) { return netip.Addr{}, false }) // no route knowledge
 	f := &fakeRunner{byCmd: map[string]fakeReply{"/user/active/print": rep()}}
 	now := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
 	entries := []routeros.LogEntry{
@@ -100,7 +109,7 @@ func TestLoginWatchSelfAddressesFromSetting(t *testing.T) {
 		{ID: "*2", Time: "09:59:01", Topics: "system,info,account", Message: "user nms logged in from 2001:db8::7 via api"},
 		{ID: "*3", Time: "09:59:02", Topics: "system,info,account", Message: "user nms logged in from 2001:db8::8 via api"},
 	}
-	w.Process(dev, f, entries, now)
+	process(t, db, w, dev, f, entries, now)
 	got := findingsByKind(t, db)
 	if par, ok := got[FindingParallelAPIPoller]; !ok || par.Detail != "user nms from 2001:db8::8 via api" || len(got) != 1 {
 		t.Fatalf("findings = %+v", got)
@@ -119,17 +128,18 @@ func TestLoginWatchAfterDeviceReboot(t *testing.T) {
 		old = append(old, logRow(fmt.Sprintf("*%X", i), "10:00:00", "system,info,account", "user other logged in from 192.0.2.50 via api"))
 	}
 	run.byCmd["/log/print"] = rep(old...)
-	n := NewNetworkHealthPoller(db, nil, ws.NewHub(), time.Minute)
-	n.logins.outboundFn = func(string, int) (netip.Addr, bool) { return netip.MustParseAddr("192.0.2.1"), true }
 	t0 := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	n := testHealth(t, db, ws.NewHub(), nil, &testClock{t: t0})
+	n.UseLoginWatch(NewLoginWatch(n.config, func(string, int) (netip.Addr, bool) { return netip.MustParseAddr("192.0.2.1"), true }))
+	spec := deviceSpec(*dev, NewCadence(db, nil), t0)
 
-	n.readLogs(*dev, run, t0, 2*time.Minute)
+	n.readLogs(context.Background(), spec, run, t0, 2*time.Minute)
 	if got := findingsByKind(t, db); len(got) != 0 {
 		t.Fatalf("findings from the buffer found at startup: %+v", got)
 	}
 	run.byCmd["/log/print"] = rep(logRow("*1", "12:03:00", "system,info", "router rebooted"),
 		logRow("*2", "12:03:30", "system,info,account", "user other logged in from 192.0.2.50 via api"))
-	n.readLogs(*dev, run, t0.Add(4*time.Minute), 2*time.Minute)
+	n.readLogs(context.Background(), spec, run, t0.Add(4*time.Minute), 2*time.Minute)
 	if par, ok := findingsByKind(t, db)[FindingParallelAPIPoller]; !ok || par.Severity != "warn" {
 		t.Fatalf("login after the reboot: finding %+v (%v), want a warn", par, ok)
 	}

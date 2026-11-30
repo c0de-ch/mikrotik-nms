@@ -260,8 +260,13 @@ func NewAuditor(db *sql.DB, pool *routeros.Pool, load *LoadRecorder, portStats *
 		}
 		return caps.Get(id)
 	}
-	watch := NewLoginWatch(db)
-	a.self = watch.SelfAddresses
+	// The addresses the NMS's sessions come from, as the login watch knows
+	// them: the nms_source_addresses setting (a ConfigSource that reads only
+	// the settings) and the outbound address towards the device.
+	watch := NewLoginWatch(&dbConfig{db: db}, routeros.OutboundAddress)
+	a.self = func(dev *queries.Device, now time.Time) []netip.Addr {
+		return watch.SelfAddresses(dev.Address, dev.APIPort, now)
+	}
 	a.spread = func(id string) time.Duration {
 		return time.Duration(devclass.Phase(id)%uint64(auditStartupSpread/time.Second)) * time.Second
 	}

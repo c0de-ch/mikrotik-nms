@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mikrotik-nms/backend/internal/config"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/devclass"
 	"github.com/mikrotik-nms/backend/internal/routeros"
@@ -68,13 +67,8 @@ func TestNetworkHealthPerClassCadenceAndPause(t *testing.T) {
 	db := pollerTestDB(t)
 	classFleet(t, db, map[string]devclass.Class{"r3": devclass.C3, "s1": devclass.C1, "held": devclass.C3}, "held")
 	runners := map[string]*fakeRunner{"r3": bridgeDevice(), "s1": bridgeDevice(), "held": bridgeDevice()}
-	n := NewNetworkHealthPoller(db, nil, ws.NewHub(), time.Minute)
 	clock := &testClock{t: at(12, 0, 0)}
-	n.now = clock.now
-	n.clock = newTierClock(NewScheduleRegistry())
-	n.clock.phase, n.clock.spread = noJitter, noSpread
-	n.UseCadence(NewCadence(db, &config.Config{TopologyInterval: time.Minute, NetworkHealthInterval: time.Minute}))
-	n.runner = scriptedRunners(runners)
+	n := testHealth(t, db, ws.NewHub(), runners, clock)
 	reads := func(id string) [3]int {
 		r := runners[id]
 		return [3]int{r.countCalls("/interface/bridge/print"), r.countCalls("/interface/bridge/vlan/print"), r.countCalls("/log/print")}
@@ -139,10 +133,10 @@ func TestNetworkHealthPrunesPerDeviceAndNeverPaused(t *testing.T) {
 	age("bridge_vlans", 40*time.Minute)    // C3 5 min → the floor; C1 15 min → 45 min
 	age("interface_state", 31*time.Minute) // every 60 s → the floor
 
-	n := NewNetworkHealthPoller(db, nil, ws.NewHub(), time.Minute)
-	n.UseCadence(NewCadence(db, &config.Config{TopologyInterval: time.Minute, NetworkHealthInterval: time.Minute}))
-	devices, _ := queries.ListDevices(db)
-	n.maintain(devices, now)
+	prune := newHealthPrune(db, healthCadence(db), func(time.Time) time.Duration { return time.Minute })
+	if err := prune.run(context.Background(), now); err != nil {
+		t.Fatal(err)
+	}
 
 	left := func(table string) map[string]bool {
 		rows, err := db.Query(`SELECT device_id FROM ` + table)
@@ -191,12 +185,15 @@ func TestNetworkHealthKeepsRowsAfterAPause(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	n := NewNetworkHealthPoller(db, nil, ws.NewHub(), time.Minute)
 	clock := &testClock{t: start}
-	n.now = clock.now
-	n.clock = newTierClock(NewScheduleRegistry())
-	n.UseCadence(NewCadence(db, &config.Config{TopologyInterval: time.Minute, NetworkHealthInterval: time.Minute}))
-	n.runner = func(string) routeros.Runner { return nil } // no pooled connection
+	n := testHealth(t, db, ws.NewHub(), nil, clock) // no pooled connection
+	// The loop triggers the central prune once per floor interval.
+	prune := newHealthPrune(db, healthCadence(db), func(time.Time) time.Duration { return time.Minute })
+	n.UsePrune(func(now time.Time) {
+		if err := prune.run(context.Background(), now); err != nil {
+			t.Error(err)
+		}
+	})
 	count := func() int {
 		total := 0
 		for _, tb := range []string{"bridge_status", "bridge_vlans", "interface_state"} {

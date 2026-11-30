@@ -1,6 +1,6 @@
 # DB state after the fleet's hour: table interface_state, 109 rows.
 #
-# Written by: NetworkHealthPoller.monitorPorts → queries.UpsertInterfaceState (stale rows: NetworkHealthPoller.maintain → queries.DeleteStaleInterfaceStates)
+# Written by: NetworkHealthPoller.monitorPorts → ingest.Sink.Emit → ingest.ApplyPortStatesSeen → queries.UpsertInterfaceState (stale rows: healthPrune.run, triggered by NetworkHealthPoller.maintain → queries.DeleteStaleInterfaceStates)
 # The hour:   the call-plan fleet of 5 fake devices (callplan_harness_test.go), every scheduled loop,
 #             one simulated hour and a minute from 2026-01-05 12:00 UTC; the devices' counters, CPU,
 #             memory and uptime move with the clock (callplan_motion_test.go)

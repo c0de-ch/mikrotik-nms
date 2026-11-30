@@ -377,12 +377,14 @@ func (h *callPlan) wire() {
 	clients := NewClientDiscoveryPoller(m.seams, m.externalLeases, nil, 15*time.Minute)
 	clients.now, clients.clock.phase = now, noJitter
 
-	health := NewNetworkHealthPoller(h.db, h.pool, hub, cfg.NetworkHealthInterval)
+	// Built on the manager's seams, on its clock, now.
+	health := NewNetworkHealthPoller(m.seams, cfg.NetworkHealthInterval, m.clock)
 	health.UseFloor(func() time.Duration { return m.floorOf(devclass.TierBridgePorts, now()) })
 	health.UseLogReader(logs)
 	health.UseInterfaceSnapshots(m.portStats)
-	health.UseCadence(m.cadence)
-	health.now, health.clock.phase = now, noJitter
+	health.UseLoginWatch(NewLoginWatch(m.seams.Config, routeros.OutboundAddress))
+	health.UsePrune(m.triggerHealthPrune)
+	health.clock.phase = noJitter
 
 	connectivity := NewConnectivityPoller(m.seams, defaultConnectivityInterval, closePooledSession(h.pool), m.clock)
 	connectivity.UseWifiReadings(wifi)
@@ -391,9 +393,7 @@ func (h *callPlan) wire() {
 	// What the Run methods do before their first wake-up.
 	m.portStats.startupRollup()
 	wifi.restoreState()
-	if err := health.ports.RestoreFromDB(h.db); err != nil {
-		h.t.Fatalf("call plan: restore port state: %v", err)
-	}
+	health.restore()
 
 	// Each loop's Run, as (start delay, one wake-up, the sleep after it). On
 	// a tie the loops wake in the order Start launches them.

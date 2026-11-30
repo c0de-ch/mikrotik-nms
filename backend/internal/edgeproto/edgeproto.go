@@ -38,7 +38,8 @@ type Kind string
 func Kinds() []Kind {
 	return []Kind{KindClientSeen, KindNeighborSeen, KindUplinksSeen,
 		KindPortHostsSeen, KindBridgePresenceSeen, KindRelationsSeen, KindDeviceLoadSeen, KindSpeedTestRun,
-		KindProbePing, KindProbeSignal, KindTracerouteRun, KindDeviceInfoSeen, KindFirmwareSeen, KindLivenessChecked}
+		KindProbePing, KindProbeSignal, KindTracerouteRun, KindDeviceInfoSeen, KindFirmwareSeen, KindLivenessChecked,
+		KindBridgesSeen, KindBridgeVLANsSeen, KindPortStatesSeen, KindLoopEvent, KindDeviceFindingSeen, KindNetworkHealthSummary}
 }
 
 // Observation is one thing a collect half saw.
@@ -125,6 +126,11 @@ type ConfigSource interface {
 	// keeps its floor helper (TopologyFloor, NetworkHealthFloor,
 	// RetentionDays) until ConfigSource answers effective values.
 	Setting(key string) string
+	// LookupSetting is Setting with whether the setting is stored at all:
+	// for a setting whose empty value means something of its own
+	// (port_monitor_filter: every interface), which "" from Setting cannot
+	// tell apart from no row. ok is false also when it cannot be read.
+	LookupSetting(key string) (value string, ok bool)
 	// SpeedTests lists the enabled speed tests, as they stand at the call,
 	// the oldest first.
 	SpeedTests() ([]SpeedTestSpec, error)
@@ -144,6 +150,14 @@ type DeviceSpec struct {
 	// answers is read. It is not configuration — on the edge it will come
 	// from the edge's own liveness.
 	Online bool
+	// Address and APIPort are where the device's API is reached: the login
+	// watch tells the NMS's own sessions by the address this host would use
+	// towards it.
+	Address string
+	APIPort int
+	// Version is the RouterOS version the info pass stored, "" before it
+	// read the device: the bridge read picks its print forms by it.
+	Version string
 	// Status is that verdict as stored ("online", "offline", or "unknown":
 	// not responding, not yet offline), for a record that has to say why the
 	// device was not read.

@@ -40,7 +40,7 @@ func TestProcessInterface_FirstRunSuppresses(t *testing.T) {
 	if len(events) != 0 {
 		t.Fatalf("first-run should suppress events, got %d", len(events))
 	}
-	if state == nil || state.InterfaceName != "ether1" {
+	if state.Interface != "ether1" {
 		t.Fatalf("expected state for ether1, got %+v", state)
 	}
 	m.markDeviceProcessed("dev-1")
@@ -316,7 +316,7 @@ func TestPruneDevices_RemovesStale(t *testing.T) {
 	}
 
 	// dev-2 is no longer in the active set.
-	m.pruneDevices(map[string]struct{}{"dev-1": {}})
+	m.pruneDevices(map[string]bool{"dev-1": true})
 
 	if _, ok := m.prev["dev-2"]; ok {
 		t.Errorf("pruneDevices should have removed dev-2 from prev")

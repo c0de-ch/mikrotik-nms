@@ -20,14 +20,18 @@ const (
 
 // wireCentralJobs builds the scheduler of the jobs that need no device or UDP
 // I/O (internal/centraljobs) and registers them: the hourly port and
-// device-hour rollup, retention and the topology pass. Start runs it on every
-// instance. With polling on, the loops whose reads a job follows drive it —
-// the port-stats flush the rollup, the topology loop the topology pass — so
+// device-hour rollup, retention, the topology pass and — on an instance that
+// polls — the network-health prune. Start runs it on every instance. With
+// polling on, the loops whose reads a job follows drive it — the port-stats
+// flush the rollup, the topology loop the topology pass — so
 // each runs exactly where it ran before it moved, and the counters loop
 // waits for the rollup's catch-up before its first cycle, as it did when the
 // catch-up was its own; with polling off the scheduler runs both on its own
 // clock, the topology pass no more often than the topology loop's tick would.
-// Retention is on the scheduler's clock either way.
+// Retention is on the scheduler's clock either way. The network-health prune
+// is driven by the network-health loop, and only exists where it runs: it
+// takes a row as gone when its device's reads stopped refreshing it, and with
+// polling off nothing refreshes any.
 func (m *Manager) wireCentralJobs() {
 	driven := m.cfg.PollersEnabled()
 
@@ -63,7 +67,29 @@ func (m *Manager) wireCentralJobs() {
 		Driven: driven,
 	})
 
+	if driven {
+		m.healthPrune = newHealthPrune(m.db, m.cadence, m.healthFloor)
+		m.jobs.Add(centraljobs.Job{
+			Name:   centraljobs.JobNetworkHealthPrune,
+			Run:    m.healthPrune.run,
+			Driven: true,
+		})
+	}
+
 	useRollup(m.portStats, m.jobs, m.rollup)
+}
+
+// healthFloor is the network-health floor interval at now, as the
+// network-health loop judges it: the floors' answer, else the configured
+// interval (60 s without one).
+func (m *Manager) healthFloor(now time.Time) time.Duration {
+	if d := m.floorOf(devclass.TierBridgePorts, now); d > 0 {
+		return d
+	}
+	if m.cfg.NetworkHealthInterval > 0 {
+		return m.cfg.NetworkHealthInterval
+	}
+	return 60 * time.Second
 }
 
 // useRollup hands c the rollup job of jobs: the catch-up its Run waits for,

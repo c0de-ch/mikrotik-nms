@@ -1,6 +1,6 @@
 # DB state after the fleet's hour: table bridge_status, 5 rows.
 #
-# Written by: NetworkHealthPoller.readBridges → queries.UpsertBridgeStatus (stale rows: NetworkHealthPoller.maintain → queries.DeleteStaleBridgeRows)
+# Written by: NetworkHealthPoller.readBridges (Tier 2a–2c) → ingest.Sink.Emit → ingest.ApplyBridgesSeen → queries.UpsertBridgeStatus (stale rows: healthPrune.run, triggered by NetworkHealthPoller.maintain → queries.DeleteStaleBridgeRows)
 # The hour:   the call-plan fleet of 5 fake devices (callplan_harness_test.go), every scheduled loop,
 #             one simulated hour and a minute from 2026-01-05 12:00 UTC; the devices' counters, CPU,
 #             memory and uptime move with the clock (callplan_motion_test.go)

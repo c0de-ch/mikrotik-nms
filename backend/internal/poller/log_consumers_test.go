@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mikrotik-nms/backend/internal/config"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/devclass"
 	"github.com/mikrotik-nms/backend/internal/routeros"
@@ -37,13 +36,8 @@ func TestBridgeLoopsRecordedAfterQuietPeriods(t *testing.T) {
 			run := bridgeDevice()
 			g := &growingLog{f: run}
 			g.add("12:00:00", "system,info", "router started")
-			n := NewNetworkHealthPoller(db, nil, ws.NewHub(), time.Minute)
 			clock := &testClock{t: at(12, 0, 0)}
-			n.now = clock.now
-			n.clock = newTierClock(NewScheduleRegistry())
-			n.clock.phase = noJitter
-			n.UseCadence(NewCadence(db, &config.Config{TopologyInterval: time.Minute, NetworkHealthInterval: time.Minute}))
-			n.runner = scriptedRunners(map[string]*fakeRunner{"sw": run})
+			n := testHealth(t, db, ws.NewHub(), map[string]*fakeRunner{"sw": run}, clock)
 			inject := map[time.Time]string{
 				at(12, 7, 30): "bridge: loop detected on ether5",
 				at(12, 50, 0): "bridge: loop detected on ether7",

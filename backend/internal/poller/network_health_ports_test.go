@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/mikrotik-nms/backend/internal/database/queries"
+	"github.com/mikrotik-nms/backend/internal/edgeproto"
 	"github.com/mikrotik-nms/backend/internal/routeros"
 	"github.com/mikrotik-nms/backend/internal/ws"
 )
@@ -33,10 +34,10 @@ func TestNetworkHealthPortMonitorReadsSnapshot(t *testing.T) {
 	mustCreateDevice(t, db, &queries.Device{ID: "cold", Identity: "cold", Address: "192.0.2.11"})
 	mustCreateDevice(t, db, &queries.Device{ID: "off", Identity: "off", Address: "192.0.2.12", Status: "offline"})
 
-	n := NewNetworkHealthPoller(db, routeros.NewPool(), ws.NewHub(), time.Minute)
 	t0 := time.Now().UTC().Truncate(time.Second)
 	clock := &testClock{t: t0}
-	n.now = clock.now
+	// No device has a pooled connection.
+	n := testHealth(t, db, ws.NewHub(), nil, clock)
 	src := &fakeSnapshots{
 		rows:  map[string][]routeros.InterfaceSnapshot{"sw": {linkRow("ether1", true, 10), linkRow("ether2", false, 0)}},
 		at:    t0,
@@ -89,8 +90,9 @@ func TestNetworkHealthPortMonitorReadsSnapshot(t *testing.T) {
 
 	// Without a snapshot source the port monitor does not run (it never
 	// falls back to a device print).
-	quiet := NewNetworkHealthPoller(db, routeros.NewPool(), ws.NewHub(), time.Minute)
-	if events, ports := quiet.monitorPorts(queries.Device{ID: "sw"}, portMonitorDefaults); events != 0 || ports != 0 {
-		t.Errorf("monitorPorts without a source = %d events, %d ports", events, ports)
+	quiet := testHealth(t, db, ws.NewHub(), nil, clock)
+	quiet.monitorPorts(context.Background(), edgeproto.DeviceSpec{ID: "sw"}, portMonitorDefaults)
+	if quiet.newEvents != 0 || quiet.portCounts["sw"] != 0 {
+		t.Errorf("monitorPorts without a source = %d events, %d ports", quiet.newEvents, quiet.portCounts["sw"])
 	}
 }

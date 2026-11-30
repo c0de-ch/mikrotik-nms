@@ -91,6 +91,9 @@ type Manager struct {
 	jobs      *centraljobs.Scheduler
 	rollup    *centraljobs.PortRollup
 	lastGraph [2]int
+	// healthPrune is the network-health prune job, registered only with
+	// polling on (wireCentralJobs).
+	healthPrune *healthPrune
 	// tickDevices is the device list of the topology tick that is
 	// triggering the topology pass, which judges the gateway attachment on
 	// it as it did when it ran inline at the end of the tick. Set and read
@@ -294,13 +297,17 @@ func (m *Manager) Start() {
 	clientDisc := NewClientDiscoveryPoller(m.seams, m.externalLeases, resolver.New(m.db), 15*time.Minute)
 	go clientDisc.Run(ctx)
 
-	netHealth := NewNetworkHealthPoller(m.db, m.pool, m.hub, m.cfg.NetworkHealthInterval)
-	// Both loops ask on every wake-up and per device: the floors' own
-	// cache answers (one settings read per floorTTL).
+	// Built on the seams. It asks for its floor on every wake-up and per
+	// device: the floors' own cache answers (one settings read per
+	// floorTTL). Its login watch tells the NMS's own sessions by the address
+	// this host reaches each device from, and once per floor it has the
+	// central job prune the rows devices stopped reporting.
+	netHealth := NewNetworkHealthPoller(m.seams, m.cfg.NetworkHealthInterval, m.clock)
 	netHealth.UseFloor(func() time.Duration { return m.floorOf(devclass.TierBridgePorts, time.Now()) })
 	netHealth.UseLogReader(logs)
 	netHealth.UseInterfaceSnapshots(m.portStats)
-	netHealth.UseCadence(m.cadence)
+	netHealth.UseLoginWatch(NewLoginWatch(m.seams.Config, routeros.OutboundAddress))
+	netHealth.UsePrune(m.triggerHealthPrune)
 	go netHealth.Run(ctx)
 
 	// Built on the seams: the targets come from Config already resolved.
@@ -335,6 +342,12 @@ func (m *Manager) Stop() {
 		m.cancel()
 	}
 	log.Println("poller: stopped")
+}
+
+// triggerHealthPrune runs the network-health prune job at now, on the
+// caller's goroutine (the network-health loop's, once per floor interval).
+func (m *Manager) triggerHealthPrune(now time.Time) {
+	_ = m.jobs.Trigger(centraljobs.JobNetworkHealthPrune, now)
 }
 
 // defaultInfoInterval is how often the full device info (cpu/memory/uptime,

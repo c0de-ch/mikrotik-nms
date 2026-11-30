@@ -9,9 +9,9 @@
 
 ## Written in the hour: one golden file each
 
-bridge_port_status          99 rows  NetworkHealthPoller.readBridges → queries.UpsertBridgePortStatus (stale rows: NetworkHealthPoller.maintain → queries.DeleteStaleBridgeRows)
-bridge_status                5 rows  NetworkHealthPoller.readBridges → queries.UpsertBridgeStatus (stale rows: NetworkHealthPoller.maintain → queries.DeleteStaleBridgeRows)
-bridge_vlans                13 rows  NetworkHealthPoller.readVLANs → queries.UpsertBridgeVLAN (stale rows: NetworkHealthPoller.maintain → queries.DeleteStaleBridgeVLANs)
+bridge_port_status          99 rows  NetworkHealthPoller.readBridges (Tier 2a–2c) → ingest.Sink.Emit → ingest.ApplyBridgesSeen → queries.UpsertBridgePortStatus (stale rows: healthPrune.run, triggered by NetworkHealthPoller.maintain → queries.DeleteStaleBridgeRows)
+bridge_status                5 rows  NetworkHealthPoller.readBridges (Tier 2a–2c) → ingest.Sink.Emit → ingest.ApplyBridgesSeen → queries.UpsertBridgeStatus (stale rows: healthPrune.run, triggered by NetworkHealthPoller.maintain → queries.DeleteStaleBridgeRows)
+bridge_vlans                13 rows  NetworkHealthPoller.readVLANs (Tier 3a) → ingest.Sink.Emit → ingest.ApplyBridgeVLANsSeen → queries.UpsertBridgeVLAN (stale rows: healthPrune.run, triggered by NetworkHealthPoller.maintain → queries.DeleteStaleBridgeVLANs)
 client_history              43 rows  ClientDiscoveryPoller.store → ingest.Sink.Emit → ingest.ApplyClientSeen → queries.InsertClientHistory
 client_signal_samples      122 rows  ConnectivityPoller.collectSignals → ingest.Sink.Emit → ingest.ApplyProbeSignal → queries.InsertClientSignalSample
 device_audit                 5 rows  Auditor.storeSnapshot → queries.InsertDeviceAudit
@@ -26,7 +26,7 @@ devices                      5 rows  LivenessPoller.check (liveness) → ingest.
                                      CPUSampler.sample (Tier 1) → ingest.Sink.Emit → ingest.ApplyDeviceLoadSeen → queries.UpdateDeviceLoad: cpu_load, memory_used, uptime
 firmware_status              5 rows  InfoPoller.refresh (Tier 6) → ingest.Sink.Emit → ingest.ApplyFirmwareSeen → queries.UpsertDeviceFirmware
 interface_relations          6 rows  HostsPoller.collectDeviceRelations (Tier 3c) → ingest.Sink.Emit → ingest.ApplyRelationsSeen → queries.ReplaceInterfaceRelations
-interface_state            109 rows  NetworkHealthPoller.monitorPorts → queries.UpsertInterfaceState (stale rows: NetworkHealthPoller.maintain → queries.DeleteStaleInterfaceStates)
+interface_state            109 rows  NetworkHealthPoller.monitorPorts → ingest.Sink.Emit → ingest.ApplyPortStatesSeen → queries.UpsertInterfaceState (stale rows: healthPrune.run, triggered by NetworkHealthPoller.maintain → queries.DeleteStaleInterfaceStates)
 interfaces                 113 rows  PortStatsCollector.syncInventory (Tier 0) → queries.SyncInterfaces
 links                        4 rows  Manager.topologyPass (triggered by Manager.pollTopology) → topology.Builder.Build → queries.UpsertLink (MarkStaleLinksDown, DeleteOldLinks)
 mac_lookup                   9 rows  ClientDiscoveryPoller.store → ingest.Sink.Emit → ingest.ApplyClientSeen → queries.UpsertMACLookup
