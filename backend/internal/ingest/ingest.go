@@ -53,6 +53,8 @@ var applyFuncs = map[edgeproto.Kind]applyFunc{
 	edgeproto.KindProbePing:          ApplyProbePing,
 	edgeproto.KindProbeSignal:        silent(ApplyProbeSignal),
 	edgeproto.KindTracerouteRun:      ApplyTracerouteRun,
+	edgeproto.KindDeviceInfoSeen:     ApplyDeviceInfoSeen,
+	edgeproto.KindFirmwareSeen:       ApplyFirmwareSeen,
 }
 
 // silent is an apply function whose writes tell the browsers nothing.

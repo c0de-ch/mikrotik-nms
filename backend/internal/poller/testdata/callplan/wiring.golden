@@ -10,7 +10,7 @@ return
 routeros.SetObserver(m.load)
 go m.cpu.Run(ctx)
 go m.healthLoop(ctx)
-go m.infoLoop(ctx)
+go m.info.Run(ctx)
 go m.topologyLoop(ctx)
 go m.firmwareLoop(ctx)
 trafficMgr := NewTrafficManager(m.db, m.pool, m.hub)
@@ -133,13 +133,13 @@ m.pollAllDevices(ctx)
 }
 }
 
-== (*Manager).infoLoop in manager.go
+== (*InfoPoller).Run in info.go
 {
-if !sleepCtx(ctx, 8*time.Second) {
+if !sleepCtx(ctx, infoStartupDelay) {
 return
 }
 for {
-m.refreshDueInfo(ctx, m.clock())
+p.tick(ctx, p.now())
 if !sleepCtx(ctx, pollerTick) {
 return
 }

@@ -23,7 +23,7 @@ type FirmwareStatus struct {
 // stored ones, so a failed read never blanks them) together with the newest
 // version of its channel and whether that is an update. LatestVersion nil =
 // the channel's newest is not known yet. last_checked is the device read.
-func UpsertDeviceFirmware(db *sql.DB, f *FirmwareStatus) error {
+func UpsertDeviceFirmware(db DBTX, f *FirmwareStatus) error {
 	_, err := db.Exec(
 		`INSERT INTO firmware_status (id, device_id, channel, installed_version, latest_version,
 		    update_available, routerboard_current, routerboard_upgrade, last_checked, updated_at)
@@ -82,8 +82,22 @@ func UpsertFirmwareRelease(db *sql.DB, r FirmwareRelease) error {
 	return err
 }
 
+// FirmwareNewestByChannel is the stored release feed as the availability
+// rule takes it (rosversion.Newest): channel → newest version.
+func FirmwareNewestByChannel(db DBTX) (map[string]string, error) {
+	rels, err := ListFirmwareReleases(db)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(rels))
+	for _, r := range rels {
+		out[r.Channel] = r.Version
+	}
+	return out, nil
+}
+
 // ListFirmwareReleases returns every channel fetched so far.
-func ListFirmwareReleases(db *sql.DB) ([]FirmwareRelease, error) {
+func ListFirmwareReleases(db DBTX) ([]FirmwareRelease, error) {
 	rows, err := db.Query(`SELECT channel, version, build_time, fetched_at FROM firmware_releases ORDER BY channel`)
 	if err != nil {
 		return nil, err
@@ -134,7 +148,7 @@ func ListFirmwareStatus(db *sql.DB) ([]FirmwareStatus, error) {
 	return statuses, rows.Err()
 }
 
-func GetFirmwareStatusByDevice(db *sql.DB, deviceID string) (*FirmwareStatus, error) {
+func GetFirmwareStatusByDevice(db DBTX, deviceID string) (*FirmwareStatus, error) {
 	f := &FirmwareStatus{}
 	err := db.QueryRow(
 		`SELECT id, device_id, channel, installed_version, latest_version,

@@ -1,8 +1,9 @@
-// Package firmware computes RouterOS update availability without asking the
-// devices: it reads MikroTik's public release feed (one small text file per
-// update channel, NEWESTa7.<channel>) and compares the newest version of a
-// device's channel with the version the device reports installed.
-package firmware
+// Package rosversion parses and compares RouterOS versions, and holds the one
+// rule of firmware availability: the newest version of a device's update
+// channel against the version the device reports installed. Pure — no I/O —
+// so the apply half (internal/ingest) can judge a firmware read without
+// linking the release feed's HTTP client (internal/firmware).
+package rosversion
 
 import (
 	"regexp"
@@ -102,4 +103,21 @@ func UpdateAvailable(installed, newest string) bool {
 		return false
 	}
 	return b.Compare(a) > 0
+}
+
+// Newest is the availability rule for a device on channel with installed
+// as its installed version, against releases (channel → newest version, the
+// stored release feed): the channel's newest version, nil while it is
+// unknown, and whether it is an update. The feed is RouterOS 7's
+// (NEWESTa7.*): a v6 device on "stable" is not offered 7.x as an update —
+// that is a major upgrade its job would not perform ("already up to date").
+func Newest(releases map[string]string, channel, installed string) (latest *string, available bool) {
+	v, ok := releases[channel]
+	if !ok || v == "" {
+		return nil, false
+	}
+	if iv, ok := ParseVersion(installed); !ok || len(iv.Nums) == 0 || iv.Nums[0] != 7 {
+		return nil, false
+	}
+	return &v, UpdateAvailable(installed, v)
 }

@@ -3,6 +3,7 @@ package poller
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"testing"
 	"time"
 
@@ -377,14 +378,15 @@ func TestInfoRefreshScheduleAndPause(t *testing.T) {
 	classFleet(t, db, map[string]devclass.Class{"c3": devclass.C3, "new": "", "held": devclass.C3}, "held")
 	mustCreateDevice(t, db, &queries.Device{ID: "off", Identity: "off", Address: "198.51.100.9", Status: "offline"})
 	clock := &testClock{t: at(12, 0, 0)}
-	m := &Manager{db: db, cadence: NewCadence(db, nil), inventory: newTierClock(NewScheduleRegistry()), classes: newClassGate(), now: clock.now}
-	m.inventory.phase = noJitter
+	seams := monolithSeams(db, nil, nil, NewCadence(db, nil), clock.now)
 	refreshed := map[string]int{}
-	m.infoRefresh = func(dev queries.Device) {
-		refreshed[dev.ID]++
-		end := m.clock()
-		m.inventory.ran(dev.ID, devclass.TierInventory, runInterval(m.cadence, dev, devclass.TierInventory, end), end)
-	}
+	seams.Connect = connectFunc(func(deviceID string) (routeros.Runner, error) {
+		refreshed[deviceID]++
+		return nil, errors.New("not in this test")
+	})
+	info := NewInfoPoller(seams, nil, clock.now)
+	info.clock = newTierClock(NewScheduleRegistry())
+	info.clock.phase = noJitter
 	for _, st := range []struct {
 		at                 time.Duration
 		c3, newDev, offDev int
@@ -395,7 +397,7 @@ func TestInfoRefreshScheduleAndPause(t *testing.T) {
 		{time.Hour, 2, 3, 2},
 	} {
 		clock.set(at(12, 0, 0).Add(st.at))
-		m.refreshDueInfo(context.Background(), clock.now())
+		info.tick(context.Background(), clock.now())
 		if refreshed["c3"] != st.c3 || refreshed["new"] != st.newDev || refreshed["off"] != st.offDev {
 			t.Errorf("+%v: refreshes %v, want c3 %d, new %d, off %d", st.at, refreshed, st.c3, st.newDev, st.offDev)
 		}

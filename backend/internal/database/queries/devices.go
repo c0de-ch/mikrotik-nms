@@ -197,7 +197,7 @@ func ListDevices(db *sql.DB) ([]Device, error) {
 // SetDeviceClass caches the class a /system/resource probe derived, with the
 // facts behind it. cpu_mhz_max only ever grows: cpu-frequency is the current
 // (possibly scaled-down) frequency, and the class wants the nominal one.
-func SetDeviceClass(db *sql.DB, id string, class devclass.Class, facts devclass.ResourceFacts, probedAt time.Time) error {
+func SetDeviceClass(db DBTX, id string, class devclass.Class, facts devclass.ResourceFacts, probedAt time.Time) error {
 	var cpuCount, mhz any
 	if facts.CPUCount > 0 {
 		cpuCount = facts.CPUCount
@@ -306,7 +306,7 @@ func UpdateDeviceAddressIfUnchanged(db *sql.DB, id, oldAddr, newAddr string) (bo
 	return n == 1, nil
 }
 
-func UpdateDeviceHealth(db *sql.DB, id string, status string, cpuLoad *int, memUsed, memTotal *int64, uptime *string, lastError *string) error {
+func UpdateDeviceHealth(db DBTX, id string, status string, cpuLoad *int, memUsed, memTotal *int64, uptime *string, lastError *string) error {
 	_, err := db.Exec(
 		`UPDATE devices SET status=?, cpu_load=?, memory_used=?, memory_total=?, uptime=?,
 		        last_seen=CURRENT_TIMESTAMP, last_error=?, updated_at=CURRENT_TIMESTAMP
@@ -344,7 +344,7 @@ func MarkDeviceUnreachable(db *sql.DB, id, status string, lastError *string) err
 	return err
 }
 
-func UpdateDeviceInfo(db *sql.DB, id, platform, board, rosVersion, fwVersion, arch string) error {
+func UpdateDeviceInfo(db DBTX, id, platform, board, rosVersion, fwVersion, arch string) error {
 	_, err := db.Exec(
 		`UPDATE devices SET platform=?, board=?, ros_version=?, firmware_version=?, architecture=?,
 		        updated_at=CURRENT_TIMESTAMP

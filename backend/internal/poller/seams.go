@@ -26,6 +26,7 @@ import (
 type Seams struct {
 	Config    edgeproto.ConfigSource
 	Exec      routeros.DeviceExec
+	Connect   routeros.DeviceConnect
 	Dedicated routeros.DedicatedExec
 	Sink      edgeproto.Sink
 }
@@ -33,7 +34,8 @@ type Seams struct {
 // monolithSeams are the seams over the paths the pollers always took: the
 // device table, the settings, the speed tests, the ping targets (resolved as
 // the connectivity loop resolved them) and cadence for Config; the
-// pooled sessions for Exec; a one-shot dial with the stored login for
+// pooled sessions for Exec, and for Connect, dialled with the stored login
+// when the pool has none; a one-shot dial with the stored login for
 // Dedicated; ingest, applying every Emit in one transaction and then
 // publishing on hub what the writes give browsers to know (nil: nothing is
 // published), for Sink. now is the loops' clock the cadence and the pause are
@@ -46,6 +48,7 @@ func monolithSeams(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cadence Cadence
 	return Seams{
 		Config:    &dbConfig{db: db, cadence: cadence, now: now},
 		Exec:      routeros.PoolExec{Pool: pool},
+		Connect:   storedLoginConnect{db: db, pool: pool},
 		Dedicated: storedLoginDial{db: db},
 		Sink:      ingest.NewSink(db, publisher),
 	}
@@ -82,7 +85,11 @@ func deviceSpec(dev queries.Device, cadence CadenceSource, now time.Time) edgepr
 		Online:  dev.Status == "online",
 		Status:  dev.Status,
 		Paused:  cadence.Paused(dev, now),
+		Class:   devclass.Class(dev.DeviceClass),
 		Cadence: make(map[devclass.Tier]time.Duration),
+	}
+	if dev.CPUMHzMax != nil {
+		spec.CPUMHzMax = *dev.CPUMHzMax
 	}
 	if spec.Paused && dev.PollingPausedUntil != nil {
 		spec.PausedUntil = dev.PollingPausedUntil.UTC()
@@ -186,6 +193,41 @@ func (d storedLoginDial) Dedicated(_ context.Context, deviceID string, timeout t
 		return nil, nil, err
 	}
 	return routeros.OnceRunner{Client: client, Timeout: timeout}, func() { _ = client.Close() }, nil
+}
+
+// storedLoginConnect is the monolith's routeros.DeviceConnect: the device's
+// pooled session, dialled with its row and stored login when the pool has
+// none (Pool.EnsureConnection: the policy, deadlines, pins and backoff every
+// session has).
+type storedLoginConnect struct {
+	db   *sql.DB
+	pool *routeros.Pool
+}
+
+// Connect returns deviceID's pooled session. A device whose row is gone, or
+// a dial or login that fails, is the error.
+func (c storedLoginConnect) Connect(_ context.Context, deviceID string) (routeros.Runner, error) {
+	dev, err := queries.GetDevice(c.db, deviceID)
+	if err != nil {
+		return nil, errors.New("device no longer exists")
+	}
+	client, err := c.pool.EnsureConnection(dev.ID, DialTarget(*dev), dev.Username, dev.PasswordEnc)
+	if err != nil {
+		return nil, err
+	}
+	return routeros.ClientRunner{Client: client}, nil
+}
+
+// applyNow applies obs as the monolith's Sink does — in one transaction,
+// then its notices published on hub (nil: none) — for a read made outside
+// the loops: an admin's firmware action re-reads the firmware on its own
+// session (FirmwareChecker.RecordDevice).
+func applyNow(db *sql.DB, hub *ws.Hub, obs ...edgeproto.Observation) error {
+	var publisher ingest.Publisher
+	if hub != nil {
+		publisher = hub // a nil *ws.Hub would not be a nil Publisher
+	}
+	return ingest.NewSink(db, publisher).Emit(context.Background(), nil, obs...)
 }
 
 // RunSpeedTest runs test now, for the API's run-now: measured exactly as the

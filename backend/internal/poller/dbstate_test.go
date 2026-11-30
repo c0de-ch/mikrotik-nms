@@ -178,9 +178,9 @@ var dbTables = []dbTable{
 		name: "devices",
 		writers: []string{
 			"Manager.pollDevice (liveness) → queries.MarkDeviceOnline: status, last_seen, last_error",
-			"Manager.refreshDeviceInfo (Tier 6) → queries.UpdateDeviceHealth: cpu_load, memory, uptime, last_seen; " +
-				"queries.UpdateDeviceInfo: platform, board, ros_version, firmware_version, architecture",
-			"Manager.probeClass → queries.SetDeviceClass: device_class, class_probed_at, cpu_count, cpu_mhz_max",
+			"InfoPoller.refresh (Tier 6) → ingest.Sink.Emit → ingest.ApplyDeviceInfoSeen → queries.SetDeviceClass: " +
+				"device_class, class_probed_at, cpu_count, cpu_mhz_max; queries.UpdateDeviceHealth: cpu_load, memory, " +
+				"uptime, last_seen; queries.UpdateDeviceInfo: platform, board, ros_version, firmware_version, architecture",
 			"CPUSampler.sample (Tier 1) → ingest.Sink.Emit → ingest.ApplyDeviceLoadSeen → queries.UpdateDeviceLoad: cpu_load, memory_used, uptime",
 		},
 		seedOnly: []string{"address", "identity", "username", "password_enc", "use_tls", "api_port", "tags", "notes",
@@ -189,7 +189,7 @@ var dbTables = []dbTable{
 	},
 	{
 		name:    "firmware_status",
-		writers: []string{"Manager.refreshDeviceInfo (Tier 6) → FirmwareChecker.RecordDevice → queries.UpsertDeviceFirmware"},
+		writers: []string{"InfoPoller.refresh (Tier 6) → ingest.Sink.Emit → ingest.ApplyFirmwareSeen → queries.UpsertDeviceFirmware"},
 		times:   map[string]dbClock{"last_checked": sqliteNow, "updated_at": sqliteNow},
 	},
 	{
@@ -280,7 +280,7 @@ var dbTables = []dbTable{
 var dbEmptyTables = map[string]string{
 	"alerts":                   "the alert engine is not part of the hour (Manager.Start runs it; it reads only the database)",
 	"alert_silences":           "written only by the API (an admin's silence)",
-	"audit_log":                "the API's admin actions, and Manager.probeClass when a class change is accepted — the hour's probes agree with the stored classes",
+	"audit_log":                "the API's admin actions, and ingest.ApplyDeviceInfoSeen when the info pass's class probe changes a class — the hour's probes agree with the stored classes",
 	"device_address_proposals": "IP auto-follow (auto_follow_ip) is off, and no device is heard at another address",
 	"dns_servers":              "written only by the API (settings)",
 	"map_positions":            "written only by the API (an admin's saved map layout)",

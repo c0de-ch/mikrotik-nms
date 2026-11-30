@@ -19,7 +19,7 @@ type AuditEntry struct {
 
 // InsertAuditLog records an action. UserID/Username may be empty for actions
 // the system takes on its own; DeviceID may be empty for global actions.
-func InsertAuditLog(db *sql.DB, e *AuditEntry) (int64, error) {
+func InsertAuditLog(db DBTX, e *AuditEntry) (int64, error) {
 	at := e.At
 	if at.IsZero() {
 		at = time.Now().UTC()

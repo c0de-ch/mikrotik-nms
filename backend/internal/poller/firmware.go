@@ -8,7 +8,7 @@ import (
 
 	ros "github.com/go-routeros/routeros/v3"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
-	"github.com/mikrotik-nms/backend/internal/firmware"
+	"github.com/mikrotik-nms/backend/internal/rosversion"
 	"github.com/mikrotik-nms/backend/internal/routeros"
 	"github.com/mikrotik-nms/backend/internal/ws"
 )
@@ -244,7 +244,7 @@ func (ue *UpgradeExecutor) upgradeDevice(jobID string, jd queries.UpgradeJobDevi
 			ue.firmware.RecordDevice(dev.ID, pkg, rb)
 		}
 	}
-	if firmware.UpdateAvailable(res.Version, fw.LatestVersion) {
+	if rosversion.UpdateAvailable(res.Version, fw.LatestVersion) {
 		publish("failed", fmt.Sprintf("%s came back on %s, expected %s", dev.Identity, res.Version, fw.LatestVersion))
 		return false
 	}
