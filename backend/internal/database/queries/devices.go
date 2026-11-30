@@ -321,7 +321,7 @@ func UpdateDeviceHealth(db DBTX, id string, status string, cpuLoad *int, memUsed
 // liveness poll only proves the device is up; the heavier info poll refreshes
 // the stats on its own (longer) cycle, so this keeps the last-known values
 // intact instead of blanking them every health tick.
-func MarkDeviceOnline(db *sql.DB, id string) error {
+func MarkDeviceOnline(db DBTX, id string) error {
 	_, err := db.Exec(
 		`UPDATE devices SET status='online', last_seen=CURRENT_TIMESTAMP,
 		        last_error=NULL, updated_at=CURRENT_TIMESTAMP
@@ -342,6 +342,35 @@ func MarkDeviceUnreachable(db *sql.DB, id, status string, lastError *string) err
 		status, lastError, id,
 	)
 	return err
+}
+
+// MarkDeviceUnreachableAfter records a failed liveness check, last_seen
+// untouched: status "unknown" (not responding) while the device's last
+// successful contact is less than grace ago, "offline" after that or when
+// there never was one — judged on the database's clock, which last_seen is
+// written with (CURRENT_TIMESTAMP), in the statement that stores it. It
+// returns the status stored and last_seen; sql.ErrNoRows when the device is
+// gone.
+func MarkDeviceUnreachableAfter(db DBTX, id string, grace time.Duration, lastError *string) (status string, lastSeen *time.Time, err error) {
+	var seen sql.NullTime
+	err = db.QueryRow(
+		`UPDATE devices SET
+		    status = CASE WHEN last_seen IS NOT NULL
+		                   AND replace(substr(last_seen, 1, 19), 'T', ' ') > datetime('now', ?)
+		              THEN 'unknown' ELSE 'offline' END,
+		    last_error=?, updated_at=CURRENT_TIMESTAMP
+		 WHERE id=?
+		 RETURNING status, last_seen`,
+		fmt.Sprintf("-%d seconds", int64(grace/time.Second)), lastError, id,
+	).Scan(&status, &seen)
+	if err != nil {
+		return "", nil, err
+	}
+	if seen.Valid {
+		t := seen.Time
+		lastSeen = &t
+	}
+	return status, lastSeen, nil
 }
 
 func UpdateDeviceInfo(db DBTX, id, platform, board, rosVersion, fwVersion, arch string) error {

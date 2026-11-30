@@ -9,7 +9,7 @@ return
 }
 routeros.SetObserver(m.load)
 go m.cpu.Run(ctx)
-go m.healthLoop(ctx)
+go m.liveness.Run(ctx)
 go m.info.Run(ctx)
 go m.topologyLoop(ctx)
 go m.firmwareLoop(ctx)
@@ -118,17 +118,17 @@ s.runTimed(l, e, clock, now)
 return s.nextDue()
 }
 
-== (*Manager).healthLoop in manager.go
+== (*LivenessPoller).Run in liveness.go
 {
-ticker := time.NewTicker(m.cfg.HealthInterval)
+ticker := time.NewTicker(p.interval)
 defer ticker.Stop()
-m.pollAllDevices(ctx)
+p.pass(ctx)
 for {
 select {
 case <-ctx.Done():
 return
 case <-ticker.C:
-m.pollAllDevices(ctx)
+p.pass(ctx)
 }
 }
 }

@@ -33,7 +33,7 @@ var mirroredFuncs = []struct{ file, recv, name string }{
 	{"../centraljobs/scheduler.go", "Scheduler", "Run"},
 	{"../centraljobs/scheduler.go", "Scheduler", "loop"},
 	{"../centraljobs/scheduler.go", "Scheduler", "Step"},
-	{"manager.go", "Manager", "healthLoop"},
+	{"liveness.go", "LivenessPoller", "Run"},
 	{"info.go", "InfoPoller", "Run"},
 	{"manager.go", "Manager", "topologyLoop"},
 	{"cpusample.go", "CPUSampler", "Run"},

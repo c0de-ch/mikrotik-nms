@@ -60,6 +60,17 @@ type DeviceConnect interface {
 	Connect(ctx context.Context, deviceID string) (Runner, error)
 }
 
+// DeviceReach is the liveness check's way to a device: a plain TCP connect
+// to its API port — no login, no session, no command (Ping) — so a check
+// never waits behind the heavier reads on the shared session and transient
+// API slowness does not flap the device's status.
+type DeviceReach interface {
+	// Reach connects to deviceID's API port and closes the connection,
+	// giving up after timeout. nil: the port answered; the error says why
+	// not, fit to store as the device's last error.
+	Reach(ctx context.Context, deviceID string, timeout time.Duration) error
+}
+
 // DedicatedExec is DeviceExec for a read too long for the shared session (a
 // speed-test download, a traceroute): every other read of the device would
 // wait behind it there, past its own deadline.

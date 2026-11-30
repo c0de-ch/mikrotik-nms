@@ -209,7 +209,9 @@ func TestLivenessRecoveryEndsTheReconnectBackoff(t *testing.T) {
 	mustCreateDevice(t, db, &dev)
 
 	pool := routeros.NewPool()
-	m := &Manager{db: db, pool: pool, hub: ws.NewHub(), cadence: NewCadence(db, nil)}
+	cadence := NewCadence(db, nil)
+	lv := livenessOn(db, pool, cadence)
+	check := func(dev queries.Device) { lv.check(context.Background(), deviceSpec(dev, cadence, time.Now())) }
 
 	// The device is "down": its login is refused, the pool backs off.
 	fake.RefuseLogins(true)
@@ -224,7 +226,7 @@ func TestLivenessRecoveryEndsTheReconnectBackoff(t *testing.T) {
 
 	// A ping of a device that was online all along changes nothing.
 	dev.Status = "online"
-	m.pollDevice(dev)
+	check(dev)
 	if pool.GetLive("d1") != nil {
 		t.Fatal("the backoff ended although the device never went away")
 	}
@@ -232,7 +234,7 @@ func TestLivenessRecoveryEndsTheReconnectBackoff(t *testing.T) {
 	// It was reported down, and answers again: the next ask reconnects.
 	for _, was := range []string{"offline", "unknown"} {
 		dev.Status = was
-		m.pollDevice(dev)
+		check(dev)
 		client := pool.GetLive("d1")
 		if client == nil {
 			t.Fatalf("after recovering from %q the pool still waits out the backoff", was)

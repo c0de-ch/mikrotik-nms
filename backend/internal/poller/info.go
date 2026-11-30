@@ -126,6 +126,12 @@ func (p *InfoPoller) safeRefresh(ctx context.Context, dev edgeproto.DeviceSpec) 
 	p.refresh(ctx, dev)
 }
 
+// Enrich runs dev's pass now: the liveness check has just reached a device
+// whose details the info pass never stored (a fresh add).
+func (p *InfoPoller) Enrich(ctx context.Context, dev edgeproto.DeviceSpec) {
+	p.refresh(ctx, dev)
+}
+
 // claim marks a pass of deviceID as running; false when one already is.
 func (p *InfoPoller) claim(deviceID string) bool {
 	p.mu.Lock()

@@ -5,8 +5,6 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
-	"runtime/debug"
-	"strconv"
 	"strings"
 	"time"
 
@@ -74,6 +72,9 @@ type Manager struct {
 	// info is the info pass (Tier 6), the collect half on the seams: the
 	// resource print with the class probe, and the firmware facts.
 	info *InfoPoller
+	// liveness is the liveness check, the collect half on the seams: a TCP
+	// connect per device every health interval; it owns device status.
+	liveness *LivenessPoller
 	// topoReads is the topology loop's per-device reads, the collect half on
 	// the seams: the neighbors (Tier 3d) and the default routes (Tier 3e).
 	topoReads *TopologyPoller
@@ -177,6 +178,11 @@ func NewManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cfg *config.Config
 	// the post-poll one follows the collector's counter reads, and a panic in
 	// a sample closes the device's pooled session.
 	m.cpu = NewCPUSampler(m.seams, m.load, m.portStats, closePooledSession(pool), m.clock)
+	// The liveness check: its results go into the recorder too, a device
+	// that answers again ends the pool's backoff, and one never read is
+	// enriched by the info pass at once.
+	m.liveness = NewLivenessPoller(m.seams, cfg.HealthInterval, m.load, m.info, resetPoolBackoff(pool),
+		closePooledSession(pool), m.clock)
 	// The hygiene audit and the diagnose pass: they read the device's CPU
 	// samples, interface snapshot and capabilities from the collectors
 	// above, and take the flow collector's "exporter accepted" as the start
@@ -256,7 +262,7 @@ func (m *Manager) Start() {
 	routeros.SetObserver(m.load)
 	go m.cpu.Run(ctx)
 
-	go m.healthLoop(ctx)
+	go m.liveness.Run(ctx)
 	go m.info.Run(ctx)
 	go m.topologyLoop(ctx)
 	go m.firmwareLoop(ctx)
@@ -329,156 +335,6 @@ func (m *Manager) Stop() {
 		m.cancel()
 	}
 	log.Println("poller: stopped")
-}
-
-func (m *Manager) healthLoop(ctx context.Context) {
-	ticker := time.NewTicker(m.cfg.HealthInterval)
-	defer ticker.Stop()
-
-	// Run immediately on start
-	m.pollAllDevices(ctx)
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			m.pollAllDevices(ctx)
-		}
-	}
-}
-
-func (m *Manager) pollAllDevices(ctx context.Context) {
-	devices, err := queries.ListDevices(m.db)
-	if err != nil {
-		log.Printf("poller: list devices: %v", err)
-		return
-	}
-	// Deleted devices leave the schedule view and the manager's per-device
-	// clocks (the topology reads forget them on their own tick).
-	keep := deviceIDs(devices)
-	Schedule().Retain(keep)
-
-	for _, dev := range devices {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-			m.safePollDevice(dev)
-		}
-	}
-}
-
-func (m *Manager) safePollDevice(dev queries.Device) {
-	defer func() {
-		if r := recover(); r != nil {
-			log.Printf("poller: panic polling %s (%s): %v\n%s", dev.Identity, dev.Address, r, debug.Stack())
-			m.pool.Close(dev.ID)
-		}
-	}()
-	m.pollDevice(dev)
-}
-
-// pollDevice is the lightweight liveness check run on the frequent health
-// interval, for every device — paused or not. It only answers "is the device
-// up?" via a cheap TCP ping that bypasses the RouterOS API session, so it
-// can't contend with the heavier pollers and doesn't flap on transient API
-// slowness. The full stats/version/interface refresh is the infoLoop's job
-// (see refreshDeviceInfo).
-func (m *Manager) pollDevice(dev queries.Device) {
-	err := m.ping(dev)
-	if m.load != nil {
-		m.load.NoteLiveness(dev.ID, m.clock(), err == nil)
-	}
-	if err != nil {
-		m.markUnreachable(dev, err)
-		return
-	}
-	// The API port answers again after the device was reported down: the
-	// pool must not make the pollers wait out a reconnect backoff that grew
-	// (up to ten minutes) while it was away.
-	if dev.Status != "online" {
-		m.pool.ResetBackoff(dev.ID)
-	}
-
-	_ = queries.MarkDeviceOnline(m.db, dev.ID)
-	m.hub.Publish("device.health", map[string]interface{}{
-		"device_id": dev.ID,
-		"status":    "online",
-		"last_seen": time.Now().UTC().Format(time.RFC3339),
-	})
-
-	// A device we've never gathered details from (freshly added) gets enriched
-	// right away instead of waiting up to a full info interval — unless its
-	// polling is paused: then only this ping runs. (A device that has details
-	// but no class yet is picked up by the info loop's next tick.)
-	if now := m.clock(); (dev.Board == "" || dev.ROSVersion == "") && !m.cadence.Paused(dev, now) && m.info != nil {
-		m.info.refresh(context.Background(), deviceSpec(dev, m.cadence, now))
-	}
-}
-
-// ping does a couple of quick TCP dials so a single dropped packet doesn't
-// register as the device being down.
-func (m *Manager) ping(dev queries.Device) error {
-	var err error
-	for attempt := 0; attempt < 2; attempt++ {
-		if err = routeros.Ping(dev.Address, dev.APIPort, 3*time.Second); err == nil {
-			return nil
-		}
-		time.Sleep(400 * time.Millisecond)
-	}
-	return err
-}
-
-// defaultOfflineThreshold is how long a device may stay unreachable before it's
-// reported offline, when the admin hasn't configured offline_threshold_seconds.
-const defaultOfflineThreshold = 120 * time.Second
-
-// offlineThreshold reads the runtime-tunable grace period from app_settings,
-// falling back to the default. Read each failed poll so Settings changes apply
-// without a backend restart.
-func (m *Manager) offlineThreshold() time.Duration {
-	v, err := queries.GetSetting(m.db, "offline_threshold_seconds")
-	if err != nil {
-		return defaultOfflineThreshold
-	}
-	n, err := strconv.Atoi(strings.TrimSpace(v))
-	if err != nil || n <= 0 {
-		return defaultOfflineThreshold
-	}
-	return time.Duration(n) * time.Second
-}
-
-// statusAfterFailedPoll decides what status to record for a device whose poll
-// just failed. While still within the grace period (measured from its last
-// successful contact) it reports "unknown" — surfaced in the UI as the gray
-// "not responding" state — and only flips to "offline" once the grace period
-// elapses (or if the device has never been reached).
-func statusAfterFailedPoll(lastSeen *time.Time, threshold time.Duration, now time.Time) string {
-	if lastSeen != nil && now.Sub(*lastSeen) < threshold {
-		return "unknown"
-	}
-	return "offline"
-}
-
-// markUnreachable records a failed poll. To avoid flapping a device to offline
-// on a single missed poll, it's only reported "offline" once it has been out of
-// contact (last_seen) for longer than the configured grace period. Within that
-// window it's reported "unknown" ("not responding" in the UI).
-func (m *Manager) markUnreachable(dev queries.Device, pollErr error) {
-	errStr := pollErr.Error()
-	status := statusAfterFailedPoll(dev.LastSeen, m.offlineThreshold(), time.Now())
-	_ = queries.MarkDeviceUnreachable(m.db, dev.ID, status, &errStr)
-
-	payload := map[string]interface{}{
-		"device_id": dev.ID,
-		"status":    status,
-		"error":     errStr,
-	}
-	if dev.LastSeen != nil {
-		payload["last_seen"] = dev.LastSeen.UTC().Format(time.RFC3339)
-	}
-	m.hub.Publish("device.health", payload)
 }
 
 // defaultInfoInterval is how often the full device info (cpu/memory/uptime,
