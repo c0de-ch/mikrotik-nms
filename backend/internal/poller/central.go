@@ -21,8 +21,9 @@ const (
 // wireCentralJobs builds the scheduler of the jobs that need no device or UDP
 // I/O (internal/centraljobs) and registers them: the hourly port and
 // device-hour rollup, retention, the topology pass and — on an instance that
-// polls — the network-health prune. Start runs it on every instance. With polling on, the loops whose reads a job follows drive it —
-// the port-stats flush the rollup, the topology loop the topology pass — so
+// polls — the network-health prune. Start runs it on every instance. With
+// polling on, the loops whose reads a job follows drive it — the port-stats
+// flush the rollup, the topology loop the topology pass — so
 // each runs exactly where it ran before it moved, and the counters loop
 // waits for the rollup's catch-up before its first cycle, as it did when the
 // catch-up was its own; with polling off the scheduler runs both on its own
