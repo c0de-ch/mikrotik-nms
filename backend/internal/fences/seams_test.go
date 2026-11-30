@@ -74,6 +74,7 @@ var collectHalves = []string{
 	"internal/poller/port_monitor.go",
 	"internal/poller/speedtest.go",
 	"internal/poller/topology_poller.go",
+	"internal/poller/wifi.go",
 }
 
 // collectHalfFieldTypes are the field types a collect-half type may have, as
@@ -146,7 +147,7 @@ var collectHalfFieldTypes = map[string]string{
 	"map[string]routeros.BridgeCaps": "which bridge print and monitor forms each device answers (learned by the " +
 		"bridge reader), in memory",
 	"map[string]string":               "the bridge read path last logged per device, in memory",
-	"map[string]map[string]time.Time": "the bridge-log fingerprints already reported per device, in memory",
+	"map[string]map[string]time.Time": "the bridge-log and wireless-log fingerprints already handled per device, in memory",
 	"int":                             "a count (the events stored since the last summary)",
 	"floorFunc": "answers the network-health floor interval (the manager's floors cache over a setting): it returns " +
 		"a period, and hands out no database or session",
@@ -158,6 +159,15 @@ var collectHalfFieldTypes = map[string]string{
 		"memory",
 	"outboundFunc": "the address this host would use towards a device (routeros.OutboundAddress in the monolith: a " +
 		"UDP \"connect\" that sends nothing, through the dial policy); it returns an address, no session",
+	// The wifi tracker.
+	"*CapabilityCache": "which wireless, DHCP-server and bridge menus each device has, in memory: it probes " +
+		"through the device link the caller hands it (the collect half's own, from Exec) and holds no session, " +
+		"no database",
+	"map[string]*clientState": "the wifi tracker's wireless clients — where each is, its pending leave and " +
+		"absence mark — in memory",
+	"map[string]*regRead": "each controller's latest registration read, in memory",
+	"atomic.Pointer[map[string]WifiReading]": "the current registration reads by client, published in memory for " +
+		"Reading (the connectivity loop's WifiReadings)",
 }
 
 // collectHalfQueries are the names of internal/database/queries a collect

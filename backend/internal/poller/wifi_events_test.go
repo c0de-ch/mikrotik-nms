@@ -15,16 +15,20 @@ import (
 	"github.com/mikrotik-nms/backend/internal/ws"
 )
 
-// newWifiUnderTest is the wifi tracker on clock, reading runners, with the
-// per-class cadence and no jitter.
+// newWifiUnderTest is the wifi tracker on the monolith's seams over db and
+// hub, on clock, reading runners, with the per-class cadence and no jitter.
 func newWifiUnderTest(t *testing.T, db *sql.DB, hub *ws.Hub, clock *testClock, runners map[string]*fakeRunner) *WifiTracker {
 	t.Helper()
-	wt := NewWifiTracker(db, nil, hub, 30*time.Second)
-	wt.now = clock.now
+	seams := monolithSeams(db, nil, hub, NewCadence(db, nil), clock.now)
+	seams.Exec = scriptedExec(runners)
+	return newWifiOn(seams, clock)
+}
+
+// newWifiOn is the wifi tracker on seams, on clock, with no jitter.
+func newWifiOn(seams Seams, clock *testClock) *WifiTracker {
+	wt := NewWifiTracker(seams, 30*time.Second, clock.now)
 	wt.clock = newTierClock(NewScheduleRegistry())
 	wt.clock.phase = noJitter
-	wt.UseCadence(NewCadence(db, nil))
-	wt.runner = scriptedRunners(runners)
 	return wt
 }
 
@@ -256,4 +260,36 @@ func joinLines(ls []string) string {
 }
 
 // restoreWifi is what Run does first: the tracker resumes its clients.
-func restoreWifi(wt *WifiTracker) { wt.restoreState() }
+func restoreWifi(wt *WifiTracker) { wt.restore() }
+
+// A logged disconnect followed in the same read by a connect to another
+// access point is a leave and then a roam from the first one.
+func TestWifiTrackerDisconnectThenConnectElsewhereIsARoam(t *testing.T) {
+	db := pollerTestDB(t)
+	classFleet(t, db, map[string]devclass.Class{"ctl": devclass.C3})
+	ctl := wifiController(wifiY)
+	g := &growingLog{f: ctl}
+	g.add("11:59:00", "wireless,info", "router started")
+	hub := ws.NewHub()
+	heard := listenWifi(t, hub)
+	clock := &testClock{t: at(12, 0, 0)}
+	wt := newWifiUnderTest(t, db, hub, clock, map[string]*fakeRunner{"ctl": ctl})
+	wt.poll(context.Background()) // Y joins on wifi1 from the snapshot
+	heard.take()
+
+	g.add("12:01:50", "wireless,info", wifiY+"@wifi1(lab) disconnected, connection lost, signal strength -70")
+	g.add("12:01:51", "wireless,info", wifiY+"@apB(lab) connected, signal strength -52")
+	clock.set(at(12, 2, 0))
+	wt.poll(context.Background())
+	var got []string
+	for _, n := range heard.events {
+		got = append(got, fmt.Sprint(n["event"], " ", n["source"], " ", n["ap"], " prev=", n["prev_ap"], " reason=", n["reason"]))
+	}
+	want := []string{"leave log wifi1 prev=<nil> reason=connection lost", "roam log apB prev=wifi1 reason=<nil>"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("notices = %q, want %q", got, want)
+	}
+	if rows := wifiRows(t, db); len(rows) != 3 {
+		t.Fatalf("wifi_history = %q, want the join, the leave and the roam", rows)
+	}
+}
