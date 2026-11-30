@@ -10,6 +10,7 @@
 package devclass
 
 import (
+	"fmt"
 	"hash/fnv"
 	"strconv"
 	"strings"
@@ -248,4 +249,32 @@ func isX86(arch string) bool {
 		return true
 	}
 	return false
+}
+
+// Describe is a short form of the facts behind a class, for logs and the
+// audit log ("CRS354, mipsbe, 1 core, 650 MHz, 64 MiB"; "no facts").
+func (f ResourceFacts) Describe() string {
+	var parts []string
+	if f.BoardName != "" {
+		parts = append(parts, f.BoardName)
+	}
+	if f.Architecture != "" {
+		parts = append(parts, f.Architecture)
+	}
+	switch {
+	case f.CPUCount == 1:
+		parts = append(parts, "1 core")
+	case f.CPUCount > 1:
+		parts = append(parts, fmt.Sprintf("%d cores", f.CPUCount))
+	}
+	if f.CPUFrequencyMHz > 0 {
+		parts = append(parts, fmt.Sprintf("%d MHz", f.CPUFrequencyMHz))
+	}
+	if f.TotalMemoryBytes > 0 {
+		parts = append(parts, fmt.Sprintf("%d MiB", f.TotalMemoryBytes>>20))
+	}
+	if len(parts) == 0 {
+		return "no facts"
+	}
+	return strings.Join(parts, ", ")
 }

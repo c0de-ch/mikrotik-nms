@@ -38,7 +38,7 @@ type Kind string
 func Kinds() []Kind {
 	return []Kind{KindClientSeen, KindNeighborSeen, KindUplinksSeen,
 		KindPortHostsSeen, KindBridgePresenceSeen, KindRelationsSeen, KindDeviceLoadSeen, KindSpeedTestRun,
-		KindProbePing, KindProbeSignal, KindTracerouteRun}
+		KindProbePing, KindProbeSignal, KindTracerouteRun, KindDeviceInfoSeen, KindFirmwareSeen}
 }
 
 // Observation is one thing a collect half saw.
@@ -154,6 +154,12 @@ type DeviceSpec struct {
 	// PausedUntil is when that pause ends; zero while the device is not
 	// paused.
 	PausedUntil time.Time
+	// Class is the CPU class the probes stored for the device, "" when it was
+	// never probed (devices.device_class as it stands: "C0" is a probe that
+	// found no facts); CPUMHzMax is the highest CPU frequency a probe ever
+	// saw, 0 when none did. The info pass judges a new probe against them.
+	Class     devclass.Class
+	CPUMHzMax int
 	// Cadence is the interval each tier of the device's plan runs at — the
 	// class cadence, floored by the fleet setting — paused or not: a
 	// staleness rule needs the cadence the rows were written at. A tier

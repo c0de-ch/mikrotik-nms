@@ -1,6 +1,7 @@
 package poller
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -103,9 +104,10 @@ func TestInfoPassDoesNotDialATLSDeviceWithoutPin(t *testing.T) {
 	mustCreateDevice(t, db, &dev)
 
 	pool := routeros.NewPool()
-	m := &Manager{db: db, pool: pool, hub: ws.NewHub(), cadence: NewCadence(db, nil),
-		inventory: newTierClock(NewScheduleRegistry()), classes: newClassGate()}
-	m.refreshDeviceInfo(dev)
+	cadence := NewCadence(db, nil)
+	info := NewInfoPoller(monolithSeams(db, pool, ws.NewHub(), cadence, time.Now), closePooledSession(pool), nil)
+	info.clock = newTierClock(NewScheduleRegistry())
+	info.refresh(context.Background(), deviceSpec(dev, cadence, time.Now()))
 	if fake.Conns() != 0 || pool.Get("d1") != nil || pool.GetLive("d1") != nil {
 		t.Fatalf("a TLS device without a pin was contacted (%d connection(s))", fake.Conns())
 	}
@@ -116,7 +118,7 @@ func TestInfoPassDoesNotDialATLSDeviceWithoutPin(t *testing.T) {
 	if err := queries.UpdateDevice(db, &dev); err != nil {
 		t.Fatal(err)
 	}
-	m.refreshDeviceInfo(dev)
+	info.refresh(context.Background(), deviceSpec(dev, cadence, time.Now()))
 	if pool.Get("d1") == nil || fake.Logins() != 1 {
 		t.Fatalf("with the pin: pooled=%v logins=%d, want a session", pool.Get("d1") != nil, fake.Logins())
 	}

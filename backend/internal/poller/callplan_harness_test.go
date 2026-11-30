@@ -340,7 +340,7 @@ func (h *callPlan) wire() {
 	// by its own ±10 %), reads run inline instead of on a goroutine, and no
 	// real-time stagger between two devices of one topology tick.
 	m.now, m.topoReads.stagger = now, 0
-	m.inventory.phase, m.topoReads.clock.phase = noJitter, noJitter
+	m.info.clock.phase, m.topoReads.clock.phase = noJitter, noJitter
 	m.portStats.now, m.portStats.phase, m.hostReads.clock.phase = now, noJitter, noJitter
 	m.load.started = callPlanStart
 	m.cpu.now, m.cpu.phase, m.cpu.postClock.phase, m.cpu.spawn = now, noJitter, noJitter, inline
@@ -422,7 +422,7 @@ func (h *callPlan) wire() {
 		h.livenessTick(ctx, t)
 		return t.Add(cfg.HealthInterval)
 	})
-	h.add("info", 8*time.Second, every(pollerTick, func() { m.refreshDueInfo(ctx, now()) }))
+	h.add("info", infoStartupDelay, every(pollerTick, func() { m.info.tick(ctx, now()) }))
 	h.add("topology", 5*time.Second, every(pollerTick, func() { m.safePollTopology(ctx) }))
 	h.add("counters", portStatsStartupDelay, func(t time.Time) time.Time {
 		base := PortStatsInterval(h.db)

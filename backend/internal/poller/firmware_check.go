@@ -10,6 +10,7 @@ import (
 
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/firmware"
+	"github.com/mikrotik-nms/backend/internal/rosversion"
 	"github.com/mikrotik-nms/backend/internal/routeros"
 	"github.com/mikrotik-nms/backend/internal/ws"
 )
@@ -146,32 +147,7 @@ func (c *FirmwareChecker) Refresh(ctx context.Context, minAge time.Duration) (bo
 
 // releaseMap is the stored newest version per channel.
 func (c *FirmwareChecker) releaseMap() (map[string]string, error) {
-	rels, err := queries.ListFirmwareReleases(c.db)
-	if err != nil {
-		return nil, err
-	}
-	out := make(map[string]string, len(rels))
-	for _, r := range rels {
-		out[r.Channel] = r.Version
-	}
-	return out, nil
-}
-
-// compare is the one availability rule: the newest of the device's channel
-// against its installed version. latest is nil while the channel's newest is
-// unknown.
-func compareFirmware(releases map[string]string, channel, installed string) (*string, bool) {
-	v, ok := releases[channel]
-	if !ok || v == "" {
-		return nil, false
-	}
-	// The feed is RouterOS 7's (NEWESTa7.*): a v6 device on "stable" is not
-	// offered 7.x as an update — that is a major upgrade its job would not
-	// perform ("already up to date").
-	if iv, ok := firmware.ParseVersion(installed); !ok || len(iv.Nums) == 0 || iv.Nums[0] != 7 {
-		return nil, false
-	}
-	return &v, firmware.UpdateAvailable(installed, v)
+	return queries.FirmwareNewestByChannel(c.db)
 }
 
 // Recompute re-evaluates every stored device against the stored feed —
@@ -186,7 +162,7 @@ func (c *FirmwareChecker) Recompute() error {
 		return err
 	}
 	for _, st := range statuses {
-		latest, avail := compareFirmware(releases, st.Channel, st.InstalledVersion)
+		latest, avail := rosversion.Newest(releases, st.Channel, st.InstalledVersion)
 		changed, err := queries.SetFirmwareLatest(c.db, st.DeviceID, latest, avail)
 		if err != nil {
 			log.Printf("firmware: update %s: %v", st.DeviceID, err)
@@ -199,35 +175,19 @@ func (c *FirmwareChecker) Recompute() error {
 	return nil
 }
 
-// RecordDevice stores a device's inventory read and its comparison.
+// RecordDevice stores a device's firmware read and its comparison with the
+// stored release feed, and tells the browsers on firmware.update when an
+// update has just become available: the read applied as the info pass's
+// is (edgeproto.KindFirmwareSeen, ingest.ApplyFirmwareSeen), for the reads
+// an admin's firmware actions make on their own sessions. A read without an
+// installed version stores nothing.
 func (c *FirmwareChecker) RecordDevice(deviceID string, pkg *routeros.FirmwareInfo, rb *routeros.RouterboardInfo) {
-	if pkg == nil || pkg.InstalledVersion == "" {
+	obs, ok := firmwareObservation(deviceID, pkg, rb, c.now())
+	if !ok {
 		return
 	}
-	releases, err := c.releaseMap()
-	if err != nil {
-		log.Printf("firmware: releases: %v", err)
-		return
-	}
-	prev, _ := queries.GetFirmwareStatusByDevice(c.db, deviceID)
-	latest, avail := compareFirmware(releases, pkg.Channel, pkg.InstalledVersion)
-	st := &queries.FirmwareStatus{
-		DeviceID:         deviceID,
-		Channel:          pkg.Channel,
-		InstalledVersion: pkg.InstalledVersion,
-		LatestVersion:    latest,
-		UpdateAvailable:  avail,
-	}
-	if rb != nil {
-		st.RouterboardCurrent = &rb.CurrentFirmware
-		st.RouterboardUpgrade = &rb.UpgradeFirmware
-	}
-	if err := queries.UpsertDeviceFirmware(c.db, st); err != nil {
+	if err := applyNow(c.db, c.hub, obs); err != nil {
 		log.Printf("firmware: store %s: %v", deviceID, err)
-		return
-	}
-	if avail && (prev == nil || !prev.UpdateAvailable) {
-		c.publishAvailable(deviceID, pkg.InstalledVersion, *latest)
 	}
 }
 

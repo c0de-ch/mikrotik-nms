@@ -8,7 +8,6 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/mikrotik-nms/backend/internal/alerts"
@@ -72,10 +71,9 @@ type Manager struct {
 	// API's run-nows). Built in NewManager because main hands it to the API;
 	// its fence is icmpprobe's policy (nothing is sent with polling off).
 	hostProbe HostProber
-	// inventory schedules Tier 6 (the info refresh) per device; classes holds
-	// the class probe's pending changes (hysteresis).
-	inventory *tierClock
-	classes   *classGate
+	// info is the info pass (Tier 6), the collect half on the seams: the
+	// resource print with the class probe, and the firmware facts.
+	info *InfoPoller
 	// topoReads is the topology loop's per-device reads, the collect half on
 	// the seams: the neighbors (Tier 3d) and the default routes (Tier 3e).
 	topoReads *TopologyPoller
@@ -83,9 +81,6 @@ type Manager struct {
 	// the seams: the bridge FDB dumps (Tier 3b) and the interface stacking
 	// (Tier 3c).
 	hostReads *HostsPoller
-	// infoBusy guards against two concurrent info refreshes of one device
-	// (the info loop and the liveness poll's enrichment of a new device).
-	infoBusy sync.Map
 	// lastBuild is when the topology loop last rebuilt the link graph.
 	lastBuild time.Time
 	// jobs runs what needs no device or UDP I/O — the hourly rollup
@@ -102,10 +97,8 @@ type Manager struct {
 	// nil: the pass lists the devices itself (the scheduler's timed runs,
 	// polling off).
 	tickDevices *[]queries.Device
-	// Test seams, both optional: now is the clock of the per-device loops,
-	// infoRefresh the info refresh the info loop runs.
-	now         func() time.Time
-	infoRefresh func(dev queries.Device)
+	// now is the clock of the per-device loops (a test seam, optional).
+	now func() time.Time
 }
 
 // clock is the loops' time.
@@ -144,8 +137,6 @@ func NewManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cfg *config.Config
 		flows:     flow.New(db, pool, hub, flowCfg),
 		cadence:   NewCadence(db, cfg),
 		floors:    newFloors(db, cfg),
-		inventory: newTierClock(Schedule()),
-		classes:   newClassGate(),
 		caps:      NewCapabilityCache(),
 	}
 	// The seams of the loops split into collect and apply halves: their
@@ -154,6 +145,9 @@ func NewManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cfg *config.Config
 	// The topology loop's reads: the interface types and running tunnels come
 	// from the port-stats snapshot below, the loop's clock is the manager's.
 	m.topoReads = NewTopologyPoller(m.seams, m.portStats, m.clock)
+	// The info pass opens each device's pooled session; a failed resource
+	// read or a panic in a pass closes it.
+	m.info = NewInfoPoller(m.seams, closePooledSession(pool), m.clock)
 	// The hosts reads are the port-stats collector's: their commands count as
 	// its own, the stacking menus they print follow its interface snapshot,
 	// and it keeps their VLAN rows for the flow ifIndex sync. A panic in a
@@ -263,7 +257,7 @@ func (m *Manager) Start() {
 	go m.cpu.Run(ctx)
 
 	go m.healthLoop(ctx)
-	go m.infoLoop(ctx)
+	go m.info.Run(ctx)
 	go m.topologyLoop(ctx)
 	go m.firmwareLoop(ctx)
 
@@ -364,8 +358,6 @@ func (m *Manager) pollAllDevices(ctx context.Context) {
 	// clocks (the topology reads forget them on their own tick).
 	keep := deviceIDs(devices)
 	Schedule().Retain(keep)
-	m.inventory.retain(keep)
-	m.classes.forget(keep)
 
 	for _, dev := range devices {
 		select {
@@ -420,8 +412,8 @@ func (m *Manager) pollDevice(dev queries.Device) {
 	// right away instead of waiting up to a full info interval — unless its
 	// polling is paused: then only this ping runs. (A device that has details
 	// but no class yet is picked up by the info loop's next tick.)
-	if (dev.Board == "" || dev.ROSVersion == "") && !m.cadence.Paused(dev, time.Now()) {
-		m.refreshDeviceInfo(dev)
+	if now := m.clock(); (dev.Board == "" || dev.ROSVersion == "") && !m.cadence.Paused(dev, now) && m.info != nil {
+		m.info.refresh(context.Background(), deviceSpec(dev, m.cadence, now))
 	}
 }
 
@@ -495,131 +487,6 @@ func (m *Manager) markUnreachable(dev queries.Device, pollErr error) {
 // is an hour too. Static details rarely change, so the frequent liveness poll
 // just pings while this heavier refresh runs rarely.
 const defaultInfoInterval = 60 * time.Minute
-
-// classProbeRetry is how soon a device that is online but has never been
-// classified gets its resource print again after an attempt that did not
-// classify it (no connection, a failing print), instead of an hour later.
-const classProbeRetry = 5 * time.Minute
-
-func (m *Manager) infoLoop(ctx context.Context) {
-	// Every device is due right after startup so cached stats are fresh on
-	// boot, then on its Tier 6 cadence (info_interval as the floor).
-	if !sleepCtx(ctx, 8*time.Second) {
-		return
-	}
-	for {
-		m.refreshDueInfo(ctx, m.clock())
-		if !sleepCtx(ctx, pollerTick) {
-			return
-		}
-	}
-}
-
-// refreshDueInfo runs the info refresh of every device whose Tier 6 is due at
-// now, offline ones included: dialling the pooled connection here is what
-// lets the other loops reach a device at all. A device whose polling is
-// paused is skipped. A device that was never classified is also due once
-// online, every classProbeRetry, so a freshly added device is classified
-// within a tick of its first successful ping.
-func (m *Manager) refreshDueInfo(ctx context.Context, now time.Time) {
-	devices, err := queries.ListDevices(m.db)
-	if err != nil {
-		log.Printf("poller: info refresh list devices: %v", err)
-		return
-	}
-	for _, dev := range devices {
-		if ctx.Err() != nil {
-			return
-		}
-		iv := runInterval(m.cadence, dev, devclass.TierInventory, now)
-		due := m.inventory.due(dev.ID, devclass.TierInventory, iv, now)
-		if !due && iv > 0 && dev.DeviceClass == "" && dev.Status == "online" {
-			due = now.Sub(m.inventory.lastEnd(dev.ID, devclass.TierInventory)) >= classProbeRetry
-		}
-		if !due {
-			continue
-		}
-		if m.infoRefresh != nil {
-			m.infoRefresh(dev)
-		} else {
-			m.safeRefreshInfo(dev)
-		}
-	}
-}
-
-func (m *Manager) safeRefreshInfo(dev queries.Device) {
-	defer func() {
-		if r := recover(); r != nil {
-			log.Printf("poller: panic refreshing info for %s (%s): %v\n%s", dev.Identity, dev.Address, r, debug.Stack())
-			m.pool.Close(dev.ID)
-		}
-	}()
-	m.refreshDeviceInfo(dev)
-}
-
-// refreshDeviceInfo does the heavy lifting: a full RouterOS API session to read
-// system resources (cpu/memory/uptime) and static details (version/board/
-// platform/arch), caching them in the DB, and the CPU class derived from the
-// same print (probeClass). The interface inventory is not read here: the
-// port-stats collector's Tier 0 print keeps the interfaces table current
-// (PortStatsCollector.syncInventory). Dialling the pooled connection here is
-// still what lets that collector reach a freshly added device. Status stays
-// owned by the liveness poll — on a connection failure here we leave status
-// alone. The attempt counts as the device's Tier 6 run either way.
-func (m *Manager) refreshDeviceInfo(dev queries.Device) {
-	if _, busy := m.infoBusy.LoadOrStore(dev.ID, true); busy {
-		return
-	}
-	defer m.infoBusy.Delete(dev.ID)
-	defer func() {
-		end := m.clock()
-		m.inventory.ran(dev.ID, devclass.TierInventory, runInterval(m.cadence, dev, devclass.TierInventory, end), end)
-	}()
-
-	client, err := m.pool.EnsureConnection(dev.ID, DialTarget(dev), dev.Username, dev.PasswordEnc)
-	if err != nil {
-		return
-	}
-
-	res, err := routeros.GetSystemResource(client)
-	if err != nil {
-		// A session that is merely busy with another poller's command is
-		// left alone: closing it would end that command too.
-		if !routeros.IsSessionBusy(err) {
-			m.pool.Close(dev.ID)
-		}
-		return
-	}
-	m.probeClass(dev, res.Fields, m.clock())
-
-	memUsed := res.MemoryTotal - res.MemoryFree
-	_ = queries.UpdateDeviceHealth(m.db, dev.ID, "online",
-		&res.CPULoad, &memUsed, &res.MemoryTotal, &res.Uptime, nil)
-	_ = queries.UpdateDeviceInfo(m.db, dev.ID,
-		res.Platform, res.Board, res.Version, "", res.Architecture)
-
-	// The firmware facts ride on the same pass: channel + installed version
-	// and the RouterBOARD firmware, read-only. Availability is compared with
-	// the release feed here, never asked of the device.
-	if pkg, rb, err := ReadFirmware(routeros.ClientRunner{Client: client}); err != nil {
-		log.Printf("poller: firmware read %s: %v", dev.Identity, err)
-	} else if m.firmware != nil {
-		m.firmware.RecordDevice(dev.ID, pkg, rb)
-	}
-
-	memPct := 0
-	if res.MemoryTotal > 0 {
-		memPct = int(memUsed * 100 / res.MemoryTotal)
-	}
-	m.hub.Publish("device.health", map[string]interface{}{
-		"device_id":  dev.ID,
-		"status":     "online",
-		"cpu_load":   res.CPULoad,
-		"memory_pct": memPct,
-		"uptime":     res.Uptime,
-		"last_seen":  time.Now().UTC().Format(time.RFC3339),
-	})
-}
 
 func (m *Manager) topologyLoop(ctx context.Context) {
 	// Wait a bit for initial health poll to populate device info

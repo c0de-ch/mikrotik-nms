@@ -39,6 +39,7 @@ var edgeprotoMayImport = map[string]string{
 var ingestMayImport = map[string]string{
 	"internal/edgeproto":        "the observations it applies",
 	"internal/database/queries": "the query functions it applies them with",
+	"internal/rosversion":       "the firmware availability rule a firmware read is stored with (pure)",
 }
 
 // ingestImporters are the files outside internal/ingest that import it, with
@@ -51,7 +52,7 @@ var ingestImporters = map[string]string{
 // collect half: they build the seams and hand them to the collect halves.
 var seamWiring = map[string]string{
 	"internal/poller/seams.go": "declares Seams and builds the monolith's (dbConfig, PoolExec — its commands counted " +
-		"for the hosts reads —, ingest.Sink)",
+		"for the hosts reads —, storedLoginConnect, storedLoginDial, ingest.Sink)",
 	"internal/poller/manager.go": "holds the monolith's Seams and hands them to each converted poller",
 }
 
@@ -66,6 +67,7 @@ var collectHalves = []string{
 	"internal/poller/connectivity_host.go",
 	"internal/poller/cpusample.go",
 	"internal/poller/hosts_poller.go",
+	"internal/poller/info.go",
 	"internal/poller/speedtest.go",
 	"internal/poller/topology_poller.go",
 }
@@ -78,6 +80,7 @@ var collectHalfFieldTypes = map[string]string{
 	"edgeproto.ConfigSource":     "the seam it learns its devices and settings from",
 	"routeros.DeviceExec":        "the seam it reaches a device through",
 	"routeros.DedicatedExec":     "the seam it reaches a device through for a read too long for the shared session",
+	"routeros.DeviceConnect":     "the seam that opens a device's shared session (the info pass)",
 	"edgeproto.Sink":             "the seam it reports to",
 	"time.Duration":              "a period",
 	"time.Time":                  "a time it keeps",
@@ -108,6 +111,8 @@ var collectHalfFieldTypes = map[string]string{
 		"from the host, and holds no database and no device session",
 	"map[string]*cpuDevice":  "the CPU sampler's per-device memory: its slots, quiet-window waits and reads in flight",
 	"[]edgeproto.DeviceSpec": "the devices as the ConfigSource last described them, kept for a pollerTick",
+	"*classGate":             "the class probe's pending class changes (the hysteresis), in memory",
+	"map[string]bool":        "which devices have a pass running (the info pass's one-at-a-time guard), in memory",
 	// Two database reads are left in collect halves. The CPU sampler's
 	// recorder reads a device's last stored uptime on its first sample, and
 	// the resolver reads the dns_servers table itself on an uncached lookup
@@ -137,7 +142,10 @@ var collectHalfForbidden = map[string]string{
 		"(InterfaceSnapshots, VLANStore, CounterReads)",
 	"DialTarget":      "a dial target from a device row: a collect half dials through its routeros.DedicatedExec",
 	"storedLoginDial": "dials with the stored login, reading the database: a collect half is given its routeros.DedicatedExec",
-	"LoadRecorder":    "the recorder holds the database: a collect half is given what it needs of it (SampleRecorder)",
+	"storedLoginConnect": "dials the pooled session with the stored login, reading the database: a collect half is " +
+		"given its routeros.DeviceConnect",
+	"applyNow":     "applies observations through ingest itself: a collect half reports to its Sink",
+	"LoadRecorder": "the recorder holds the database: a collect half is given what it needs of it (SampleRecorder)",
 	"LoadPresence": "reads the client cache's sightings and the bridge-table dumps from the database: a watch's " +
 		"presence comes judged in its edgeproto.ProbeSpec",
 	"HostPingSample": "builds the API's queries.PingSample through ingest: a collect half reports an " +
@@ -408,7 +416,7 @@ func seamField(expr ast.Expr, names map[string]string) bool {
 		case modulePath + "internal/edgeproto":
 			return e.Sel.Name == "Sink" || e.Sel.Name == "ConfigSource"
 		case modulePath + "internal/routeros":
-			return e.Sel.Name == "DeviceExec" || e.Sel.Name == "DedicatedExec"
+			return e.Sel.Name == "DeviceExec" || e.Sel.Name == "DedicatedExec" || e.Sel.Name == "DeviceConnect"
 		case modulePath + "internal/poller":
 			return e.Sel.Name == "Seams"
 		}

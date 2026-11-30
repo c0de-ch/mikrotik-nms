@@ -47,6 +47,19 @@ func (e PoolExec) Device(_ context.Context, deviceID string) Runner {
 	return nil
 }
 
+// DeviceConnect is DeviceExec for the read that opens a device's shared
+// session: the info pass (Tier 6), which every other loop waits for — it
+// dials a device the pool has never had, or one whose parameters were
+// forgotten (an edited address, port, TLS flag or login), where
+// DeviceExec.Device only reuses or redials a session the pool already knows.
+type DeviceConnect interface {
+	// Connect returns the link on deviceID's shared session, dialling and
+	// logging in first when there is none (within the dial deadlines and
+	// the pool's backoff). The error says why there is no session; the link
+	// is nil then and no read was sent.
+	Connect(ctx context.Context, deviceID string) (Runner, error)
+}
+
 // DedicatedExec is DeviceExec for a read too long for the shared session (a
 // speed-test download, a traceroute): every other read of the device would
 // wait behind it there, past its own deadline.

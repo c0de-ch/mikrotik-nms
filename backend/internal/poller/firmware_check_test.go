@@ -301,17 +301,6 @@ func TestFirmwareRefreshRetriesAFailedChannel(t *testing.T) {
 	}
 }
 
-// The feed is RouterOS 7's: a v6 device is never offered 7.x.
-func TestFirmwareV6DeviceIsNotOfferedV7(t *testing.T) {
-	releases := map[string]string{"stable": "7.17", "long-term": "7.12.2"}
-	if latest, avail := compareFirmware(releases, "long-term", "6.49.17"); avail || latest != nil {
-		t.Errorf("v6 on long-term: latest=%v avail=%v", latest, avail)
-	}
-	if _, avail := compareFirmware(releases, "stable", "7.16.2"); !avail {
-		t.Error("7.16.2 on stable should be offered 7.17")
-	}
-}
-
 // A device the job upgraded shows its new version at once: the job re-reads
 // the firmware facts on the session it verified the version on, rather than
 // leaving "update available" on the page until the next hourly info pass.

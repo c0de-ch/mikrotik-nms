@@ -1,14 +1,12 @@
 package poller
 
 import (
-	"fmt"
 	"log"
-	"strings"
 	"sync"
 	"time"
 
-	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/devclass"
+	"github.com/mikrotik-nms/backend/internal/edgeproto"
 )
 
 // classHysteresis is how long a probed class change must hold before it is
@@ -93,73 +91,52 @@ func (g *classGate) forget(keep map[string]bool) {
 	}
 }
 
-// probeClass derives dev's CPU class from the proplisted resource print and
-// stores it through the hysteresis: the first classification at once, a
-// change only after classHysteresis of agreeing probes. cpu-frequency is the
-// current, possibly scaled-down frequency, so the facts carry the highest one
-// ever seen. Every class change is logged once and written to the audit log
-// (action device_class_probed, no user: the system did it).
-func (m *Manager) probeClass(dev queries.Device, fields map[string]string, now time.Time) {
-	facts := devclass.ParseResourceFacts(fields)
-	if dev.CPUMHzMax != nil && *dev.CPUMHzMax > facts.CPUFrequencyMHz {
-		facts.CPUFrequencyMHz = *dev.CPUMHzMax
-	}
-	probed := devclass.Classify(facts)
-	current := dev.ProbedClass()
-	name := nonempty(dev.Identity, dev.Address)
-
-	verdict, started := m.classes.judge(dev.ID, current, probed, now)
-	switch verdict {
-	case classApply:
-		if err := queries.SetDeviceClass(m.db, dev.ID, probed, facts, now); err != nil {
-			log.Printf("poller: store class of %s: %v", name, err)
-			return
-		}
-		if probed == current {
-			return // a probe without facts on a never-classified device: recorded, no change
-		}
-		log.Printf("poller: %s is class %s (was %s): %s", name, probed, current, describeFacts(facts))
-		if _, err := queries.InsertAuditLog(m.db, &queries.AuditEntry{
-			Action: "device_class_probed", DeviceID: dev.ID,
-			Detail: fmt.Sprintf("%s → %s (%s)", current, probed, describeFacts(facts)),
-		}); err != nil {
-			log.Printf("poller: audit class change of %s: %v", name, err)
-		}
-	case classConfirm:
-		if err := queries.SetDeviceClass(m.db, dev.ID, current, facts, now); err != nil {
-			log.Printf("poller: store class of %s: %v", name, err)
-		}
-	case classHold:
-		if started != nil {
-			log.Printf("poller: %s probed as %s (%s); it stays %s unless the probes still say %s in %s",
-				name, probed, describeFacts(facts), current, probed, classHysteresis)
+// snapshot returns what restores deviceID's pending candidate to how it is
+// now: a probe whose class did not get stored must not have moved it.
+func (g *classGate) snapshot(deviceID string) (restore func()) {
+	g.mu.Lock()
+	cand, had := g.pending[deviceID]
+	g.mu.Unlock()
+	return func() {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		if had {
+			g.pending[deviceID] = cand
+		} else {
+			delete(g.pending, deviceID)
 		}
 	}
 }
 
-// describeFacts is a short form of the facts behind a class, for logs.
-func describeFacts(f devclass.ResourceFacts) string {
-	var parts []string
-	if f.BoardName != "" {
-		parts = append(parts, f.BoardName)
+// probe derives dev's CPU class from the proplisted resource print fields
+// and judges it against the stored class through the hysteresis: the class
+// the pass stores — the first classification at once, a change only after
+// classHysteresis of agreeing probes, an agreeing probe refreshing the stored
+// one — or nil when it stores none. cpu-frequency is the current, possibly
+// scaled-down frequency, so the facts carry the highest one ever seen.
+// restore undoes what the judgement did to the pending candidate, for a
+// store that failed.
+func (g *classGate) probe(dev edgeproto.DeviceSpec, fields map[string]string, now time.Time) (store *edgeproto.ClassProbe, restore func()) {
+	facts := devclass.ParseResourceFacts(fields)
+	if dev.CPUMHzMax > facts.CPUFrequencyMHz {
+		facts.CPUFrequencyMHz = dev.CPUMHzMax
 	}
-	if f.Architecture != "" {
-		parts = append(parts, f.Architecture)
+	probed := devclass.Classify(facts)
+	current, ok := devclass.ParseClass(string(dev.Class))
+	if !ok {
+		current = devclass.C0Unknown
 	}
-	switch {
-	case f.CPUCount == 1:
-		parts = append(parts, "1 core")
-	case f.CPUCount > 1:
-		parts = append(parts, fmt.Sprintf("%d cores", f.CPUCount))
+	restore = g.snapshot(dev.ID)
+	verdict, started := g.judge(dev.ID, current, probed, now)
+	switch verdict {
+	case classApply:
+		return &edgeproto.ClassProbe{Class: probed, Previous: current, Facts: facts, ProbedAt: now}, restore
+	case classConfirm:
+		return &edgeproto.ClassProbe{Class: current, Previous: current, Facts: facts, ProbedAt: now}, restore
 	}
-	if f.CPUFrequencyMHz > 0 {
-		parts = append(parts, fmt.Sprintf("%d MHz", f.CPUFrequencyMHz))
+	if started != nil {
+		log.Printf("poller: %s probed as %s (%s); it stays %s unless the probes still say %s in %s",
+			dev.Name, probed, facts.Describe(), current, probed, classHysteresis)
 	}
-	if f.TotalMemoryBytes > 0 {
-		parts = append(parts, fmt.Sprintf("%d MiB", f.TotalMemoryBytes>>20))
-	}
-	if len(parts) == 0 {
-		return "no facts"
-	}
-	return strings.Join(parts, ", ")
+	return nil, restore
 }

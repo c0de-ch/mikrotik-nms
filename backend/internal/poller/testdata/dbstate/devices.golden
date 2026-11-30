@@ -1,8 +1,7 @@
 # DB state after the fleet's hour: table devices, 5 rows.
 #
 # Written by: Manager.pollDevice (liveness) → queries.MarkDeviceOnline: status, last_seen, last_error
-#             Manager.refreshDeviceInfo (Tier 6) → queries.UpdateDeviceHealth: cpu_load, memory, uptime, last_seen; queries.UpdateDeviceInfo: platform, board, ros_version, firmware_version, architecture
-#             Manager.probeClass → queries.SetDeviceClass: device_class, class_probed_at, cpu_count, cpu_mhz_max
+#             InfoPoller.refresh (Tier 6) → ingest.Sink.Emit → ingest.ApplyDeviceInfoSeen → queries.SetDeviceClass: device_class, class_probed_at, cpu_count, cpu_mhz_max; queries.UpdateDeviceHealth: cpu_load, memory, uptime, last_seen; queries.UpdateDeviceInfo: platform, board, ros_version, firmware_version, architecture
 #             CPUSampler.sample (Tier 1) → ingest.Sink.Emit → ingest.ApplyDeviceLoadSeen → queries.UpdateDeviceLoad: cpu_load, memory_used, uptime
 # The hour:   the call-plan fleet of 5 fake devices (callplan_harness_test.go), every scheduled loop,
 #             one simulated hour and a minute from 2026-01-05 12:00 UTC; the devices' counters, CPU,
