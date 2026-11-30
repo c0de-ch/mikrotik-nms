@@ -67,7 +67,7 @@ type LoopEvent struct {
 	AcknowledgedAt *time.Time `json:"acknowledged_at"`
 }
 
-func UpsertBridgeStatus(db *sql.DB, b *BridgeStatus) error {
+func UpsertBridgeStatus(db DBTX, b *BridgeStatus) error {
 	stp := 0
 	if b.STPEnabled {
 		stp = 1
@@ -96,7 +96,7 @@ func UpsertBridgeStatus(db *sql.DB, b *BridgeStatus) error {
 	return err
 }
 
-func UpsertBridgePortStatus(db *sql.DB, p *BridgePortStatus) error {
+func UpsertBridgePortStatus(db DBTX, p *BridgePortStatus) error {
 	edge := 0
 	if p.Edge {
 		edge = 1
@@ -266,7 +266,7 @@ func DeleteStaleBridgeRows(db *sql.DB, deviceID string, cutoff time.Time) error 
 	return err
 }
 
-func InsertLoopEvent(db *sql.DB, e *LoopEvent) (int64, error) {
+func InsertLoopEvent(db DBTX, e *LoopEvent) (int64, error) {
 	res, err := db.Exec(
 		`INSERT INTO loop_events (device_id, event_type, severity, bridge_name, port_interface, mac_address, message)
 		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -336,7 +336,7 @@ func DeleteOldLoopEvents(db *sql.DB, cutoff time.Time) (int64, error) {
 
 // CountRecentLoopEvents returns the count of loop_events grouped by severity
 // since the cutoff. Used for the network health summary.
-func CountRecentLoopEvents(db *sql.DB, cutoff time.Time) (warn, critical int, err error) {
+func CountRecentLoopEvents(db DBTX, cutoff time.Time) (warn, critical int, err error) {
 	rows, err := db.Query(
 		`SELECT severity, COUNT(*) FROM loop_events WHERE recorded_at >= ? AND acknowledged = 0 GROUP BY severity`,
 		cutoff,

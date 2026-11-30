@@ -26,7 +26,7 @@ type VLANLabel struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
-func UpsertBridgeVLAN(db *sql.DB, v *BridgeVLAN) error {
+func UpsertBridgeVLAN(db DBTX, v *BridgeVLAN) error {
 	_, err := db.Exec(
 		`INSERT INTO bridge_vlans (id, device_id, bridge_name, vlan_ids, tagged, untagged,
 		   current_tagged, current_untagged, comment, last_polled)
