@@ -21,8 +21,9 @@ func MarkSeenInBridgeTable(db DBTX, deviceID string, seenAt time.Time) error {
 }
 
 // MarkSeenRegistered records that deviceID's wifi registration tables, read
-// at seenAt, listed the clients macs (any case).
-func MarkSeenRegistered(db *sql.DB, deviceID string, macs []string, seenAt time.Time) error {
+// at seenAt, listed the clients macs (any case), on its own or inside a
+// caller's transaction (db).
+func MarkSeenRegistered(db DBTX, deviceID string, macs []string, seenAt time.Time) error {
 	if len(macs) == 0 {
 		return nil
 	}

@@ -273,13 +273,8 @@ func TestWifiTrackerPerControllerCadenceAbsenceAndPause(t *testing.T) {
 	classFleet(t, db, map[string]devclass.Class{"ap3": devclass.C3, "ap1": devclass.C1, "held": devclass.C3})
 	const x, y, z = "02:00:00:00:A0:01", "02:00:00:00:A0:02", "02:00:00:00:A0:03"
 	runners := map[string]*fakeRunner{"ap3": wifiController(x), "ap1": wifiController(y), "held": wifiController(z)}
-	wt := NewWifiTracker(db, nil, ws.NewHub(), 30*time.Second)
 	clock := &testClock{t: at(12, 0, 0)}
-	wt.now = clock.now
-	wt.clock = newTierClock(NewScheduleRegistry())
-	wt.clock.phase = noJitter
-	wt.UseCadence(NewCadence(db, nil))
-	wt.runner = scriptedRunners(runners)
+	wt := newWifiUnderTest(t, db, ws.NewHub(), clock, runners)
 	regReads := func(id string) int { return runners[id].countCalls("/interface/wifi/registration-table/print") }
 
 	wt.poll(context.Background())

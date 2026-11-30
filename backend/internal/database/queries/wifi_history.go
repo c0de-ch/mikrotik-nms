@@ -29,7 +29,9 @@ type WifiHistoryEntry struct {
 	RecordedAt time.Time `json:"recorded_at"`
 }
 
-func InsertWifiHistory(db *sql.DB, e *WifiHistoryEntry) error {
+// InsertWifiHistory stores e as it is, on its own or inside a caller's
+// transaction (db).
+func InsertWifiHistory(db DBTX, e *WifiHistoryEntry) error {
 	_, err := db.Exec(
 		`INSERT INTO wifi_history (mac_address, ip_address, host_name, ap_name, ssid, band, channel, signal, tx_rate, rx_rate, event, controller_id, source, reason)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,

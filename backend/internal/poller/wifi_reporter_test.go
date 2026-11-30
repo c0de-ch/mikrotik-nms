@@ -3,7 +3,6 @@ package poller
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/devclass"
@@ -26,13 +25,8 @@ func TestWifiTrackerRecordsTheReportingDevice(t *testing.T) {
 	if err := queries.UpsertMACLookup(db, &queries.MACLookup{MACAddress: x, IPAddress: "192.0.2.60", Source: "arp", DeviceName: "router", DeviceID: "probe"}); err != nil {
 		t.Fatal(err)
 	}
-	wt := NewWifiTracker(db, nil, ws.NewHub(), 30*time.Second)
 	clock := &testClock{t: at(12, 0, 0)}
-	wt.now = clock.now
-	wt.clock = newTierClock(NewScheduleRegistry())
-	wt.clock.phase = noJitter
-	wt.UseCadence(NewCadence(db, nil))
-	wt.runner = scriptedRunners(map[string]*fakeRunner{"ctl": ctl})
+	wt := newWifiUnderTest(t, db, ws.NewHub(), clock, map[string]*fakeRunner{"ctl": ctl})
 
 	wt.poll(context.Background()) // first read: the client joins
 	clock.set(at(12, 0, 31))
