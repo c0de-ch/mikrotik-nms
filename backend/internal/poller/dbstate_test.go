@@ -165,8 +165,9 @@ var dbTables = []dbTable{
 	},
 	{
 		name: "device_minutes",
-		writers: []string{"LoadRecorder.FlushMinutes (the port-stats collector's CoverageSink, from " +
-			"PortStatsCollector.flush) → queries.UpsertDeviceMinutes; fed by the collector's Tier 0 coverage, " +
+		writers: []string{"PortStatsCollector.flush (rows from LoadRecorder.MinuteRows, the collector's " +
+			"DeviceMinuteRows) → ingest.Sink.Emit → ingest.ApplyDeviceMinutesSeen → queries.UpsertDeviceMinutes; " +
+			"fed by the collector's Tier 0 coverage, " +
 			"LivenessPoller.check → LoadRecorder.NoteLiveness, CPUSampler.sample / samplePost → " +
 			"LoadRecorder.AddSample / AddPostSample, and the routeros observer → LoadRecorder.Command / Session"},
 		times: map[string]dbClock{"bucket": simClock},
@@ -209,9 +210,10 @@ var dbTables = []dbTable{
 		times: map[string]dbClock{"last_polled": sqliteNow},
 	},
 	{
-		name:    "interfaces",
-		writers: []string{"PortStatsCollector.syncInventory (Tier 0) → queries.SyncInterfaces"},
-		times:   map[string]dbClock{"last_updated": sqliteNow},
+		name: "interfaces",
+		writers: []string{"PortStatsCollector.syncInventory (Tier 0) → ingest.Sink.Emit → ingest.ApplyInterfacesSeen → " +
+			"queries.SyncInterfaces"},
+		times: map[string]dbClock{"last_updated": sqliteNow},
 	},
 	{
 		name:    "links",
@@ -260,9 +262,10 @@ var dbTables = []dbTable{
 		times: map[string]dbClock{"bucket": simClock},
 	},
 	{
-		name:    "port_stats_1m",
-		writers: []string{"PortStatsCollector.flush → queries.InsertPortStats1m"},
-		times:   map[string]dbClock{"bucket": simClock},
+		name: "port_stats_1m",
+		writers: []string{"PortStatsCollector.flush → ingest.Sink.Emit → ingest.ApplyPortMinutesSeen → " +
+			"queries.InsertPortStats1m"},
+		times: map[string]dbClock{"bucket": simClock},
 		summary: &dbSummary{
 			series: []string{"device_id", "interface_name"},
 			// A C3 router's port without drop and error counters (read every

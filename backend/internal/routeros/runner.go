@@ -77,3 +77,20 @@ func CountOnly(run Runner, command string) (int, error) {
 	}
 	return n, nil
 }
+
+// CountingRunner is inner with onCommand called before each command it
+// runs: a caller that counts the commands it sends a device (the port-stats
+// collector's per-minute command count) wraps its link in one.
+func CountingRunner(inner Runner, onCommand func()) Runner {
+	return countingRunner{inner: inner, onCommand: onCommand}
+}
+
+type countingRunner struct {
+	inner     Runner
+	onCommand func()
+}
+
+func (r countingRunner) Run(command string, args ...string) (*ros.Reply, error) {
+	r.onCommand()
+	return r.inner.Run(command, args...)
+}

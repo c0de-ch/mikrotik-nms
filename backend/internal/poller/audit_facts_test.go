@@ -58,7 +58,7 @@ func TestBridgeReadStoresHWAndHorizonForTheAudit(t *testing.T) {
 // only a rate that rests on two comparable readings: a first read, a counter
 // reset and a gap leave the port without one.
 func TestDeviceRatesOnlyFromTwoComparableReadings(t *testing.T) {
-	c := NewPortStatsCollector(nil, nil, nil)
+	c := testPortStats(nil, nil)
 	const iv = 15 * time.Second
 	ingest := func(ts time.Time, rows ...routeros.InterfaceStats) { c.ingest("d1", rows, ts, iv) }
 

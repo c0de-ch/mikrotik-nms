@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/mikrotik-nms/backend/internal/database/queries"
+	"github.com/mikrotik-nms/backend/internal/edgeproto"
 	"github.com/mikrotik-nms/backend/internal/routeros"
 )
 
@@ -103,15 +104,14 @@ type loadDevice struct {
 
 // LoadRecorder aggregates, per device and minute, the NMS's own commands
 // (it is the routeros.Observer), the liveness results, the admin pause and
-// the CPU samples, and writes them — joined with the port-stats collector's
-// Tier 0 coverage — as device_minutes rows when a minute becomes final
-// (it is the collector's CoverageSink). Everything before that is in memory:
+// the CPU samples, and hands them — joined with the port-stats collector's
+// Tier 0 coverage — as device_minutes rows to the collector when a minute
+// becomes final (it is the collector's DeviceMinuteRows; the collector emits
+// them). Everything before that is in memory:
 // the observer callbacks only take a mutex and add to counters. Safe for
 // concurrent use.
 type LoadRecorder struct {
 	db *sql.DB
-
-	flushMu sync.Mutex // one flush at a time
 
 	mu             sync.Mutex
 	started        time.Time // rows are written from this minute on
@@ -360,34 +360,35 @@ func (r *LoadRecorder) CPUOf(deviceID string) (CPUReading, bool) {
 	return CPUReading{}, false
 }
 
-// FlushMinutes implements CoverageSink: the minutes before through are
-// final, and every managed device gets its row for each of them — covered
+// MinuteRows implements DeviceMinuteRows: the minutes before through are
+// final, and every device in devices gets its row for each of them — covered
 // when coverage says a Tier 0 interval spans part of the minute, otherwise an
-// explicit gap with its reason. Minutes are written once: a boundary that did
-// not advance writes nothing. On a database error the minutes are logged and
-// dropped, like the port rows of the same flush.
-func (r *LoadRecorder) FlushMinutes(through time.Time, coverage []DeviceMinuteCoverage) {
+// explicit gap with its reason. Minutes are handed out once: a boundary that
+// did not advance gives none, and the recorder forgets them whether or not
+// the caller manages to store them (like the port rows of the same flush).
+// The devices are listed (list) only when there are minutes to hand out; a
+// list that fails — listed false — gives no rows and keeps the recorder's
+// memory of every device, one that succeeds forgets the devices not in it.
+// It writes nothing.
+func (r *LoadRecorder) MinuteRows(through time.Time, coverage []DeviceMinuteCoverage,
+	list func() (devices []string, listed bool)) []edgeproto.DeviceMinute {
 	through = through.UTC().Truncate(time.Minute)
-	r.flushMu.Lock()
-	defer r.flushMu.Unlock()
-
 	r.mu.Lock()
 	from := r.flushedThrough
+	r.mu.Unlock()
 	if from.IsZero() {
 		from = r.started.UTC().Truncate(time.Minute)
 	}
-	r.mu.Unlock()
 	if !through.After(from) {
-		return
+		return nil
 	}
 	if through.Sub(from) > maxLoadBackfill {
 		from = through.Add(-maxLoadBackfill)
 	}
+	devices, listed := list()
 
-	devices, err := queries.ListDevices(r.db)
-	if err != nil {
-		log.Printf("poller load: list devices: %v", err)
-	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 
 	type covKey struct {
 		minute int64
@@ -398,19 +399,18 @@ func (r *LoadRecorder) FlushMinutes(through time.Time, coverage []DeviceMinuteCo
 		cov[covKey{c.Minute.Unix(), c.DeviceID}] = c
 	}
 
-	r.mu.Lock()
 	keep := make(map[string]bool, len(devices))
-	for _, dev := range devices {
-		keep[dev.ID] = true
-		if d := r.devs[dev.ID]; d != nil {
-			r.creditLivenessLocked(dev.ID, d, through)
+	for _, id := range devices {
+		keep[id] = true
+		if d := r.devs[id]; d != nil {
+			r.creditLivenessLocked(id, d, through)
 		}
 	}
-	rows := make([]queries.DeviceMinute, 0, len(devices)*int(through.Sub(from)/time.Minute))
+	rows := make([]edgeproto.DeviceMinute, 0, len(devices)*int(through.Sub(from)/time.Minute))
 	for m := from; m.Before(through); m = m.Add(time.Minute) {
 		accs := r.minutes[m.Unix()]
-		for _, dev := range devices {
-			rows = append(rows, deviceMinuteRow(dev.ID, m, accs[dev.ID], cov[covKey{m.Unix(), dev.ID}]))
+		for _, id := range devices {
+			rows = append(rows, deviceMinuteRow(id, m, accs[id], cov[covKey{m.Unix(), id}]))
 		}
 	}
 	r.flushedThrough = through
@@ -419,45 +419,42 @@ func (r *LoadRecorder) FlushMinutes(through time.Time, coverage []DeviceMinuteCo
 			delete(r.minutes, unix)
 		}
 	}
-	if err == nil {
+	if listed {
 		for id := range r.devs {
 			if !keep[id] {
 				delete(r.devs, id)
 			}
 		}
 	}
-	r.mu.Unlock()
-
-	if err := queries.UpsertDeviceMinutes(r.db, rows); err != nil {
-		log.Printf("poller load: write %d device-minutes: %v", len(rows), err)
-	}
+	return rows
 }
 
 // deviceMinuteRow builds one row from what the recorder accumulated (acc, nil
 // = nothing happened) and the collector's Tier 0 coverage of the minute.
-func deviceMinuteRow(deviceID string, minute time.Time, acc *loadMinute, cov DeviceMinuteCoverage) queries.DeviceMinute {
+func deviceMinuteRow(deviceID string, minute time.Time, acc *loadMinute, cov DeviceMinuteCoverage) edgeproto.DeviceMinute {
 	if acc == nil {
 		acc = &loadMinute{}
 	}
-	row := queries.DeviceMinute{
-		DeviceID:   deviceID,
-		Bucket:     minute,
-		PolledS:    wholeSeconds(cov.PolledSeconds),
-		Tier0OK:    int64(cov.Reads),
-		ReachableS: wholeSeconds(acc.reachable),
-		Paused:     acc.paused,
-		CPUSum:     acc.cpuSum, CPUSamples: acc.cpuSamples, CPUMax: acc.cpuMax,
-		CPUPost: acc.cpuPost, FreeMemoryMin: acc.freeMin, UptimeS: acc.uptime, Rebooted: acc.rebooted,
-		NMSCmds: acc.cmds, NMSWallMs: acc.wallMs, NMSRows: acc.rows,
+	row := edgeproto.DeviceMinute{
+		DeviceID:         deviceID,
+		Minute:           minute,
+		PolledSeconds:    wholeSeconds(cov.PolledSeconds),
+		Tier0OK:          int64(cov.Reads),
+		ReachableSeconds: wholeSeconds(acc.reachable),
+		Paused:           acc.paused,
+		CPUSum:           acc.cpuSum, CPUSamples: acc.cpuSamples, CPUMax: acc.cpuMax,
+		CPUPost: nullable(acc.cpuPost), FreeMemoryMin: nullable(acc.freeMin), UptimeSeconds: nullable(acc.uptime),
+		Rebooted: acc.rebooted,
+		NMSCmds:  acc.cmds, NMSWallMs: acc.wallMs, NMSRows: acc.rows,
 		NMSTimeouts: acc.timeouts, NMSReconnects: acc.reconnects,
 	}
-	if row.PolledS > 0 {
+	if row.PolledSeconds > 0 {
 		return row
 	}
 	switch {
 	case acc.paused:
 		row.GapReason = queries.GapPaused
-	case acc.liveKnown && row.ReachableS == 0:
+	case acc.liveKnown && row.ReachableSeconds == 0:
 		row.GapReason = queries.GapUnreachable
 	case cov.Failed > 0:
 		row.GapReason = queries.GapReadFailed
@@ -469,6 +466,15 @@ func deviceMinuteRow(deviceID string, minute time.Time, acc *loadMinute, cov Dev
 		row.GapReason = queries.GapNotPolled
 	}
 	return row
+}
+
+// nullable is v as a pointer: nil when v is NULL.
+func nullable(v sql.NullInt64) *int64 {
+	if !v.Valid {
+		return nil
+	}
+	n := v.Int64
+	return &n
 }
 
 // wholeSeconds rounds the seconds of a minute to 0..60; any coverage at all

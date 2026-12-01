@@ -249,9 +249,9 @@ func TestLoadRecorderCPUSamples(t *testing.T) {
 func TestCollectorCoverageBecomesDeviceMinutesAndHours(t *testing.T) {
 	run := switchRunner("1000")
 	c, clock := newTestPortStats(t, run)
-	r := NewLoadRecorder(c.db)
+	r := NewLoadRecorder(c.db())
 	r.started = at(10, 58, 0)
-	c.UseCoverageSink(r)
+	c.UseDeviceMinutes(r)
 	const iv = 15 * time.Second
 
 	clock.set(at(10, 58, 5))
@@ -264,17 +264,17 @@ func TestCollectorCoverageBecomesDeviceMinutesAndHours(t *testing.T) {
 		rx += 15_000
 	}
 
-	if m := minuteRow(t, c.db, "sw", at(10, 58, 0)); m.PolledS != 55 || m.Tier0OK != 4 || m.GapReason != "" {
+	if m := minuteRow(t, c.db(), "sw", at(10, 58, 0)); m.PolledS != 55 || m.Tier0OK != 4 || m.GapReason != "" {
 		t.Errorf("10:58 = %+v, want 55 s polled by 4 reads", m)
 	}
-	if m := minuteRow(t, c.db, "sw", at(10, 59, 0)); m.PolledS != 60 || m.Tier0OK != 4 {
+	if m := minuteRow(t, c.db(), "sw", at(10, 59, 0)); m.PolledS != 60 || m.Tier0OK != 4 {
 		t.Errorf("10:59 = %+v, want a fully covered minute", m)
 	}
-	hours, err := queries.ListDeviceHours(c.db, "sw", at(10, 0, 0), at(11, 0, 0))
+	hours, err := queries.ListDeviceHours(c.db(), "sw", at(10, 0, 0), at(11, 0, 0))
 	if err != nil || len(hours) != 1 || hours[0].CoveredS != 115 {
 		t.Fatalf("device_hours = %+v (err %v), want hour 10 with 115 s covered", hours, err)
 	}
-	ports, err := queries.GetPortStatsSeries(c.db, queries.PortStats1h, "sw", "ether1", at(10, 0, 0), at(11, 0, 0))
+	ports, err := queries.GetPortStatsSeries(c.db(), queries.PortStats1h, "sw", "ether1", at(10, 0, 0), at(11, 0, 0))
 	if err != nil || len(ports) != 1 || ports[0].CoveredS != nullInt(115) || ports[0].RxBytes != 7*15_000+10_000 {
 		t.Fatalf("port_stats_1h = %+v (err %v), want the device's 115 covered seconds", ports, err)
 	}
@@ -328,7 +328,7 @@ func TestDeviceMinutesAreNotWrittenWithoutPolling(t *testing.T) {
 	mustCreateDevice(t, db, &queries.Device{ID: "d1", Identity: "d1", Address: "192.0.2.1", Status: "online"})
 	cfg := &config.Config{Pollers: config.PollersOff, RetentionInterval: time.Hour, HealthInterval: 30 * time.Second}
 	m := NewManager(db, routeros.NewPool(), ws.NewHub(), cfg)
-	if m.portStats.sink != CoverageSink(m.load) {
+	if m.portStats.rows != DeviceMinuteRows(m.load) {
 		t.Fatal("the manager must hand the collector's coverage to the load recorder")
 	}
 	// Whatever the recorder holds, and however long ago it started.

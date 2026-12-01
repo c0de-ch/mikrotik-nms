@@ -133,19 +133,23 @@ func NewManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cfg *config.Config
 	// what has been in force, before any loop reads them.
 	AdoptIntervalSettings(db, cfg)
 	m := &Manager{
-		db:        db,
-		pool:      pool,
-		hub:       hub,
-		cfg:       cfg,
-		portStats: NewPortStatsCollector(db, pool, hub),
-		flows:     flow.New(db, pool, hub, flowCfg),
-		cadence:   NewCadence(db, cfg),
-		floors:    newFloors(db, cfg),
-		caps:      NewCapabilityCache(),
+		db:      db,
+		pool:    pool,
+		hub:     hub,
+		cfg:     cfg,
+		flows:   flow.New(db, pool, hub, flowCfg),
+		cadence: NewCadence(db, cfg),
+		floors:  newFloors(db, cfg),
+		caps:    NewCapabilityCache(),
 	}
 	// The seams of the loops split into collect and apply halves: their
 	// cadence and pause are this schedule's, judged on the loops' clock.
 	m.seams = monolithSeams(db, pool, hub, m.cadence, m.clock)
+	// The one interface read, built on the seams: its devices, cadence and
+	// pause from Config, its rows to the Sink, its port snapshot handed to
+	// the Sink live (published on traffic.ports). A panic in a device's
+	// reads closes its pooled session.
+	m.portStats = NewPortStatsCollector(m.seams, closePooledSession(pool), m.clock)
 	// The topology loop's reads: the interface types and running tunnels come
 	// from the port-stats snapshot below, the loop's clock is the manager's.
 	m.topoReads = NewTopologyPoller(m.seams, m.portStats, m.clock)
@@ -159,9 +163,6 @@ func NewManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cfg *config.Config
 	m.hostReads = NewHostsPoller(hostsSeams(m.seams, m.portStats), m.portStats, m.portStats, closePooledSession(pool), m.clock)
 	m.clients = NewClientRefresher(db, pool, resolver.New(db), m.caps, m.cadence)
 	m.firmware = NewFirmwareChecker(db, hub)
-	// One schedule for every loop: the class cadences, floored by the
-	// fleet-wide settings and env vars, and the per-device pause.
-	m.portStats.UseCadence(m.cadence)
 	// The port-stats collector's Tier 0 read is the one interface print:
 	// the flow ifIndex sync (here), the port monitor and the uplink pass
 	// (Start, topology) read its snapshot instead of printing again; its
@@ -169,11 +170,12 @@ func NewManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cfg *config.Config
 	m.flows.UseIfaceSource(m.portStats)
 	// The flow plan and point facing judge egress rows as the map does.
 	m.flows.UseUplinkAge(UplinkAge(m.cadence))
-	// Device load: the recorder gets the collector's Tier 0 coverage on
-	// every flush and writes the device-minutes; the sampler adds the CPU.
+	// Device load: the recorder turns the collector's Tier 0 coverage of
+	// every flush into the device-minutes the flush emits; the sampler adds
+	// the CPU.
 	m.load = NewLoadRecorder(db)
 	m.load.SetLivenessSpan(3 * cfg.HealthInterval)
-	m.portStats.UseCoverageSink(m.load)
+	m.portStats.UseDeviceMinutes(m.load)
 	// The jobs that need no device: built here so the harness and the tests
 	// step the very scheduler Start runs.
 	m.wireCentralJobs()

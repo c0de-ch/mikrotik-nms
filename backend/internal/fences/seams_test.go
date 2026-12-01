@@ -72,6 +72,8 @@ var collectHalves = []string{
 	"internal/poller/login_watch.go",
 	"internal/poller/network_health.go",
 	"internal/poller/port_monitor.go",
+	"internal/poller/portstats.go",
+	"internal/poller/portstats_device.go",
 	"internal/poller/speedtest.go",
 	"internal/poller/topology_poller.go",
 	"internal/poller/wifi.go",
@@ -168,6 +170,18 @@ var collectHalfFieldTypes = map[string]string{
 	"map[string]*regRead": "each controller's latest registration read, in memory",
 	"atomic.Pointer[map[string]WifiReading]": "the current registration reads by client, published in memory for " +
 		"Reading (the connectivity loop's WifiReadings)",
+	// The port-stats collector.
+	"bool":                                  "a flag kept in memory (the port-stats collector's rates ready / changed since the last publication)",
+	"map[portStatsKey]*portCounterSample":   "each interface's previous counter reading and its rates, in memory",
+	"map[int64]map[portStatsKey]*minuteAcc": "the port minutes not yet flushed, accumulated in memory",
+	"map[int64]map[string]*devMinuteAcc":    "each device's Tier 0 coverage of the minutes not yet flushed, in memory",
+	"map[string]*deviceState": "the port-stats collector's per-device memory: the interface snapshot, the Tier 4a and " +
+		"VLAN rows, its read slots, the inventory last reported and the commands counted",
+	"DeviceMinuteRows": "turns the coverage of the flushed minutes into device-minutes (LoadRecorder.MinuteRows, its " +
+		"one method): it computes from the recorder's memory — the devices listed by the func the collector hands " +
+		"it —, returns the rows for the collector to emit and writes nothing",
+	"portRollup": "the hourly rollup's triggers (Scheduler.Begun / Trigger of the central port-rollup job in the " +
+		"monolith) and how far it got: the job is central's, the collect half only says when a flush crossed an hour",
 }
 
 // collectHalfQueries are the names of internal/database/queries a collect
@@ -180,12 +194,9 @@ var collectHalfQueries = map[string]string{
 // use, with why: each one reaches the database or a device session around
 // the seams.
 var collectHalfForbidden = map[string]string{
-	"poolRunner":     "a pooled session of its own: a collect half's device link is the routeros.DeviceExec it is given",
-	"deviceRunner":   "the port-stats collector's pooled session: a collect half's device link is the routeros.DeviceExec it is given",
-	"settingSeconds": "reads app_settings itself: a collect half reads its settings through ConfigSource.Setting",
-	"Manager":        "the manager holds the database and the pool: a collect half is built from its Seams and what the wiring hands it",
-	"PortStatsCollector": "the collector holds the database and the pool: a collect half is given what it needs of it " +
-		"(InterfaceSnapshots, VLANStore, CounterReads)",
+	"poolRunner":      "a pooled session of its own: a collect half's device link is the routeros.DeviceExec it is given",
+	"settingSeconds":  "reads app_settings itself: a collect half reads its settings through ConfigSource.Setting",
+	"Manager":         "the manager holds the database and the pool: a collect half is built from its Seams and what the wiring hands it",
 	"DialTarget":      "a dial target from a device row: a collect half dials through its routeros.DedicatedExec",
 	"storedLoginDial": "dials with the stored login, reading the database: a collect half is given its routeros.DedicatedExec",
 	"storedLoginConnect": "dials the pooled session with the stored login, reading the database: a collect half is " +

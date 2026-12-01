@@ -24,7 +24,6 @@ const devicePackage = "internal/routeros"
 // seam stops exposing library types. Nothing may be added here.
 var libraryImportsToRemove = map[string]string{
 	"internal/poller/firmware.go":                 "*ros.Client of a one-shot firmware session",
-	"internal/poller/portstats_device.go":         "*ros.Reply in a read helper's signature",
 	"internal/flow/ifsync.go":                     "*ros.Reply in a read helper's signature",
 	"internal/hygiene/hygienetest/personality.go": "test support: scripts replies for the Runner seam",
 }

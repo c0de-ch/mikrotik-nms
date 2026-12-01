@@ -1,13 +1,11 @@
 package poller
 
 import (
-	"database/sql"
+	"context"
 	"log"
 	"time"
 
-	ros "github.com/go-routeros/routeros/v3"
-	"github.com/mikrotik-nms/backend/internal/database/queries"
-	"github.com/mikrotik-nms/backend/internal/devclass"
+	"github.com/mikrotik-nms/backend/internal/edgeproto"
 	"github.com/mikrotik-nms/backend/internal/routeros"
 )
 
@@ -129,7 +127,7 @@ func (c *PortStatsCollector) deviceLocked(deviceID string) *deviceState {
 }
 
 // forgetDevicesNotIn drops the state of devices that no longer exist.
-func (c *PortStatsCollector) forgetDevicesNotIn(devices []queries.Device) {
+func (c *PortStatsCollector) forgetDevicesNotIn(devices []edgeproto.DeviceSpec) {
 	keep := make(map[string]bool, len(devices))
 	for _, d := range devices {
 		keep[d.ID] = true
@@ -267,24 +265,23 @@ func inventoryOf(s routeros.InterfaceStats) inventoryRow {
 	return inventoryRow{typ: s.Type, mac: s.MAC, comment: s.Comment, mtu: s.MTU, running: s.Running, disabled: s.Disabled}
 }
 
-func interfaceRow(deviceID string, s routeros.InterfaceStats) queries.Interface {
-	mtu := s.MTU
-	return queries.Interface{
-		ID: deviceID + ":" + s.Name, DeviceID: deviceID, Name: s.Name, Type: s.Type,
-		MACAddress: s.MAC, MTU: &mtu, Running: s.Running, Disabled: s.Disabled, Comment: s.Comment,
+func interfaceRow(s routeros.InterfaceStats) edgeproto.Interface {
+	return edgeproto.Interface{
+		Name: s.Name, Type: s.Type, MAC: s.MAC, MTU: s.MTU, Running: s.Running, Disabled: s.Disabled, Comment: s.Comment,
 	}
 }
 
 // syncInventory keeps the interfaces table in step with a Tier 0 read taken
-// at t — the job the hourly info pass's own /interface/print used to do. A
-// row is upserted when one of its inventory fields changed since the last
-// write, and every row at least each inventoryRefresh (and on the first read
-// after startup). The device's rows the print no longer lists — interfaces
-// removed or renamed, dynamic CAPsMAN radios that went away — are pruned in
-// the same transaction, with the same guard as before: an empty print never
-// wipes a device.
-func (c *PortStatsCollector) syncInventory(dev queries.Device, stats []routeros.InterfaceStats, t time.Time) {
-	if c.db == nil || len(stats) == 0 {
+// at t — the job the hourly info pass's own /interface/print used to do —
+// through one KindInterfacesSeen. A row is upserted when one of its inventory
+// fields changed since the last stored report, and every row at least each
+// inventoryRefresh (and on the first read after startup). The device's rows
+// the print no longer lists — interfaces removed or renamed, dynamic CAPsMAN
+// radios that went away — are pruned in the same Emit, with the same guard as
+// before: an empty print never wipes a device. What was reported is
+// remembered only once the Emit succeeded.
+func (c *PortStatsCollector) syncInventory(dev edgeproto.DeviceSpec, stats []routeros.InterfaceStats, t time.Time) {
+	if c.sink == nil || len(stats) == 0 {
 		return
 	}
 	current := make(map[string]inventoryRow, len(stats))
@@ -299,10 +296,10 @@ func (c *PortStatsCollector) syncInventory(dev queries.Device, stats []routeros.
 	c.mu.Lock()
 	st := c.deviceLocked(dev.ID)
 	full := st.inv == nil || t.Sub(st.invAt) >= inventoryRefresh
-	var upserts []queries.Interface
+	var upserts []edgeproto.Interface
 	for _, s := range stats {
 		if prev, ok := st.inv[s.Name]; full || !ok || prev != inventoryOf(s) {
-			upserts = append(upserts, interfaceRow(dev.ID, s))
+			upserts = append(upserts, interfaceRow(s))
 		}
 	}
 	gone := false
@@ -321,13 +318,11 @@ func (c *PortStatsCollector) syncInventory(dev queries.Device, stats []routeros.
 	if full || gone {
 		keep = names
 	}
-	pruned, err := queries.SyncInterfaces(c.db, dev.ID, upserts, keep)
+	err := c.sink.Emit(context.WithoutCancel(context.Background()), nil, edgeproto.Observation{
+		Kind: edgeproto.KindInterfacesSeen, Subject: dev.ID, Body: edgeproto.InterfacesSeen{Upserts: upserts, Keep: keep}})
 	if err != nil {
-		c.logThrottled("inventory:"+dev.ID, "poller portstats: store interfaces of %s: %v", dev.Identity, err)
+		c.logThrottled("inventory:"+dev.ID, "poller portstats: store interfaces of %s: %v", dev.Name, err)
 		return // retried with the next read: inv still holds the last write
-	}
-	if pruned > 0 {
-		log.Printf("poller portstats: pruned %d stale interfaces of %s", pruned, dev.Identity)
 	}
 	c.mu.Lock()
 	if st := c.devs[dev.ID]; st != nil {
@@ -339,28 +334,36 @@ func (c *PortStatsCollector) syncInventory(dev queries.Device, stats []routeros.
 	c.mu.Unlock()
 }
 
-// countingRunner forwards to a device's pooled client and counts every
-// command against the device (DeviceIfaces.CommandsLastMinute): the
-// collector's own reads (deviceRunner) and the hosts reads (countingExec).
-type countingRunner struct {
-	c        *PortStatsCollector
-	deviceID string
-	inner    routeros.Runner
-}
-
-func (r countingRunner) Run(command string, args ...string) (*ros.Reply, error) {
-	r.c.countCommand(r.deviceID, r.c.now())
-	return r.inner.Run(command, args...)
-}
-
-// deviceRunner returns deviceID's counted device link, or errNoClient when
-// the pool holds no connection for it.
-func (c *PortStatsCollector) deviceRunner(deviceID string) (routeros.Runner, error) {
-	run := c.runner(deviceID)
+// countedLink returns deviceID's link from Exec with every command on it
+// counted against the device (DeviceIfaces.CommandsLastMinute), or
+// errNoClient when there is no session now.
+func (c *PortStatsCollector) countedLink(deviceID string) (routeros.Runner, error) {
+	run := c.exec.Device(context.Background(), deviceID)
 	if run == nil {
 		return nil, errNoClient
 	}
-	return countingRunner{c: c, deviceID: deviceID, inner: run}, nil
+	return c.counting(deviceID, run), nil
+}
+
+// counting is run with every command on it counted against deviceID: the
+// collector's own reads (countedLink) and the hosts reads (hostsSeams).
+func (c *PortStatsCollector) counting(deviceID string, run routeros.Runner) routeros.Runner {
+	return routeros.CountingRunner(run, func() { c.countCommand(deviceID, c.now()) })
+}
+
+// deviceIDs lists the managed devices' IDs for a flush's device-minutes;
+// listed is false when Config could not list them.
+func (c *PortStatsCollector) deviceIDs() (ids []string, listed bool) {
+	devices, err := c.config.Devices()
+	if err != nil {
+		log.Printf("poller load: list devices: %v", err)
+		return nil, false
+	}
+	ids = make([]string, 0, len(devices))
+	for _, d := range devices {
+		ids = append(ids, d.ID)
+	}
+	return ids, true
 }
 
 // countCommand records one RouterOS command issued to deviceID at t.
@@ -377,73 +380,4 @@ func (c *PortStatsCollector) countCommand(deviceID string, t time.Time) {
 		st.cmdPrev, st.cmdCount, st.cmdMinute = 0, 0, m
 	}
 	st.cmdCount++
-}
-
-// minPortHostsWindow is the shortest a device's FDB rows stay current.
-const minPortHostsWindow = 15 * time.Minute
-
-// portHostsWindow is how long dev's FDB rows count as current: three of its
-// dump intervals (its class cadence floored by port_hosts_interval), at least
-// 15 min.
-func portHostsWindow(cs CadenceSource, dev queries.Device, now time.Time) time.Duration {
-	return max(3*cs.Interval(dev, devclass.TierBridgeHosts, now), minPortHostsWindow)
-}
-
-// portHostsCutoffs is, per device, the oldest last_seen of an FDB row that is
-// current at now: now minus the device's window — or, while the device is
-// paused, its newest dump minus the window, so the rows do not age during
-// the pause. Devices without a known dump time are cut at now − window.
-func portHostsCutoffs(cs CadenceSource, devices []queries.Device, newest map[string]time.Time, now time.Time) map[string]time.Time {
-	cut := make(map[string]time.Time, len(devices))
-	for _, d := range devices {
-		anchor := now
-		if last, ok := newest[d.ID]; ok && cs.Paused(d, now) {
-			anchor = last
-		}
-		cut[d.ID] = anchor.Add(-portHostsWindow(cs, d, now))
-	}
-	return cut
-}
-
-// earliest is the oldest of cutoffs (now when there are none).
-func earliest(cutoffs map[string]time.Time, now time.Time) time.Time {
-	oldest := now
-	for _, t := range cutoffs {
-		if t.Before(oldest) {
-			oldest = t
-		}
-	}
-	return oldest
-}
-
-// FreshPortHosts returns the port_hosts rows current at now, judged per
-// device: seen within three of the device's own dump intervals (at least
-// 15 min), and for a paused device within that window of its newest dump —
-// a fleet-wide window would call a weak switch's rows (dumped every 15 min)
-// stale between dumps and age a paused device's rows away. Rows of devices
-// no longer managed are dropped. cs nil = the fleet-wide schedule.
-func FreshPortHosts(db *sql.DB, cs CadenceSource, now time.Time) ([]queries.PortHost, error) {
-	if cs == nil {
-		cs = newFleetCadence(db)
-	}
-	devices, err := queries.ListDevices(db)
-	if err != nil {
-		return nil, err
-	}
-	newest, err := queries.LatestPortHostsDumps(db)
-	if err != nil {
-		return nil, err
-	}
-	cut := portHostsCutoffs(cs, devices, newest, now)
-	rows, err := queries.ListPortHosts(db, earliest(cut, now), "")
-	if err != nil {
-		return nil, err
-	}
-	out := rows[:0]
-	for _, h := range rows {
-		if c, ok := cut[h.DeviceID]; ok && !h.LastSeen.Before(c) {
-			out = append(out, h)
-		}
-	}
-	return out, nil
 }

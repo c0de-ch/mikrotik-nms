@@ -71,19 +71,21 @@ func nullIf(valid bool, v int64) any {
 	return v
 }
 
-// UpsertDeviceMinutes writes rows in one transaction, replacing a minute
-// already stored. Rows of a device that no longer exists are skipped.
-func UpsertDeviceMinutes(db *sql.DB, rows []DeviceMinute) error {
+// UpsertDeviceMinutes writes rows all or none, replacing a minute already
+// stored: in a transaction of its own when db is the database, in the
+// caller's otherwise. Rows of a device that no longer exists are skipped.
+func UpsertDeviceMinutes(db DBTX, rows []DeviceMinute) error {
 	if len(rows) == 0 {
 		return nil
 	}
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
+	return inOwnTx(db, func(db DBTX) error {
+		return upsertDeviceMinuteRows(db, rows)
+	})
+}
 
-	stmt, err := tx.Prepare(
+// upsertDeviceMinuteRows writes rows, stopping at the first it cannot store.
+func upsertDeviceMinuteRows(db DBTX, rows []DeviceMinute) error {
+	stmt, err := db.Prepare(
 		`INSERT OR REPLACE INTO device_minutes (device_id, bucket, polled_s, tier0_ok, reachable_s, paused, gap_reason,
 		    cpu_sum, cpu_samples, cpu_max, cpu_post, free_memory_min, uptime_s, rebooted,
 		    nms_cmds, nms_wall_ms, nms_rows, nms_timeouts, nms_reconnects)
@@ -105,7 +107,7 @@ func UpsertDeviceMinutes(db *sql.DB, rows []DeviceMinute) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 const deviceMinuteColumns = `device_id, bucket, polled_s, tier0_ok, reachable_s, paused, COALESCE(gap_reason, ''),

@@ -26,7 +26,7 @@ import (
 // and its commands counted by c, c's interface snapshot and VLAN rows, and no
 // session to close. Every read is due at the first tick.
 func hostsReadsOn(c *PortStatsCollector, exec routeros.DeviceExec, cadence CadenceSource) *HostsPoller {
-	seams := monolithSeams(c.db, nil, nil, cadence, c.now)
+	seams := monolithSeams(c.db(), nil, nil, cadence, c.now)
 	seams.Exec = exec
 	p := NewHostsPoller(hostsSeams(seams, c), c, c, nil, c.now)
 	p.clock = newTierClock(NewScheduleRegistry())
@@ -34,10 +34,10 @@ func hostsReadsOn(c *PortStatsCollector, exec routeros.DeviceExec, cadence Caden
 	return p
 }
 
-// hostsReadsOf is hostsReadsOn over c's own scripted device link (c.runner),
+// hostsReadsOf is hostsReadsOn over c's own scripted device link (c.exec),
 // at the fleet-wide cadence.
 func hostsReadsOf(c *PortStatsCollector) *HostsPoller {
-	return hostsReadsOn(c, execFunc(func(id string) routeros.Runner { return c.runner(id) }), newFleetCadence(c.db))
+	return hostsReadsOn(c, c.exec, newFleetCadence(c.db()))
 }
 
 // hostsFixture is a database with the devices ids (192.0.2.10 on, online) and
@@ -49,7 +49,7 @@ func hostsFixture(t *testing.T, runners map[string]routeros.Runner, ids ...strin
 	for i, id := range ids {
 		mustCreateDevice(t, db, &queries.Device{ID: id, Identity: id, Address: fmt.Sprintf("192.0.2.%d", 10+i)})
 	}
-	c := NewPortStatsCollector(db, nil, nil)
+	c := testPortStats(db, nil)
 	clock := &testClock{t: at(12, 0, 0)}
 	c.now = clock.now
 	p := hostsReadsOn(c, execFunc(func(id string) routeros.Runner { return runners[id] }), hostsCadence())
@@ -134,7 +134,7 @@ func TestHostsReadsReportToTheSink(t *testing.T) {
 	sw.byCmd["/interface/bonding/print"] = fakeReply{err: trapErr("not enough permissions (9)")}
 	off, held := hostsDevice(), hostsDevice()
 
-	c := NewPortStatsCollector(db, nil, nil)
+	c := testPortStats(db, nil)
 	clock := &testClock{t: at(12, 0, 0)}
 	c.now = clock.now
 	cadence := hostsCadence()

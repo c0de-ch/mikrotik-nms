@@ -98,23 +98,34 @@ func deleteInterfacesNotIn(db execer, deviceID string, names []string) (int64, e
 	return res.RowsAffected()
 }
 
-// SyncInterfaces applies one device's interface inventory in ONE
-// transaction: every row in upserts is written like UpsertInterface (its
-// DeviceID is forced to deviceID), then, when keep is non-empty, the device's
-// rows whose name is not in keep are deleted (DeleteInterfacesNotIn's rule,
-// including its empty-list guard). It returns how many rows were pruned.
-func SyncInterfaces(db *sql.DB, deviceID string, upserts []Interface, keep []string) (int64, error) {
+// SyncInterfaces applies one device's interface inventory all or none — in a
+// transaction of its own when db is the database, in the caller's otherwise:
+// every row in upserts is written like UpsertInterface (its DeviceID is forced
+// to deviceID), then, when keep is non-empty, the device's rows whose name is
+// not in keep are deleted (DeleteInterfacesNotIn's rule, including its
+// empty-list guard). It returns how many rows were pruned.
+func SyncInterfaces(db DBTX, deviceID string, upserts []Interface, keep []string) (int64, error) {
 	if len(upserts) == 0 && len(keep) == 0 {
 		return 0, nil
 	}
-	tx, err := db.Begin()
+	var pruned int64
+	err := inOwnTx(db, func(db DBTX) error {
+		var err error
+		pruned, err = syncInterfaceRows(db, deviceID, upserts, keep)
+		return err
+	})
 	if err != nil {
 		return 0, err
 	}
-	defer func() { _ = tx.Rollback() }()
+	return pruned, nil
+}
+
+// syncInterfaceRows writes the upserts and prunes, stopping at the first
+// statement that fails.
+func syncInterfaceRows(db DBTX, deviceID string, upserts []Interface, keep []string) (int64, error) {
 	for i := range upserts {
 		r := upserts[i]
-		if _, err := tx.Exec(
+		if _, err := db.Exec(
 			`INSERT INTO interfaces (id, device_id, name, type, mac_address, mtu, running, disabled, comment, last_updated)
 			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
 			 ON CONFLICT(device_id, name) DO UPDATE SET
@@ -126,11 +137,7 @@ func SyncInterfaces(db *sql.DB, deviceID string, upserts []Interface, keep []str
 			return 0, err
 		}
 	}
-	pruned, err := deleteInterfacesNotIn(tx, deviceID, keep)
-	if err != nil {
-		return 0, err
-	}
-	return pruned, tx.Commit()
+	return deleteInterfacesNotIn(db, deviceID, keep)
 }
 
 func DeleteStaleInterfaces(db *sql.DB, deviceID string, cutoff time.Time) error {

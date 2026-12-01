@@ -59,7 +59,7 @@ func TestTopologyReadsReportEachReadToTheSink(t *testing.T) {
 	mustCreateDevice(t, db, &queries.Device{ID: "a", Identity: "a", Address: "192.0.2.1"})
 	mustCreateDevice(t, db, &queries.Device{ID: "b", Identity: "b", Address: "192.0.2.12"})
 	mustCreateDevice(t, db, &queries.Device{ID: "c", Identity: "c", Address: "192.0.2.13", Status: "offline"})
-	portStats := NewPortStatsCollector(db, nil, nil)
+	portStats := testPortStats(db, nil)
 	portStats.ingest("b", []routeros.InterfaceStats{
 		{Name: "ether1", Type: "ether", Running: true},
 		{Name: "wg0", Type: "wg", Running: true, Disabled: true},

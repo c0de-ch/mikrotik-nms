@@ -30,17 +30,25 @@ import (
 	"github.com/mikrotik-nms/backend/internal/devclass"
 )
 
-// Kind names what an Observation reports. Each kind has one body type and
-// exactly one apply function in internal/ingest.
+// Kind names what an Observation reports. Each kind has one body type, and
+// each stored kind (Kinds) exactly one apply function in internal/ingest; a
+// live kind (LiveKinds) is delivered by Sink.Live instead.
 type Kind string
 
-// Kinds lists every kind there is.
+// Kinds lists every stored kind: what goes through Sink.Emit.
 func Kinds() []Kind {
 	return []Kind{KindClientSeen, KindNeighborSeen, KindUplinksSeen,
 		KindPortHostsSeen, KindBridgePresenceSeen, KindRelationsSeen, KindDeviceLoadSeen, KindSpeedTestRun,
 		KindProbePing, KindProbeSignal, KindTracerouteRun, KindDeviceInfoSeen, KindFirmwareSeen, KindLivenessChecked,
 		KindBridgesSeen, KindBridgeVLANsSeen, KindPortStatesSeen, KindLoopEvent, KindDeviceFindingSeen, KindNetworkHealthSummary,
-		KindWifiEvent, KindWifiClientSeen, KindWifiRegistrationsSeen}
+		KindWifiEvent, KindWifiClientSeen, KindWifiRegistrationsSeen,
+		KindInterfacesSeen, KindPortMinutesSeen, KindDeviceMinutesSeen}
+}
+
+// LiveKinds lists the kinds handed over through Sink.Live: they are never
+// stored, so they have no apply function, and an Emit of one fails.
+func LiveKinds() []Kind {
+	return []Kind{KindPortsSnapshot}
 }
 
 // Observation is one thing a collect half saw.

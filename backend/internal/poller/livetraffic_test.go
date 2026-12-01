@@ -212,7 +212,7 @@ func TestPortStatsSnapshotWithReadTimes(t *testing.T) {
 	if times != nil || snap.Ports == nil || len(snap.Ports) != 0 {
 		t.Errorf("nil collector = %+v, %v", snap, times)
 	}
-	c := NewPortStatsCollector(liveDB(t), nil, nil)
+	c := testPortStats(liveDB(t), nil)
 	t1 := time.Date(2026, 10, 16, 12, 0, 0, 0, time.UTC)
 	t2 := t1.Add(15 * time.Second)
 	row := func(name string, rx int64) routeros.InterfaceStats {
@@ -249,7 +249,7 @@ func TestPortStatsSnapshotWithReadTimes(t *testing.T) {
 func TestPortStatsPublishesToAnInProcessListener(t *testing.T) {
 	hub := ws.NewHub()
 	go hub.Run()
-	c := NewPortStatsCollector(nil, nil, hub)
+	c := testPortStats(nil, hub)
 	got := make(chan any, 1)
 	defer hub.Listen(PortRatesTopic, func(v any) { got <- v })()
 	c.publish()
@@ -269,7 +269,7 @@ func TestPortStatsPublishesToAnInProcessListener(t *testing.T) {
 func TestPortStatsPublishesOnlyChangedCycles(t *testing.T) {
 	hub := ws.NewHub()
 	go hub.Run()
-	c := NewPortStatsCollector(liveDB(t), nil, hub)
+	c := testPortStats(liveDB(t), hub)
 	got := make(chan PortSnapshot, 8)
 	defer hub.Listen(PortRatesTopic, func(v any) { got <- v.(PortSnapshot) })()
 	published := func() int {
@@ -334,7 +334,7 @@ func TestLiveTrafficCollectorPublishesFromTheSnapshot(t *testing.T) {
 
 	hub := ws.NewHub()
 	go hub.Run()
-	ports := NewPortStatsCollector(db, pool, hub)
+	ports := NewPortStatsCollector(monolithSeams(db, pool, hub, newFleetCadence(db), time.Now), nil, nil)
 	c := NewLiveTrafficCollector(db, ports, hub)
 	c.watchEvery = 5 * time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
