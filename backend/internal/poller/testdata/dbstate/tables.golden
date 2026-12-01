@@ -19,7 +19,7 @@ device_audit_runs            5 rows  Auditor.begin → queries.InsertAuditRun
                                      Auditor.finish → queries.FinishAuditRun
 device_findings              4 rows  Auditor.storeFindings → queries.UpsertAuditFinding (and DeleteAuditFindingsExcept, ReleaseAuditFindings for what a pass no longer sees)
 device_hours                 5 rows  centraljobs.PortRollup.Roll → queries.RollupDeviceHours (triggered by PortStatsCollector.flush; rolls when the flush crosses an hour; centraljobs.PortRollup.CatchUp at the start)
-device_minutes             300 rows  LoadRecorder.FlushMinutes (the port-stats collector's CoverageSink, from PortStatsCollector.flush) → queries.UpsertDeviceMinutes; fed by the collector's Tier 0 coverage, LivenessPoller.check → LoadRecorder.NoteLiveness, CPUSampler.sample / samplePost → LoadRecorder.AddSample / AddPostSample, and the routeros observer → LoadRecorder.Command / Session
+device_minutes             300 rows  PortStatsCollector.flush (rows from LoadRecorder.MinuteRows, the collector's DeviceMinuteRows) → ingest.Sink.Emit → ingest.ApplyDeviceMinutesSeen → queries.UpsertDeviceMinutes; fed by the collector's Tier 0 coverage, LivenessPoller.check → LoadRecorder.NoteLiveness, CPUSampler.sample / samplePost → LoadRecorder.AddSample / AddPostSample, and the routeros observer → LoadRecorder.Command / Session
 device_uplinks               5 rows  TopologyPoller.readUplinks (Tier 3e) → ingest.Sink.Emit → ingest.ApplyUplinksSeen → queries.DeleteDeviceUplinks, InsertDeviceUplinks (gateway-host rows: Manager.resolveGatewayHosts → queries.ReplaceGatewayHosts)
 devices                      5 rows  LivenessPoller.check (liveness) → ingest.Sink.Emit → ingest.ApplyLivenessChecked → queries.MarkDeviceOnline: status, last_seen, last_error
                                      InfoPoller.refresh (Tier 6) → ingest.Sink.Emit → ingest.ApplyDeviceInfoSeen → queries.SetDeviceClass: device_class, class_probed_at, cpu_count, cpu_mhz_max; queries.UpdateDeviceHealth: cpu_load, memory, uptime, last_seen; queries.UpdateDeviceInfo: platform, board, ros_version, firmware_version, architecture
@@ -27,7 +27,7 @@ devices                      5 rows  LivenessPoller.check (liveness) → ingest.
 firmware_status              5 rows  InfoPoller.refresh (Tier 6) → ingest.Sink.Emit → ingest.ApplyFirmwareSeen → queries.UpsertDeviceFirmware
 interface_relations          6 rows  HostsPoller.collectDeviceRelations (Tier 3c) → ingest.Sink.Emit → ingest.ApplyRelationsSeen → queries.ReplaceInterfaceRelations
 interface_state            109 rows  NetworkHealthPoller.monitorPorts → ingest.Sink.Emit → ingest.ApplyPortStatesSeen → queries.UpsertInterfaceState (stale rows: healthPrune.run, triggered by NetworkHealthPoller.maintain → queries.DeleteStaleInterfaceStates)
-interfaces                 113 rows  PortStatsCollector.syncInventory (Tier 0) → queries.SyncInterfaces
+interfaces                 113 rows  PortStatsCollector.syncInventory (Tier 0) → ingest.Sink.Emit → ingest.ApplyInterfacesSeen → queries.SyncInterfaces
 links                        4 rows  Manager.topologyPass (triggered by Manager.pollTopology) → topology.Builder.Build → queries.UpsertLink (MarkStaleLinksDown, DeleteOldLinks)
 mac_lookup                   9 rows  ClientDiscoveryPoller.store → ingest.Sink.Emit → ingest.ApplyClientSeen → queries.UpsertMACLookup
                                      WifiTracker.store (the tick's history) → ingest.Sink.Emit → ingest.ApplyWifiClientSeen → queries.UpsertMACLookup
@@ -38,7 +38,7 @@ ping_samples               366 rows  ConnectivityPoller.report (the device group
 ping_targets                 3 rows  ConnectivityPoller.poll → dbConfig.Probes → queries.UpdatePingTargetAddress: a client watch's address
 port_hosts                 127 rows  HostsPoller.collectDeviceHosts (Tier 3b) → ingest.Sink.Emit → ingest.ApplyPortHostsSeen → queries.UpsertPortHosts
 port_stats_1h               64 rows  centraljobs.PortRollup.Roll → queries.RollupPortStats1h (triggered by PortStatsCollector.flush; rolls when the flush crosses an hour; centraljobs.PortRollup.CatchUp at the start)
-port_stats_1m             3840 rows  PortStatsCollector.flush → queries.InsertPortStats1m
+port_stats_1m             3840 rows  PortStatsCollector.flush → ingest.Sink.Emit → ingest.ApplyPortMinutesSeen → queries.InsertPortStats1m
 wifi_history                 5 rows  WifiTracker.store (the tick's history) → ingest.Sink.Emit → ingest.ApplyWifiEvent → queries.InsertWifiHistoryNamed
 
 ## Filled before the hour, not written in it (checked unchanged)

@@ -114,21 +114,23 @@ func scanPortStatRow(rows *sql.Rows) (PortStatRow, error) {
 	return r, err
 }
 
-// InsertPortStats1m writes rows in ONE transaction (INSERT OR REPLACE on the
-// PK). Buckets are truncated to the minute. Rows for a device that no longer
-// exists (deleted since the collector sampled it) are skipped rather than
-// failing the batch on the foreign key.
-func InsertPortStats1m(db *sql.DB, rows []PortStatRow) error {
+// InsertPortStats1m writes rows all or none (INSERT OR REPLACE on the PK): in
+// a transaction of its own when db is the database, in the caller's
+// otherwise. Buckets are truncated to the minute. Rows for a device that no
+// longer exists (deleted since the collector sampled it) are skipped rather
+// than failing the batch on the foreign key.
+func InsertPortStats1m(db DBTX, rows []PortStatRow) error {
 	if len(rows) == 0 {
 		return nil
 	}
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
+	return inOwnTx(db, func(db DBTX) error {
+		return insertPortStats1mRows(db, rows)
+	})
+}
 
-	stmt, err := tx.Prepare(
+// insertPortStats1mRows writes rows, stopping at the first it cannot store.
+func insertPortStats1mRows(db DBTX, rows []PortStatRow) error {
+	stmt, err := db.Prepare(
 		`INSERT OR REPLACE INTO port_stats_1m (` + portStatColumns + `)
 		 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
 		 WHERE EXISTS (SELECT 1 FROM devices WHERE id = ?)`)
@@ -148,7 +150,7 @@ func InsertPortStats1m(db *sql.DB, rows []PortStatRow) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // RollupPortStats1h (re)computes port_stats_1h for every hour bucket h with

@@ -68,6 +68,9 @@ var applyFuncs = map[edgeproto.Kind]applyFunc{
 	edgeproto.KindWifiEvent:             ApplyWifiEvent,
 	edgeproto.KindWifiClientSeen:        silent(ApplyWifiClientSeen),
 	edgeproto.KindWifiRegistrationsSeen: silent(ApplyWifiRegistrationsSeen),
+	edgeproto.KindInterfacesSeen:        silent(ApplyInterfacesSeen),
+	edgeproto.KindPortMinutesSeen:       silent(ApplyPortMinutesSeen),
+	edgeproto.KindDeviceMinutesSeen:     silent(ApplyDeviceMinutesSeen),
 }
 
 // silent is an apply function whose writes tell the browsers nothing.

@@ -65,10 +65,10 @@ func newTestPortStats(t *testing.T, run routeros.Runner) (*PortStatsCollector, *
 	t.Helper()
 	db := pollerTestDB(t)
 	mustCreateDevice(t, db, &queries.Device{ID: "sw", Identity: "sw", Address: "192.0.2.10"})
-	c := NewPortStatsCollector(db, nil, nil)
+	c := testPortStats(db, nil)
 	clock := &testClock{t: at(12, 0, 5)}
 	c.now = clock.now
-	c.runner = func(string) routeros.Runner { return run }
+	c.exec = execFunc(func(string) routeros.Runner { return run })
 	c.phase = noJitter
 	c.reg = NewScheduleRegistry()
 	return c, clock
@@ -175,12 +175,8 @@ func TestPortStatsDeviceSnapshot(t *testing.T) {
 // snapshot fresh, but a stale Tier 4a read is no longer merged.
 func TestPortStatsStaleEthernetNotMerged(t *testing.T) {
 	c, clock := newTestPortStats(t, switchRunner("1000"))
-	c.tierInterval = func(_ queries.Device, tier devclass.Tier, _ time.Time) time.Duration {
-		if tier == devclass.TierCounters {
-			return 15 * time.Second
-		}
-		return time.Minute // Tier 4a every minute for the test
-	}
+	// Tier 4a every minute for the test.
+	c.UseCadence(&stubCadence{iv: map[devclass.Tier]time.Duration{devclass.TierCounters: 15 * time.Second, devclass.TierEthernet: time.Minute}})
 	c.cycle(context.Background(), 15*time.Second)
 
 	c.ingest("sw", []routeros.InterfaceStats{{Name: "ether1", Type: "ether"}}, at(12, 3, 4), 15*time.Second)
@@ -205,12 +201,12 @@ func TestPortStatsTier0WithoutClientRetriesAtNextWake(t *testing.T) {
 	c, clock := newTestPortStats(t, run)
 	c.UseCadence(&stubCadence{iv: map[devclass.Tier]time.Duration{devclass.TierCounters: time.Minute, devclass.TierEthernet: ethernetInterval}})
 	dialled := false
-	c.runner = func(string) routeros.Runner {
+	c.exec = execFunc(func(string) routeros.Runner {
 		if !dialled {
 			return nil
 		}
 		return run
-	}
+	})
 	const base = 15 * time.Second
 
 	c.cycle(context.Background(), base)
@@ -263,7 +259,7 @@ func TestPortStatsInventorySync(t *testing.T) {
 	const iv = 15 * time.Second
 	list := func() map[string]queries.Interface {
 		t.Helper()
-		rows, err := queries.ListInterfacesByDevice(c.db, "sw")
+		rows, err := queries.ListInterfacesByDevice(c.db(), "sw")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -275,7 +271,7 @@ func TestPortStatsInventorySync(t *testing.T) {
 	}
 
 	// A row the device no longer has, from before the restart.
-	if err := queries.UpsertInterface(c.db, &queries.Interface{ID: "sw:wifi9", DeviceID: "sw", Name: "wifi9"}); err != nil {
+	if err := queries.UpsertInterface(c.db(), &queries.Interface{ID: "sw:wifi9", DeviceID: "sw", Name: "wifi9"}); err != nil {
 		t.Fatal(err)
 	}
 	c.cycle(context.Background(), iv)
@@ -292,7 +288,7 @@ func TestPortStatsInventorySync(t *testing.T) {
 	// An unchanged read writes nothing: a row edited behind the
 	// collector's back stays as it is...
 	tampered := queries.Interface{ID: "sw:ether1", DeviceID: "sw", Name: "ether1", Type: "ether", Comment: "tampered"}
-	if err := queries.UpsertInterface(c.db, &tampered); err != nil {
+	if err := queries.UpsertInterface(c.db(), &tampered); err != nil {
 		t.Fatal(err)
 	}
 	clock.set(at(12, 0, 20))
@@ -332,12 +328,12 @@ func TestPortStatsInventoryHourlyRewrite(t *testing.T) {
 	c, clock := newTestPortStats(t, run)
 	const iv = 15 * time.Second
 	c.cycle(context.Background(), iv)
-	if err := queries.UpsertInterface(c.db, &queries.Interface{ID: "sw:ether1", DeviceID: "sw", Name: "ether1", Comment: "tampered"}); err != nil {
+	if err := queries.UpsertInterface(c.db(), &queries.Interface{ID: "sw:ether1", DeviceID: "sw", Name: "ether1", Comment: "tampered"}); err != nil {
 		t.Fatal(err)
 	}
 	clock.set(at(13, 0, 5))
 	c.cycle(context.Background(), iv)
-	rows, _ := queries.ListInterfacesByDevice(c.db, "sw")
+	rows, _ := queries.ListInterfacesByDevice(c.db(), "sw")
 	for _, r := range rows {
 		if r.Name == "ether1" && (r.Comment != "" || r.Type != "ether") {
 			t.Errorf("hourly rewrite missed ether1: %+v", r)
@@ -346,7 +342,7 @@ func TestPortStatsInventoryHourlyRewrite(t *testing.T) {
 }
 
 func TestCountCommandPerMinute(t *testing.T) {
-	c := NewPortStatsCollector(nil, nil, nil)
+	c := testPortStats(nil, nil)
 	clock := &testClock{t: at(12, 0, 0)}
 	c.now = clock.now
 	count := func(ts time.Time, n int) {
@@ -429,7 +425,7 @@ func TestPortStatsStackingReadsOnlyTheMenusTheDeviceHas(t *testing.T) {
 	ctx := context.Background()
 	relations := func() []queries.InterfaceRelation {
 		t.Helper()
-		rels, err := queries.ListInterfaceRelations(c.db)
+		rels, err := queries.ListInterfaceRelations(c.db())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -545,7 +541,7 @@ func TestPortStatsStackingMenuRefusedKeepsItsKind(t *testing.T) {
 	}
 	stored := func() map[string]int {
 		t.Helper()
-		rels, err := queries.ListInterfaceRelations(c.db)
+		rels, err := queries.ListInterfaceRelations(c.db())
 		if err != nil {
 			t.Fatal(err)
 		}

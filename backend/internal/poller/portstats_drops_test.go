@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/mikrotik-nms/backend/internal/database/queries"
+	"github.com/mikrotik-nms/backend/internal/edgeproto"
 	"github.com/mikrotik-nms/backend/internal/routeros"
 )
 
@@ -47,7 +48,7 @@ func hasRow(rows []queries.PortStatRow, iface string, minute time.Time) bool {
 // without the attributes stores NULL; a minute is idle (no row) only when
 // every byte and every drop / error / link-down delta is zero.
 func TestPortStatsDropAndErrorDeltasPerMinute(t *testing.T) {
-	c := NewPortStatsCollector(nil, nil, nil)
+	c := testPortStats(nil, nil)
 	const iv = 30 * time.Second
 
 	down := func(linkDowns int64) routeros.InterfaceStats { // a port that is down: counters stand still
@@ -65,7 +66,7 @@ func TestPortStatsDropAndErrorDeltasPerMinute(t *testing.T) {
 	// The next interval straddles the minute: 25 s in 12:00, 5 s in 12:01.
 	c.ingest("d1", []routeros.InterfaceStats{dropStats("ether1", 1000, 1000, 5, 190, 3, 6, 16, 2), plain, down(2)}, at(12, 1, 5), iv)
 
-	rows := c.takeMinutesBefore(at(12, 1, 0))
+	rows := c.portRowsBefore(at(12, 1, 0))
 	e1 := rowFor(t, rows, "ether1", at(12, 0, 0))
 	if e1.RxBytes != 0 || e1.TxBytes != 0 {
 		t.Errorf("ether1 bytes = %d/%d, want an idle port", e1.RxBytes, e1.TxBytes)
@@ -88,7 +89,7 @@ func TestPortStatsDropAndErrorDeltasPerMinute(t *testing.T) {
 
 	// The rest of the straddling interval is in 12:01: 5 of the 30 drops.
 	c.ingest("d1", []routeros.InterfaceStats{dropStats("ether1", 1000, 1000, 5, 190, 3, 6, 16, 2), plain, down(2)}, at(12, 1, 35), iv)
-	rows = c.takeMinutesBefore(at(12, 2, 0))
+	rows = c.portRowsBefore(at(12, 2, 0))
 	e1 = rowFor(t, rows, "ether1", at(12, 1, 0))
 	if e1.TxDrop != nullInt(5) || e1.TxError != nullInt(1) || e1.TxQueueDrop != nullInt(1) || e1.CoveredS != nullInt(35) {
 		t.Errorf("ether1 12:01 = %+v, want the 5 s share of the straddling interval", e1)
@@ -99,7 +100,7 @@ func TestPortStatsDropAndErrorDeltasPerMinute(t *testing.T) {
 // contributes nothing for that interval, a reboot (bytes went backwards)
 // nothing at all, and neither does a delta across a gap.
 func TestPortStatsDropDeltasResetAndGap(t *testing.T) {
-	c := NewPortStatsCollector(nil, nil, nil)
+	c := testPortStats(nil, nil)
 	const iv = 15 * time.Second
 	ingest := func(ts time.Time, s routeros.InterfaceStats) {
 		c.ingest("d1", []routeros.InterfaceStats{s}, ts, iv)
@@ -112,7 +113,7 @@ func TestPortStatsDropDeltasResetAndGap(t *testing.T) {
 	ingest(at(12, 0, 30), dropStats("ether1", 10, 10, 90, 900, 0, 0, 0, 0))
 	// Normal again.
 	ingest(at(12, 0, 45), dropStats("ether1", 1010, 10, 91, 907, 0, 0, 0, 0))
-	rows := c.takeMinutesBefore(at(12, 1, 0))
+	rows := c.portRowsBefore(at(12, 1, 0))
 	r := rowFor(t, rows, "ether1", at(12, 0, 0))
 	if r.RxDrop != nullInt(4+1) || r.TxDrop != nullInt(7) || r.LinkDowns != nullInt(0) {
 		t.Errorf("drops = rx %v tx %v link-downs %v, want 5 / 7 / 0", r.RxDrop, r.TxDrop, r.LinkDowns)
@@ -124,7 +125,7 @@ func TestPortStatsDropDeltasResetAndGap(t *testing.T) {
 	// A read more than three intervals after the last one is a gap.
 	ingest(at(12, 5, 0), dropStats("ether1", 9_000_000, 10, 1000, 9000, 0, 0, 0, 0))
 	ingest(at(12, 5, 15), dropStats("ether1", 9_000_000, 10, 1000, 9003, 0, 0, 0, 0))
-	rows = c.takeMinutesBefore(at(12, 6, 0))
+	rows = c.portRowsBefore(at(12, 6, 0))
 	for _, m := range []time.Time{at(12, 1, 0), at(12, 2, 0), at(12, 3, 0), at(12, 4, 0)} {
 		if hasRow(rows, "ether1", m) {
 			t.Errorf("a row at %s: the gap must not be filled", m.Format("15:04"))
@@ -149,7 +150,7 @@ func coverageOf(rows []DeviceMinuteCoverage, minute time.Time) (DeviceMinuteCove
 // the gap rule covers nothing, and the reads that could not run are counted
 // by cause.
 func TestPortStatsDeviceCoverage(t *testing.T) {
-	c := NewPortStatsCollector(nil, nil, nil)
+	c := testPortStats(nil, nil)
 	const iv = 30 * time.Second
 	row := []routeros.InterfaceStats{ifStats("ether1", 0, 0, 0, 0)}
 	c.ingest("d1", row, at(12, 0, 5), iv)
@@ -189,11 +190,13 @@ type recordingSink struct {
 	coverage []DeviceMinuteCoverage
 }
 
-func (s *recordingSink) FlushMinutes(through time.Time, coverage []DeviceMinuteCoverage) {
+func (s *recordingSink) MinuteRows(through time.Time, coverage []DeviceMinuteCoverage,
+	_ func() ([]string, bool)) []edgeproto.DeviceMinute {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.through = append(s.through, through)
 	s.coverage = append(s.coverage, coverage...)
+	return nil
 }
 
 // Every flush hands the sink the minutes that just became final, with the
@@ -203,7 +206,7 @@ func TestPortStatsFlushFeedsTheCoverageSink(t *testing.T) {
 	run := switchRunner("1000")
 	c, clock := newTestPortStats(t, run)
 	sink := &recordingSink{}
-	c.UseCoverageSink(sink)
+	c.UseDeviceMinutes(sink)
 	const iv = 15 * time.Second
 
 	c.cycle(t.Context(), iv) // 12:00:05

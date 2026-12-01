@@ -181,7 +181,7 @@ if !sleepCtx(ctx, portStatsStartupDelay) {
 return
 }
 for {
-base := PortStatsInterval(c.db)
+base := c.baseInterval()
 next := c.safeCycle(ctx, base)
 wait := min(max(time.Until(next), time.Second), base)
 if !sleepCtx(ctx, wait) {

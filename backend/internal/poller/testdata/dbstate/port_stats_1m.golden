@@ -1,6 +1,6 @@
 # DB state after the fleet's hour: table port_stats_1m, 3840 rows.
 #
-# Written by: PortStatsCollector.flush → queries.InsertPortStats1m
+# Written by: PortStatsCollector.flush → ingest.Sink.Emit → ingest.ApplyPortMinutesSeen → queries.InsertPortStats1m
 # The hour:   the call-plan fleet of 5 fake devices (callplan_harness_test.go), every scheduled loop,
 #             one simulated hour and a minute from 2026-01-05 12:00 UTC; the devices' counters, CPU,
 #             memory and uptime move with the clock (callplan_motion_test.go)

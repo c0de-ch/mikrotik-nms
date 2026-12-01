@@ -24,7 +24,7 @@ const (
 // a moment of the test's choosing.
 func dumpBridge(t *testing.T, db *sql.DB, device string, at time.Time, macs ...string) {
 	t.Helper()
-	c := NewPortStatsCollector(db, nil, nil)
+	c := testPortStats(db, nil)
 	c.now = func() time.Time { return at }
 	rows := make([]map[string]string, 0, len(macs))
 	for _, mac := range macs {

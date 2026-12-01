@@ -425,7 +425,7 @@ func (h *callPlan) wire() {
 	h.add("info", infoStartupDelay, every(pollerTick, func() { m.info.tick(ctx, now()) }))
 	h.add("topology", 5*time.Second, every(pollerTick, func() { m.safePollTopology(ctx) }))
 	h.add("counters", portStatsStartupDelay, func(t time.Time) time.Time {
-		base := PortStatsInterval(h.db)
+		base := m.portStats.baseInterval()
 		return until(m.portStats.safeCycle(ctx, base), t, time.Second, base)
 	})
 	h.add("hosts", portHostsStartupDelay, every(pollerTick, func() { m.hostReads.safeTick(ctx) }))

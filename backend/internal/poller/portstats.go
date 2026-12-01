@@ -2,21 +2,17 @@ package poller
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"log"
 	"math"
 	"runtime/debug"
 	"sort"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
-	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/devclass"
+	"github.com/mikrotik-nms/backend/internal/edgeproto"
 	"github.com/mikrotik-nms/backend/internal/routeros"
-	"github.com/mikrotik-nms/backend/internal/ws"
 )
 
 // PortRatesTopic is the WS topic carrying the fleet-wide port-rate snapshot,
@@ -54,27 +50,11 @@ const (
 var errNoClient = errors.New("no pooled connection")
 
 // PortRate is one interface's latest computed rates (bits/s, packets/s).
-type PortRate struct {
-	DeviceID string `json:"device_id"`
-	Iface    string `json:"iface"`
-	Type     string `json:"type"`
-	Comment  string `json:"comment,omitempty"`
-	Running  bool   `json:"running"`
-	Disabled bool   `json:"disabled"`
-	RxBps    int64  `json:"rx_bps"`
-	TxBps    int64  `json:"tx_bps"`
-	RxPps    int64  `json:"rx_pps"`
-	TxPps    int64  `json:"tx_pps"`
-}
+type PortRate = edgeproto.PortRate
 
-// PortSnapshot is the fleet-wide view published on PortRatesTopic and served
-// by the API.
-type PortSnapshot struct {
-	TS              *time.Time `json:"ts"`               // end of the last completed cycle (UTC); nil before the first cycle
-	IntervalSeconds int        `json:"interval_seconds"` // current port_stats_interval
-	Ready           bool       `json:"ready"`            // true once any port has a computed rate (≥2 samples)
-	Ports           []PortRate `json:"ports"`            // never nil; sorted by device_id, then iface
-}
+// PortSnapshot is the fleet-wide view published on PortRatesTopic (handed to
+// the Sink live, edgeproto.KindPortsSnapshot) and served by the API.
+type PortSnapshot = edgeproto.PortSnapshot
 
 // portStatsKey identifies one interface of one device.
 type portStatsKey struct {
@@ -168,7 +148,7 @@ type devMinuteAcc struct {
 }
 
 // DeviceMinuteCoverage is one device's Tier 0 coverage of one minute, as the
-// collector hands it to the CoverageSink once the minute is final. A device
+// collector hands it to its DeviceMinuteRows once the minute is final. A device
 // without an entry for a minute was not read in it at all.
 type DeviceMinuteCoverage struct {
 	DeviceID string
@@ -181,69 +161,75 @@ type DeviceMinuteCoverage struct {
 	Failed        int // reads that were sent and failed or timed out
 }
 
-// CoverageSink receives, on every flush, the device coverage of the minutes
-// that just became final. through is the flush boundary: every minute before
-// it is final in port_stats_1m, and the hourly rollups that follow read what
-// the sink wrote. The manager plugs in the device-load recorder, which turns
-// it into device_minutes rows.
-type CoverageSink interface {
-	FlushMinutes(through time.Time, coverage []DeviceMinuteCoverage)
+// DeviceMinuteRows turns, on every flush, the device coverage of the minutes
+// that just became final into one row per device and minute, which the
+// collector emits with the port rows of the same flush. through is the flush
+// boundary: every minute before it is final, and the hourly rollups that
+// follow read the rows. list lists the managed devices, listed false when
+// they could not be listed (no rows then); it is called only when there are
+// minutes to hand out. The manager plugs in the device-load recorder
+// (LoadRecorder.MinuteRows): it keeps the minutes in memory and writes
+// nothing.
+type DeviceMinuteRows interface {
+	MinuteRows(through time.Time, coverage []DeviceMinuteCoverage,
+		list func() (devices []string, listed bool)) []edgeproto.DeviceMinute
+}
+
+// portRollup is the hourly rollup of what the collector flushes, as UseRollup
+// hands it over (nil funcs: none wired).
+type portRollup struct {
+	// caughtUp returns once the rollup's startup catch-up is done, flushed
+	// is told the end of every flush (the rollup rolls an hour the flush
+	// crossed), rolled is how far it has got (RolledThrough).
+	caughtUp, flushed func(now time.Time)
+	rolled            func() time.Time
 }
 
 // PortStatsCollector owns the one scheduled interface read. Per device it
 // runs Tier 0 — one proplisted /interface/print (inventory, link state,
 // link-downs and counters) — each counter interval and Tier 4a — one
 // proplisted /interface/ethernet/print — every 5 min, both on the device's
-// own cadence (tierInterval). Tier 0 counter deltas become rates (the fleet
-// snapshot, served by the API and published on WS) and 1-minute buckets
-// (port_stats_1m) plus hourly rollups (port_stats_1h); the rows themselves
-// are the per-device interface snapshot the other consumers read
-// (DeviceSnapshot) and keep the interfaces table current. The reads of each
-// device's bridge FDB (Tier 3b) and interface stacking (Tier 3c) are the
-// HostsPoller's; the collector counts their commands as its own
-// (DeviceIfaces.CommandsLastMinute) and keeps the stacking read's VLAN rows
-// (DeviceVLANs).
+// own cadence (DeviceSpec.RunInterval). Tier 0 counter deltas become rates
+// (the fleet snapshot, served by the API and handed to the Sink live, which
+// publishes it on WS) and 1-minute buckets (port_stats_1m) plus hourly
+// rollups (port_stats_1h); the rows themselves are the per-device interface
+// snapshot the other consumers read (DeviceSnapshot) and keep the interfaces
+// table current. The reads of each device's bridge FDB (Tier 3b) and
+// interface stacking (Tier 3c) are the HostsPoller's; the collector counts
+// their commands as its own (DeviceIfaces.CommandsLastMinute) and keeps the
+// stacking read's VLAN rows (DeviceVLANs).
 //
-// Devices are polled concurrently on their pooled clients (every print is
+// It is a collect half on the seams: the devices, their cadence and pause and
+// the port_stats_interval setting come from Config, every read goes through
+// Exec, and what it stores goes through Sink — a device's inventory changes
+// as one KindInterfacesSeen, a flush's port rows and device-minutes as one
+// KindPortMinutesSeen and one KindDeviceMinutesSeen in one Emit.
+//
+// Devices are polled concurrently on their shared sessions (every print is
 // short); a device whose previous poll has not returned yet is skipped, so a
 // hung device never piles up goroutines.
 type PortStatsCollector struct {
-	db   *sql.DB
-	pool *routeros.Pool
-	hub  *ws.Hub
+	config edgeproto.ConfigSource
+	exec   routeros.DeviceExec
+	sink   edgeproto.Sink
+	// closeSession closes a device's session after a panic while its reads
+	// were handled.
+	closeSession sessionCloser
 
-	// Test seams: the device link, the reads and the clock. runner returns
-	// nil when the device has no pooled connection; the default reads run
-	// on it through a counting wrapper (deviceRunner).
-	runner        func(deviceID string) routeros.Runner
-	fetchStats    func(deviceID string) ([]routeros.InterfaceStats, error)
-	fetchEthernet func(deviceID string) ([]routeros.EthernetStats, error)
-	now           func() time.Time
-
-	// tierInterval decides how often a tier runs on a device; 0 = not at
-	// all. The default is the fleet-wide schedule (fleetTierInterval);
-	// UseCadence plugs in the per-class cadences and the polling pause, and
-	// every interval-derived rule (delta gap, sample and snapshot expiry, the
-	// flush hold) follows the interval it returns.
-	tierInterval func(dev queries.Device, tier devclass.Tier, now time.Time) time.Duration
-	// paused reports an admin pause: nothing is read, and the device's
-	// snapshot and rates do not expire while it lasts.
-	paused func(dev queries.Device, now time.Time) bool
+	// now is the clock (a test seam).
+	now func() time.Time
 	// phase is each device's jitter phase (devclass.Phase; tests pin it).
 	phase func(deviceID string) uint64
 	// reg is where Tier 0's and Tier 4a's next runs are published
 	// (Schedule()).
 	reg *ScheduleRegistry
-	// sink receives the device coverage of every flushed minute (nil = none).
-	sink CoverageSink
-	// The hourly rollup (UseRollup; nil = none wired): caughtUp returns once
-	// its startup catch-up is done, flushed is told the end of every flush
-	// (the rollup rolls an hour the flush crossed), rolled is how far it has
-	// got (RolledThrough).
-	caughtUp, flushed func(now time.Time)
-	rolled            func() time.Time
+	// rows turns the device coverage of every flushed minute into
+	// device-minutes (nil = none are written).
+	rows DeviceMinuteRows
+	// rollup is the hourly rollup (UseRollup).
+	rollup portRollup
 
-	flushMu sync.Mutex // serializes flush (DB writes + rollup)
+	flushMu sync.Mutex // serializes flush (the Emit + rollup)
 
 	mu             sync.Mutex
 	interval       time.Duration // fleet-wide port_stats_interval of the current cycle
@@ -255,7 +241,7 @@ type PortStatsCollector struct {
 	devs           map[string]*deviceState
 	inFlight       map[string]bool
 	flushedThrough time.Time
-	lastLog        map[string]time.Time
+	lastLog        logTimes
 	// changed is set when the rates changed since the last publication: a
 	// counter reading landed, or rates expired. Devices read on their own
 	// phases wake the loop many times per interval (and a fleet of slow
@@ -264,73 +250,35 @@ type PortStatsCollector struct {
 	changed bool
 }
 
-// NewPortStatsCollector wires the collector; Run starts it.
-func NewPortStatsCollector(db *sql.DB, pool *routeros.Pool, hub *ws.Hub) *PortStatsCollector {
-	c := &PortStatsCollector{
-		db:       db,
-		pool:     pool,
-		hub:      hub,
-		now:      time.Now,
-		interval: defaultPortStatsInterval,
-		samples:  make(map[portStatsKey]*portCounterSample),
-		minutes:  make(map[int64]map[portStatsKey]*minuteAcc),
-		coverage: make(map[int64]map[string]*devMinuteAcc),
-		devs:     make(map[string]*deviceState),
-		inFlight: make(map[string]bool),
-		lastLog:  make(map[string]time.Time),
-		phase:    devclass.Phase,
-		reg:      Schedule(),
+// NewPortStatsCollector builds the collector on s. closeSession ends a
+// device's session after a panic in its reads (nil: nothing does), now is
+// the clock (nil: time.Now). Run starts it.
+func NewPortStatsCollector(s Seams, closeSession func(deviceID string), now func() time.Time) *PortStatsCollector {
+	if now == nil {
+		now = time.Now
 	}
-	c.runner = c.poolRunner
-	c.tierInterval = c.fleetTierInterval
-	c.paused = func(dev queries.Device, now time.Time) bool { return dev.PollingPaused(now) }
-	c.fetchStats = func(id string) ([]routeros.InterfaceStats, error) {
-		run, err := c.deviceRunner(id)
-		if err != nil {
-			return nil, err
-		}
-		return routeros.GetInterfaceStats(run)
-	}
-	c.fetchEthernet = func(id string) ([]routeros.EthernetStats, error) {
-		run, err := c.deviceRunner(id)
-		if err != nil {
-			return nil, err
-		}
-		return routeros.GetEthernetStats(run)
-	}
-	return c
-}
-
-// poolRunner is the production device link: the pooled client, or nil while
-// the pool holds no connection for the device.
-func (c *PortStatsCollector) poolRunner(deviceID string) routeros.Runner {
-	if c.pool == nil {
-		return nil
-	}
-	client := c.pool.GetLive(deviceID)
-	if client == nil {
-		return nil
-	}
-	return routeros.ClientRunner{Client: client}
-}
-
-// UseCadence schedules the collector's tiers, Tier 0 and Tier 4a, by cs
-// through the tierInterval hook (0 while the device is paused), and judges
-// every expiry rule by cs's pause. Call before Run.
-func (c *PortStatsCollector) UseCadence(cs CadenceSource) {
-	if cs == nil {
-		return
-	}
-	c.paused = cs.Paused
-	c.tierInterval = func(dev queries.Device, tier devclass.Tier, now time.Time) time.Duration {
-		return runInterval(cs, dev, tier, now)
+	return &PortStatsCollector{
+		config:       s.Config,
+		exec:         s.Exec,
+		sink:         s.Sink,
+		closeSession: closeSession,
+		now:          now,
+		interval:     defaultPortStatsInterval,
+		samples:      make(map[portStatsKey]*portCounterSample),
+		minutes:      make(map[int64]map[portStatsKey]*minuteAcc),
+		coverage:     make(map[int64]map[string]*devMinuteAcc),
+		devs:         make(map[string]*deviceState),
+		inFlight:     make(map[string]bool),
+		lastLog:      make(logTimes),
+		phase:        devclass.Phase,
+		reg:          Schedule(),
 	}
 }
 
-// UseCoverageSink hands the device coverage of every flushed minute to sink.
-// Call before Run.
-func (c *PortStatsCollector) UseCoverageSink(sink CoverageSink) {
-	c.sink = sink
+// UseDeviceMinutes has rows turn the device coverage of every flushed minute
+// into the device-minutes the flush emits. Call before Run.
+func (c *PortStatsCollector) UseDeviceMinutes(rows DeviceMinuteRows) {
+	c.rows = rows
 }
 
 // UseRollup wires the hourly rollup of what the collector flushes (the
@@ -341,54 +289,15 @@ func (c *PortStatsCollector) UseCoverageSink(sink CoverageSink) {
 // flush's goroutine, so an hour is rolled the moment the flush crosses it;
 // rolled is how far the rollup has got (RolledThrough). Call before Run.
 func (c *PortStatsCollector) UseRollup(caughtUp, flushed func(now time.Time), rolled func() time.Time) {
-	c.caughtUp, c.flushed, c.rolled = caughtUp, flushed, rolled
+	c.rollup = portRollup{caughtUp: caughtUp, flushed: flushed, rolled: rolled}
 }
 
-// fleetTierInterval is the schedule without a CadenceSource: Tier 0 at the
-// fleet-wide port_stats_interval, Tier 4a every ethernetInterval, nothing
-// else, and nothing while the device is paused.
-func (c *PortStatsCollector) fleetTierInterval(dev queries.Device, tier devclass.Tier, now time.Time) time.Duration {
-	if dev.PollingPaused(now) {
-		return 0
-	}
-	switch tier {
-	case devclass.TierCounters:
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		return c.interval
-	case devclass.TierEthernet:
-		return ethernetInterval
-	}
-	return 0
-}
-
-// settingIntClamped reads an integer app_setting, clamped to lo..hi. A missing
-// or non-numeric value yields def.
-func settingIntClamped(db *sql.DB, key string, def, lo, hi int) int {
-	if db == nil {
-		return def
-	}
-	v, err := queries.GetSetting(db, key)
-	if err != nil {
-		return def
-	}
-	n, err := strconv.Atoi(strings.TrimSpace(v))
-	if err != nil {
-		return def
-	}
-	return min(max(n, lo), hi)
-}
-
-// PortStatsInterval is the counter poll period: port_stats_interval seconds
-// (default 15, clamp 5..300). Re-read every call.
-func PortStatsInterval(db *sql.DB) time.Duration {
-	return time.Duration(settingIntClamped(db, "port_stats_interval", 15, 5, 300)) * time.Second
-}
-
-// PortHostsInterval is the FDB dump period: port_hosts_interval seconds
-// (default 300, clamp 60..3600). Re-read every call.
-func PortHostsInterval(db *sql.DB) time.Duration {
-	return time.Duration(settingIntClamped(db, "port_hosts_interval", 300, 60, 3600)) * time.Second
+// baseInterval is the fleet-wide port_stats_interval (PortStatsInterval),
+// read through Config: the floor of every device's counter cadence, how often
+// the loop re-reads the devices and settings, and the interval the snapshot
+// reports.
+func (c *PortStatsCollector) baseInterval() time.Duration {
+	return portStatsIntervalOf(c.config.Setting("port_stats_interval"))
 }
 
 // Run drives the counters loop until ctx is done.
@@ -399,7 +308,7 @@ func (c *PortStatsCollector) Run(ctx context.Context) {
 		return
 	}
 	for {
-		base := PortStatsInterval(c.db)
+		base := c.baseInterval()
 		next := c.safeCycle(ctx, base)
 
 		// Sleep until the next device is due. At least a second, so a clock
@@ -416,8 +325,8 @@ func (c *PortStatsCollector) Run(ctx context.Context) {
 // running it here if the scheduler has not got to it yet: the counters
 // loop's first flush, whose minutes the rollups read, comes after it.
 func (c *PortStatsCollector) startupRollup() {
-	if c.caughtUp != nil {
-		c.caughtUp(c.now())
+	if c.rollup.caughtUp != nil {
+		c.rollup.caughtUp(c.now())
 	}
 }
 
@@ -449,7 +358,7 @@ func (c *PortStatsCollector) cycle(ctx context.Context, base time.Duration) time
 
 	start := c.now().UTC()
 	next := start.Add(base)
-	devices, err := queries.ListDevices(c.db)
+	devices, err := c.config.Devices()
 	if err != nil {
 		log.Printf("poller portstats: list devices: %v", err)
 	} else {
@@ -458,8 +367,8 @@ func (c *PortStatsCollector) cycle(ctx context.Context, base time.Duration) time
 
 	var wg sync.WaitGroup
 	for _, dev := range devices {
-		c.notePause(dev, start)
-		if dev.Status != "online" {
+		c.notePause(dev)
+		if !dev.Online {
 			c.reg.clear(dev.ID, devclass.TierCounters)
 			c.reg.clear(dev.ID, devclass.TierEthernet)
 			continue
@@ -506,9 +415,9 @@ func (c *PortStatsCollector) cycle(ctx context.Context, base time.Duration) time
 // has not returned is not claimed. wake is when the device is due next (zero
 // while in flight or when no tier runs on it), for the loop's sleep. Every
 // tier's next run is published to the registry.
-func (c *PortStatsCollector) planDevice(dev queries.Device, now time.Time) (p tierPlan, claimed bool, wake time.Time) {
-	p.statsInterval = c.tierInterval(dev, devclass.TierCounters, now)
-	p.ethernetPeriod = c.tierInterval(dev, devclass.TierEthernet, now)
+func (c *PortStatsCollector) planDevice(dev edgeproto.DeviceSpec, now time.Time) (p tierPlan, claimed bool, wake time.Time) {
+	p.statsInterval = dev.RunInterval(devclass.TierCounters)
+	p.ethernetPeriod = dev.RunInterval(devclass.TierEthernet)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -594,15 +503,10 @@ func (c *PortStatsCollector) ethernetSlotLocked(st *deviceState, deviceID string
 // notePause remembers whether dev is paused, and until when: its snapshot and
 // rates do not expire meanwhile (deviceState.fresh). Re-noted every cycle, so
 // a pause lifted early is picked up within one.
-func (c *PortStatsCollector) notePause(dev queries.Device, now time.Time) {
-	paused := c.paused(dev, now)
-	var until time.Time
-	if paused && dev.PollingPausedUntil != nil {
-		until = *dev.PollingPausedUntil
-	}
+func (c *PortStatsCollector) notePause(dev edgeproto.DeviceSpec) {
 	c.mu.Lock()
 	if st := c.devs[dev.ID]; st != nil {
-		st.paused, st.pausedUntil = paused, until
+		st.paused, st.pausedUntil = dev.Paused, dev.PausedUntil
 	}
 	c.mu.Unlock()
 }
@@ -626,14 +530,14 @@ func (c *PortStatsCollector) release(deviceID string) {
 // next wake-up instead of an ethernet interval later. A tier that could not
 // start for want of a pooled connection (cold start, redial cooldown) is not
 // a run: it is due again at the next wake-up, not an interval later.
-func (c *PortStatsCollector) pollDevice(dev queries.Device, p tierPlan, wg *sync.WaitGroup) {
+func (c *PortStatsCollector) pollDevice(dev edgeproto.DeviceSpec, p tierPlan, wg *sync.WaitGroup) {
 	defer wg.Done()
 	defer c.release(dev.ID)
 	defer func() {
 		if r := recover(); r != nil {
-			log.Printf("poller portstats: panic polling %s (%s): %v\n%s", dev.Identity, dev.Address, r, debug.Stack())
-			if c.pool != nil {
-				c.pool.Close(dev.ID)
+			log.Printf("poller portstats: panic polling %s (%s): %v\n%s", dev.Name, dev.Address, r, debug.Stack())
+			if c.closeSession != nil {
+				c.closeSession(dev.ID)
 			}
 		}
 	}()
@@ -649,7 +553,7 @@ func (c *PortStatsCollector) pollDevice(dev queries.Device, p tierPlan, wg *sync
 		if err != nil {
 			c.noteTier0Miss(dev.ID, t, err)
 			if !errors.Is(err, errNoClient) {
-				c.logThrottled("stats:"+dev.ID, "poller portstats: interface counters for %s: %v", dev.Identity, err)
+				c.logThrottled("stats:"+dev.ID, "poller portstats: interface counters for %s: %v", dev.Name, err)
 			}
 			if p.ethernet {
 				c.retryEthernet(dev.ID)
@@ -667,13 +571,31 @@ func (c *PortStatsCollector) pollDevice(dev queries.Device, p tierPlan, wg *sync
 				c.retryEthernet(dev.ID)
 			} else {
 				c.scheduleNext(dev.ID, devclass.TierEthernet, t, p.ethernetPeriod)
-				c.logThrottled("ethernet:"+dev.ID, "poller portstats: ethernet ports of %s: %v", dev.Identity, err)
+				c.logThrottled("ethernet:"+dev.ID, "poller portstats: ethernet ports of %s: %v", dev.Name, err)
 			}
 			return
 		}
 		c.scheduleNext(dev.ID, devclass.TierEthernet, t, p.ethernetPeriod)
 		c.ingestEthernet(dev.ID, eth, t, p.ethernetPeriod)
 	}
+}
+
+// fetchStats is deviceID's Tier 0 read.
+func (c *PortStatsCollector) fetchStats(deviceID string) ([]routeros.InterfaceStats, error) {
+	run, err := c.countedLink(deviceID)
+	if err != nil {
+		return nil, err
+	}
+	return routeros.GetInterfaceStats(run)
+}
+
+// fetchEthernet is deviceID's Tier 4a read.
+func (c *PortStatsCollector) fetchEthernet(deviceID string) ([]routeros.EthernetStats, error) {
+	run, err := c.countedLink(deviceID)
+	if err != nil {
+		return nil, err
+	}
+	return routeros.GetEthernetStats(run)
 }
 
 // ingest turns one device's counter reading taken at t into rates and minute
@@ -1046,13 +968,13 @@ func (c *PortStatsCollector) flushBoundaryLocked(now time.Time) time.Time {
 	return boundary
 }
 
-// flush writes every accumulated minute before the flush boundary (now's
+// flush emits every accumulated minute before the flush boundary (now's
 // minute, or earlier while a device's open interval still credits one; see
-// flushBoundaryLocked) to port_stats_1m, hands the device coverage of those
-// minutes to the coverage sink, advances FlushedThrough and tells the hourly
-// rollup (UseRollup), which rolls an hour the flush crossed into
-// port_stats_1h and device_hours. On a DB error the buckets are logged and
-// dropped.
+// flushBoundaryLocked) and the device-minutes the device coverage of those
+// minutes makes (UseDeviceMinutes) in one Emit — port_stats_1m and
+// device_minutes —, advances FlushedThrough and tells the hourly rollup
+// (UseRollup), which rolls an hour the flush crossed into port_stats_1h and
+// device_hours. When the Emit fails the minutes are logged and dropped.
 func (c *PortStatsCollector) flush(now time.Time) {
 	c.flushMu.Lock()
 	defer c.flushMu.Unlock()
@@ -1062,15 +984,24 @@ func (c *PortStatsCollector) flush(now time.Time) {
 	c.mu.Unlock()
 	rows := c.takeMinutesBefore(boundary)
 	coverage := c.takeCoverageBefore(boundary)
-	if len(rows) > 0 {
-		if err := queries.InsertPortStats1m(c.db, rows); err != nil {
-			log.Printf("poller portstats: write %d minute rows: %v", len(rows), err)
-		}
+	var devMinutes []edgeproto.DeviceMinute
+	if c.rows != nil {
+		devMinutes = c.rows.MinuteRows(boundary, coverage, c.deviceIDs)
 	}
-	// Before the hourly rollups below, which read the device-minutes the
-	// sink writes.
-	if c.sink != nil {
-		c.sink.FlushMinutes(boundary, coverage)
+	// Before the hourly rollups below, which read both.
+	var obs []edgeproto.Observation
+	if len(rows) > 0 {
+		obs = append(obs, edgeproto.Observation{Kind: edgeproto.KindPortMinutesSeen,
+			Body: edgeproto.PortMinutesSeen{Rows: rows}})
+	}
+	if len(devMinutes) > 0 {
+		obs = append(obs, edgeproto.Observation{Kind: edgeproto.KindDeviceMinutesSeen,
+			Body: edgeproto.DeviceMinutesSeen{Rows: devMinutes}})
+	}
+	if len(obs) > 0 && c.sink != nil {
+		if err := c.sink.Emit(context.WithoutCancel(context.Background()), nil, obs...); err != nil {
+			log.Printf("poller portstats: write %d minute rows and %d device-minutes: %v", len(rows), len(devMinutes), err)
+		}
 	}
 
 	c.mu.Lock()
@@ -1080,19 +1011,19 @@ func (c *PortStatsCollector) flush(now time.Time) {
 	c.mu.Unlock()
 	// After the minutes above, which the hourly rollups read: an hour this
 	// flush crossed is rolled now, still under flushMu.
-	if c.flushed != nil {
-		c.flushed(now)
+	if c.rollup.flushed != nil {
+		c.rollup.flushed(now)
 	}
 }
 
 // takeMinutesBefore removes the accumulated minutes before boundary and
 // returns them as rows, skipping idle ones: no bytes either way and no drop,
 // error or link-down delta.
-func (c *PortStatsCollector) takeMinutesBefore(boundary time.Time) []queries.PortStatRow {
+func (c *PortStatsCollector) takeMinutesBefore(boundary time.Time) []edgeproto.PortMinute {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	var rows []queries.PortStatRow
+	var rows []edgeproto.PortMinute
 	for unix, ports := range c.minutes {
 		minute := time.Unix(unix, 0).UTC()
 		if !minute.Before(boundary) {
@@ -1108,13 +1039,13 @@ func (c *PortStatsCollector) takeMinutesBefore(boundary time.Time) []queries.Por
 	}
 	sort.Slice(rows, func(i, j int) bool {
 		a, b := rows[i], rows[j]
-		if !a.Bucket.Equal(b.Bucket) {
-			return a.Bucket.Before(b.Bucket)
+		if !a.Minute.Equal(b.Minute) {
+			return a.Minute.Before(b.Minute)
 		}
 		if a.DeviceID != b.DeviceID {
 			return a.DeviceID < b.DeviceID
 		}
-		return a.InterfaceName < b.InterfaceName
+		return a.Interface < b.Interface
 	})
 	return rows
 }
@@ -1129,26 +1060,30 @@ func (a *minuteAcc) idle() bool {
 // interval rates), max = highest interval rate, pps = Σpackets/Σdt; the drop,
 // error and link-down deltas as accumulated (NULL for a counter the
 // interface does not carry), and the seconds the port was observed for.
-func (a *minuteAcc) row(key portStatsKey, minute time.Time) queries.PortStatRow {
-	extra := func(i int) sql.NullInt64 {
-		return sql.NullInt64{Int64: a.extra.v[i], Valid: a.extra.has&(1<<i) != 0}
+func (a *minuteAcc) row(key portStatsKey, minute time.Time) edgeproto.PortMinute {
+	extra := func(i int) *int64 {
+		if a.extra.has&(1<<i) == 0 {
+			return nil
+		}
+		v := a.extra.v[i]
+		return &v
 	}
-	r := queries.PortStatRow{
-		DeviceID:      key.device,
-		InterfaceName: key.iface,
-		Bucket:        minute,
-		RxBpsMax:      a.rxMax,
-		TxBpsMax:      a.txMax,
-		RxBytes:       a.rxBytes,
-		TxBytes:       a.txBytes,
-		Samples:       a.samples,
-		RxDrop:        extra(extraRxDrop),
-		TxDrop:        extra(extraTxDrop),
-		RxError:       extra(extraRxError),
-		TxError:       extra(extraTxError),
-		TxQueueDrop:   extra(extraTxQueueDrop),
-		LinkDowns:     extra(extraLinkDowns),
-		CoveredS:      sql.NullInt64{Int64: roundRate(min(a.covered, 60)), Valid: true},
+	r := edgeproto.PortMinute{
+		DeviceID:       key.device,
+		Interface:      key.iface,
+		Minute:         minute,
+		RxBpsMax:       a.rxMax,
+		TxBpsMax:       a.txMax,
+		RxBytes:        a.rxBytes,
+		TxBytes:        a.txBytes,
+		Samples:        a.samples,
+		RxDrop:         extra(extraRxDrop),
+		TxDrop:         extra(extraTxDrop),
+		RxError:        extra(extraRxError),
+		TxError:        extra(extraTxError),
+		TxQueueDrop:    extra(extraTxQueueDrop),
+		LinkDowns:      extra(extraLinkDowns),
+		CoveredSeconds: roundRate(min(a.covered, 60)),
 	}
 	if a.seconds > 0 {
 		r.RxBpsAvg = roundRate(float64(a.rxBytes) * 8 / a.seconds)
@@ -1159,13 +1094,14 @@ func (a *minuteAcc) row(key portStatsKey, minute time.Time) queries.PortStatRow 
 	return r
 }
 
-// publish sends the snapshot to traffic.ports subscribers. Hub.Publish never
-// blocks (slow clients drop the message).
+// publish hands the snapshot to the Sink live (edgeproto.KindPortsSnapshot):
+// the monolith's publishes it to traffic.ports subscribers, never blocking
+// (slow clients drop the message).
 func (c *PortStatsCollector) publish() {
-	if c.hub == nil || c.hub.TopicSubscriberCount(PortRatesTopic) == 0 {
+	if c.sink == nil {
 		return
 	}
-	c.hub.Publish(PortRatesTopic, c.Snapshot())
+	c.sink.Live(edgeproto.Observation{Kind: edgeproto.KindPortsSnapshot, Body: c.Snapshot()})
 }
 
 // Snapshot returns a deep copy of the latest rates, safe for concurrent use.
@@ -1237,10 +1173,10 @@ func (c *PortStatsCollector) FlushedThrough() time.Time {
 // UTC) in port_stats_1h: the hourly rollup's (UseRollup). Zero before the
 // first rollup, and without one.
 func (c *PortStatsCollector) RolledThrough() time.Time {
-	if c == nil || c.rolled == nil {
+	if c == nil || c.rollup.rolled == nil {
 		return time.Time{}
 	}
-	return c.rolled()
+	return c.rollup.rolled()
 }
 
 // sleepCtx waits for d, returning false when ctx ends first.

@@ -6,11 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	ros "github.com/go-routeros/routeros/v3"
+	"github.com/go-routeros/routeros/v3/proto"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/devclass"
 	"github.com/mikrotik-nms/backend/internal/routeros"
@@ -51,7 +54,7 @@ func minuteSamples(c *PortStatsCollector, minute time.Time, dev, iface string) i
 }
 
 func TestPortStatsIngestDeltaResetAndGap(t *testing.T) {
-	c := NewPortStatsCollector(nil, nil, nil)
+	c := testPortStats(nil, nil)
 	const iv = 15 * time.Second
 
 	steps := []struct {
@@ -96,7 +99,7 @@ func TestPortStatsIngestDeltaResetAndGap(t *testing.T) {
 }
 
 func TestPortStatsReadyLatchesOnlyAfterTwoSamples(t *testing.T) {
-	c := NewPortStatsCollector(nil, nil, nil)
+	c := testPortStats(nil, nil)
 	c.ingest("d1", []routeros.InterfaceStats{ifStats("ether1", 0, 0, 0, 0)}, at(12, 0, 0), 15*time.Second)
 	if c.Snapshot().Ready {
 		t.Fatal("one sample must not make the snapshot ready")
@@ -109,7 +112,7 @@ func TestPortStatsReadyLatchesOnlyAfterTwoSamples(t *testing.T) {
 }
 
 func TestPortStatsMinuteBucketMath(t *testing.T) {
-	c := NewPortStatsCollector(nil, nil, nil)
+	c := testPortStats(nil, nil)
 	const iv = 30 * time.Second
 	ingest := func(ts time.Time, rx, tx int64) {
 		c.ingest("d1", []routeros.InterfaceStats{
@@ -123,7 +126,7 @@ func TestPortStatsMinuteBucketMath(t *testing.T) {
 	ingest(at(12, 0, 50), 13_000, 600) // dt 5: idle interval
 	ingest(at(12, 1, 5), 14_500, 600)  // dt 15 across :00: 10 s (1000 B) in 12:00, 5 s (500 B) in 12:01
 
-	rows := c.takeMinutesBefore(at(12, 1, 0))
+	rows := c.portRowsBefore(at(12, 1, 0))
 	if len(rows) != 1 {
 		t.Fatalf("rows = %+v, want exactly the ether1 12:00 row (idle ether2 skipped)", rows)
 	}
@@ -157,7 +160,7 @@ func TestPortStatsMinuteBucketMath(t *testing.T) {
 	if acc.rxBytes != 500 || acc.seconds != 5 || acc.rxMax != 800 || acc.rxPackets != 5 {
 		t.Errorf("12:01 share = %+v, want 500 B over 5 s at max 800 bps", acc)
 	}
-	if again := c.takeMinutesBefore(at(12, 1, 0)); len(again) != 0 {
+	if again := c.portRowsBefore(at(12, 1, 0)); len(again) != 0 {
 		t.Errorf("flushed minutes must be removed, got %+v", again)
 	}
 }
@@ -165,7 +168,7 @@ func TestPortStatsMinuteBucketMath(t *testing.T) {
 func TestPortStatsFlushWritesAndRollsUp(t *testing.T) {
 	db := pollerTestDB(t)
 	mustCreateDevice(t, db, &queries.Device{ID: "d1", Identity: "sw", Address: "192.168.60.10"})
-	c := NewPortStatsCollector(db, nil, nil)
+	c := testPortStats(db, nil)
 	const iv = 15 * time.Second
 
 	// Startup rollup marks the current hour as rolled.
@@ -248,7 +251,7 @@ func TestPortStatsConstantRateChartsFlat(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			db := pollerTestDB(t)
 			mustCreateDevice(t, db, &queries.Device{ID: "d1", Identity: "sw", Address: "192.168.60.10"})
-			c := NewPortStatsCollector(db, nil, nil)
+			c := testPortStats(db, nil)
 			start := at(10, 0, 0).Add(tc.phase)
 			end := at(11, 0, 0)
 			for k := 0; ; k++ {
@@ -305,7 +308,7 @@ func TestPortStatsStartupRollupAfterLongDowntime(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c := NewPortStatsCollector(db, nil, nil)
+	c := testPortStats(db, nil)
 	c.now = func() time.Time { return at(10, 30, 0) } // 6 h later
 	rollupFor(c)
 	hourly, err := queries.GetPortStatsSeries(db, queries.PortStats1h, "d1", "ether1", at(0, 0, 0), at(23, 0, 0))
@@ -325,7 +328,7 @@ func TestPortStatsStartupRollupAfterLongDowntime(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	c2 := NewPortStatsCollector(db2, nil, nil)
+	c2 := testPortStats(db2, nil)
 	c2.now = func() time.Time { return at(10, 30, 0) }
 	rollupFor(c2)
 	hourly, _ = queries.GetPortStatsSeries(db2, queries.PortStats1h, "d1", "ether1", at(0, 0, 0).Add(-48*time.Hour), at(23, 0, 0))
@@ -339,7 +342,7 @@ func TestPortStatsStartupRollupAfterLongDowntime(t *testing.T) {
 func TestPortStatsRuntimeRollupAfterStall(t *testing.T) {
 	db := pollerTestDB(t)
 	mustCreateDevice(t, db, &queries.Device{ID: "d1", Identity: "sw", Address: "192.168.60.10"})
-	c := NewPortStatsCollector(db, nil, nil)
+	c := testPortStats(db, nil)
 	c.now = func() time.Time { return at(10, 50, 0) }
 	rollupFor(c) // rolledThrough 10:00
 	c.flush(at(10, 50, 30))
@@ -366,7 +369,7 @@ func TestPortStatsRuntimeRollupAfterStall(t *testing.T) {
 // A flush keeps the minute a device's open interval starts in: a reply taken
 // at 12:00:59 but ingested after the 12:01:00 flush still lands in 12:00.
 func TestPortStatsFlushHoldsMinuteOfOpenInterval(t *testing.T) {
-	c := NewPortStatsCollector(pollerTestDB(t), nil, nil)
+	c := testPortStats(pollerTestDB(t), nil)
 	const iv = 15 * time.Second
 	c.ingest("d1", []routeros.InterfaceStats{ifStats("ether1", 0, 0, 0, 0)}, at(12, 0, 40), iv)
 	c.finishCycle(at(12, 1, 0), iv)
@@ -390,7 +393,7 @@ func TestPortStatsFlushHoldsMinuteOfOpenInterval(t *testing.T) {
 // keeps 12:00 open for the 12:00:10–12:05:10 delta, whose shares then land
 // in their own minutes.
 func TestPortStatsFlushHoldsLongInterval(t *testing.T) {
-	c := NewPortStatsCollector(pollerTestDB(t), nil, nil)
+	c := testPortStats(pollerTestDB(t), nil)
 	const iv = 5 * time.Minute
 	c.ingest("d1", []routeros.InterfaceStats{ifStats("ether1", 0, 0, 0, 0)}, at(12, 0, 10), iv)
 	c.finishCycle(at(12, 3, 0), iv) // another device's cycle
@@ -412,7 +415,7 @@ func TestPortStatsFlushHoldsLongInterval(t *testing.T) {
 // flush moves on, and the late delta's shares for minutes already flushed are
 // carried into the first open minute, so the bytes still add up exactly.
 func TestPortStatsShareBeyondHoldCarriedIntoOpenMinute(t *testing.T) {
-	c := NewPortStatsCollector(pollerTestDB(t), nil, nil)
+	c := testPortStats(pollerTestDB(t), nil)
 	const iv = 5 * time.Minute
 	c.ingest("d1", []routeros.InterfaceStats{ifStats("ether1", 0, 0, 0, 0)}, at(12, 0, 10), iv)
 	c.finishCycle(at(12, 8, 0), iv) // its 12:05 read failed: overdue by now
@@ -487,7 +490,7 @@ func prorateFleet(t *testing.T, devs []prorateDevice) map[string]map[time.Time]f
 	for i, d := range devs {
 		mustCreateDevice(t, db, &queries.Device{ID: d.id, Identity: d.id, Address: fmt.Sprintf("192.0.2.%d", 10+i)})
 	}
-	c := NewPortStatsCollector(db, nil, nil)
+	c := testPortStats(db, nil)
 
 	// Idle until 10:30, 1 MB/s until 10:45, 3 MB/s after.
 	bytesAt := func(ts time.Time) int64 {
@@ -560,7 +563,7 @@ func TestPortStatsSnapshotPruneAndShape(t *testing.T) {
 		t.Fatal("nil collector accessors must return zero times")
 	}
 
-	c := NewPortStatsCollector(pollerTestDB(t), nil, nil)
+	c := testPortStats(pollerTestDB(t), nil)
 	b, _ := json.Marshal(c.Snapshot())
 	if string(b) != `{"ts":null,"interval_seconds":15,"ready":false,"ports":[]}` {
 		t.Fatalf("pre-cycle JSON = %s", b)
@@ -714,27 +717,33 @@ func TestPortStatsCycleConcurrentWithInFlightGuard(t *testing.T) {
 	mustCreateDevice(t, db, &queries.Device{ID: "down", Identity: "down", Address: "192.168.60.12", Status: "offline"})
 	mustCreateDevice(t, db, &queries.Device{ID: "nocl", Identity: "nocl", Address: "192.168.60.13"})
 
-	c := NewPortStatsCollector(db, nil, ws.NewHub())
+	c := testPortStats(db, ws.NewHub())
 	c.phase = noJitter
 	c.reg = NewScheduleRegistry()
 	release := make(chan struct{})
 	var calls sync.Map // device → *int32
 	var fastCount atomic.Int64
-	c.fetchStats = func(id string) ([]routeros.InterfaceStats, error) {
+	fetch := func(id string) ([]routeros.InterfaceStats, error) {
 		v, _ := calls.LoadOrStore(id, new(int32))
 		atomic.AddInt32(v.(*int32), 1)
 		switch id {
 		case "slow":
 			<-release
 			return []routeros.InterfaceStats{ifStats("ether1", 1, 1, 1, 1)}, nil
-		case "nocl":
-			return nil, errNoClient
 		case "down":
 			t.Error("offline device must not be polled")
 		}
 		n := fastCount.Add(1)
 		return []routeros.InterfaceStats{ifStats("ether1", n*1000, n*1000, n, n)}, nil
 	}
+	c.exec = execFunc(func(id string) routeros.Runner {
+		if id == "nocl" {
+			v, _ := calls.LoadOrStore(id, new(int32))
+			atomic.AddInt32(v.(*int32), 1)
+			return nil // no session
+		}
+		return statsRunner{id: id, fetch: fetch}
+	})
 	callCount := func(id string) int32 {
 		if v, ok := calls.Load(id); ok {
 			return atomic.LoadInt32(v.(*int32))
@@ -798,7 +807,7 @@ func TestPortStatsCycleConcurrentWithInFlightGuard(t *testing.T) {
 
 func TestPortStatsCycleShutdownSkipsFinish(t *testing.T) {
 	db := pollerTestDB(t)
-	c := NewPortStatsCollector(db, nil, nil)
+	c := testPortStats(db, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	c.cycle(ctx, time.Second)
@@ -820,7 +829,7 @@ func TestPortStatsCollectHosts(t *testing.T) {
 	mustCreateDevice(t, db, &queries.Device{ID: "bad", Identity: "bad", Address: "192.0.2.11"})
 	mustCreateDevice(t, db, &queries.Device{ID: "off", Identity: "off", Address: "192.0.2.12", Status: "offline"})
 
-	c := NewPortStatsCollector(db, nil, nil)
+	c := testPortStats(db, nil)
 	clock := &testClock{t: time.Now().UTC().Truncate(time.Second)}
 	c.now = clock.now
 	sw := hostsDevice(
@@ -907,7 +916,7 @@ func TestPortStatsCollectHostsRetriesDevicesWithoutClient(t *testing.T) {
 	mustCreateDevice(t, db, &queries.Device{ID: "sw", Identity: "sw", Address: "192.0.2.10"})
 	mustCreateDevice(t, db, &queries.Device{ID: "late", Identity: "late", Address: "192.0.2.11"})
 
-	c := NewPortStatsCollector(db, nil, nil)
+	c := testPortStats(db, nil)
 	clock := &testClock{t: time.Now().UTC().Truncate(time.Second)}
 	c.now = clock.now
 	sw := hostsDevice(fdbRow("AA:BB:CC:00:00:01", "ethersw"))
@@ -961,7 +970,7 @@ func TestPortStatsHostsPerClassCadenceAndPause(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c := NewPortStatsCollector(db, nil, nil)
+	c := testPortStats(db, nil)
 	clock := &testClock{t: t0}
 	c.now = clock.now
 	sw, held := hostsDevice(), hostsDevice()
@@ -1001,6 +1010,31 @@ func TestPortStatsHostsPerClassCadenceAndPause(t *testing.T) {
 func TestPortStatsPublishWithoutSubscribers(t *testing.T) {
 	// No hub and a hub with no subscribers are both no-ops (collection and DB
 	// writes don't depend on subscribers).
-	NewPortStatsCollector(nil, nil, nil).publish()
-	NewPortStatsCollector(nil, nil, ws.NewHub()).publish()
+	testPortStats(nil, nil).publish()
+	testPortStats(nil, ws.NewHub()).publish()
+}
+
+// statsRunner answers the Tier 0 print of device id with what fetch returns.
+type statsRunner struct {
+	id    string
+	fetch func(id string) ([]routeros.InterfaceStats, error)
+}
+
+func (r statsRunner) Run(command string, _ ...string) (*ros.Reply, error) {
+	if command != "/interface/print" {
+		return nil, trapErr("no such command prefix")
+	}
+	stats, err := r.fetch(r.id)
+	if err != nil {
+		return nil, err
+	}
+	reply := &ros.Reply{Done: &proto.Sentence{Word: "!done", Map: map[string]string{}}}
+	for _, st := range stats {
+		reply.Re = append(reply.Re, &proto.Sentence{Word: "!re", Map: map[string]string{
+			"name": st.Name, "type": st.Type, "running": strconv.FormatBool(st.Running), "disabled": "false",
+			"rx-byte": strconv.FormatInt(st.RxBytes, 10), "tx-byte": strconv.FormatInt(st.TxBytes, 10),
+			"rx-packet": strconv.FormatInt(st.RxPackets, 10), "tx-packet": strconv.FormatInt(st.TxPackets, 10),
+		}})
+	}
+	return reply, nil
 }

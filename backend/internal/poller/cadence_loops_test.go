@@ -87,7 +87,7 @@ func TestPortStatsPausedDeviceNothingAgesAndPauseIsAGap(t *testing.T) {
 	clock.set(at(13, 2, 5))
 	c.finishCycle(at(13, 2, 5), iv)
 
-	rows, err := queries.GetPortStatsSeries(c.db, queries.PortStats1m, "sw", "ether1", at(11, 0, 0), at(14, 0, 0))
+	rows, err := queries.GetPortStatsSeries(c.db(), queries.PortStats1m, "sw", "ether1", at(11, 0, 0), at(14, 0, 0))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +125,7 @@ func topoTestManager(t *testing.T, db *sql.DB, devices map[string]*fakeRunner) (
 	m := &Manager{
 		db: db, hub: ws.NewHub(), cfg: cfg,
 		cadence:   NewCadence(db, cfg),
-		portStats: NewPortStatsCollector(db, nil, nil),
+		portStats: testPortStats(db, nil),
 		now:       clock.now,
 	}
 	seams := monolithSeams(db, nil, nil, m.cadence, m.clock)

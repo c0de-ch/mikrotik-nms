@@ -109,7 +109,24 @@ func (s *Sink) publish(notices []Notice) {
 	}
 }
 
-// Live delivers nothing yet: no kind is live — every kind there is is stored
-// through Emit. The first collect half with a live observation (the port
-// snapshot) adds its delivery here.
-func (s *Sink) Live(edgeproto.Observation) {}
+// Live hands a live observation to the browsers that want it now. The one
+// live kind is the fleet's port snapshot (edgeproto.KindPortsSnapshot),
+// published on traffic.ports while anyone — a browser, or an in-process
+// listener such as the map's link overlay — is subscribed to it; never
+// stored, never waited for (the hub drops it for a slow client). Any other
+// kind is not live and is dropped.
+func (s *Sink) Live(o edgeproto.Observation) {
+	if s.pub == nil || o.Kind != edgeproto.KindPortsSnapshot {
+		return
+	}
+	if c, ok := s.pub.(subscriberCounter); ok && c.TopicSubscriberCount("traffic.ports") == 0 {
+		return
+	}
+	s.pub.Publish("traffic.ports", o.Body)
+}
+
+// subscriberCounter is a Publisher that knows who listens (*ws.Hub): a live
+// observation nobody wants is not sent.
+type subscriberCounter interface {
+	TopicSubscriberCount(topic string) int
+}

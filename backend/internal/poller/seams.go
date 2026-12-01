@@ -236,7 +236,7 @@ func (e countingExec) Device(ctx context.Context, deviceID string) routeros.Runn
 	if run == nil {
 		return nil
 	}
-	return countingRunner{c: e.ports, deviceID: deviceID, inner: run}
+	return e.ports.counting(deviceID, run)
 }
 
 // closePooledSession ends a device's pooled session, which the hosts reads and
