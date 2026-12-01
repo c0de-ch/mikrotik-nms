@@ -142,9 +142,10 @@ func (c *dbConfig) LookupSetting(key string) (string, bool) {
 }
 
 // storedState is the monolith's edgeproto.StateSource: what the network-health
-// detectors resume from, read from the tables the apply half writes —
-// interface_state, bridge_status and interfaces. On the edge (M2) the collect
-// half keeps it in its own state.db (design 4.12).
+// detectors and the wifi tracker resume from, read from the tables the apply
+// half writes — interface_state, bridge_status, interfaces and wifi_history.
+// On the edge (M2) the collect half keeps it in its own state.db (design
+// 4.12).
 type storedState struct {
 	db *sql.DB
 }
@@ -190,6 +191,20 @@ func (s storedState) InterfaceTypes(deviceID string) (map[string]string, error) 
 	out := make(map[string]string, len(rows))
 	for _, r := range rows {
 		out[r.Name] = r.Type
+	}
+	return out, nil
+}
+
+// WifiClients are the wireless clients wifi_history last placed on an access
+// point (queries.GetWifiClientsCurrentAP).
+func (s storedState) WifiClients() ([]edgeproto.WifiClientPosition, error) {
+	rows, err := queries.GetWifiClientsCurrentAP(s.db)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]edgeproto.WifiClientPosition, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, edgeproto.WifiClientPosition{MAC: r.MACAddress, AP: r.APName, ControllerID: r.ControllerID})
 	}
 	return out, nil
 }

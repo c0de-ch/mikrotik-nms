@@ -79,13 +79,8 @@ func TestClientWatchSignalComesFromTheWifiTrackersReads(t *testing.T) {
 	classFleet(t, db, map[string]devclass.Class{"ap3": devclass.C3})
 	const x, absent = "02:00:00:00:B0:01", "02:00:00:00:B0:02"
 	ap := wifiController(x)
-	wt := NewWifiTracker(db, nil, ws.NewHub(), 30*time.Second)
 	clock := &testClock{t: at(12, 0, 0)}
-	wt.now = clock.now
-	wt.clock = newTierClock(NewScheduleRegistry())
-	wt.clock.phase = noJitter
-	wt.UseCadence(NewCadence(db, nil))
-	wt.runner = scriptedRunners(map[string]*fakeRunner{"ap3": ap})
+	wt := newWifiUnderTest(t, db, ws.NewHub(), clock, map[string]*fakeRunner{"ap3": ap})
 	watchClient(t, db, x)
 	watchClient(t, db, absent)
 
@@ -138,13 +133,8 @@ func TestWifiTrackerReading(t *testing.T) {
 	classFleet(t, db, map[string]devclass.Class{"old": devclass.C1, "new": devclass.C3})
 	const x = "02:00:00:00:B0:03"
 	runners := map[string]*fakeRunner{"old": wifiController(x), "new": wifiController()}
-	wt := NewWifiTracker(db, nil, ws.NewHub(), 30*time.Second)
 	clock := &testClock{t: at(12, 0, 0)}
-	wt.now = clock.now
-	wt.clock = newTierClock(NewScheduleRegistry())
-	wt.clock.phase = noJitter
-	wt.UseCadence(NewCadence(db, nil))
-	wt.runner = scriptedRunners(runners)
+	wt := newWifiUnderTest(t, db, ws.NewHub(), clock, runners)
 
 	if _, ok := wt.Reading(x); ok {
 		t.Fatal("a reading before any read")

@@ -2,16 +2,14 @@ package poller
 
 import (
 	"context"
-	"database/sql"
 	"log"
 	"strings"
 	"sync/atomic"
 	"time"
 
-	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/devclass"
+	"github.com/mikrotik-nms/backend/internal/edgeproto"
 	"github.com/mikrotik-nms/backend/internal/routeros"
-	"github.com/mikrotik-nms/backend/internal/ws"
 )
 
 // clientState tracks the last known state of a wifi client.
@@ -64,10 +62,28 @@ type pendingLeave struct {
 // Only devices with a wireless package (CapabilityCache) are read at all: a
 // switch has no wireless log lines and no registration table, and asking it
 // anyway cost a log dump plus three trapping prints every cycle.
+//
+// It is a collect half built on the seams: the devices, their cadence and
+// pause come from Config; every device read goes through Exec; the client
+// positions it resumes from after a start come from State
+// (StateSource.WifiClients); and what it saw goes to Sink. Each controller's
+// registration read is reported in an Emit of its own right after the read
+// (KindWifiRegistrationsSeen: the clients it lists are on the network). The
+// tick's history — the joins, roams and leaves (KindWifiEvent) and the
+// client cache refreshes (KindWifiClientSeen) — is one Emit at the end of
+// the tick: it is judged against the clients of every controller, and the
+// client positions, pending leaves, absence marks and log fingerprints it
+// moves on advance only once that Emit returned nil. After a failed one they
+// are as they were before the tick, so a snapshot join or an absence leave
+// is reported again by a later tick; the log lines of that tick are not
+// read again (the shared log reader's cursor has moved on), as with the
+// network-health loop's.
 type WifiTracker struct {
-	db       *sql.DB
-	pool     *routeros.Pool
-	hub      *ws.Hub
+	config edgeproto.ConfigSource
+	exec   routeros.DeviceExec
+	state  edgeproto.StateSource
+	sink   edgeproto.Sink
+
 	interval time.Duration
 	clients  map[string]*clientState // mac -> state
 	// seenLogs tracks log fingerprints we have already processed, per device.
@@ -78,14 +94,11 @@ type WifiTracker struct {
 	logs *LogReader       // shared with the network-health poller (UseLogReader)
 	caps *CapabilityCache // shared fleet-wide (UseCapabilities)
 
-	// cadence and clock schedule the controllers (UseCadence); regs holds
-	// each one's latest registration read. runner is the device link and
-	// now the clock (test seams).
-	cadence CadenceSource
-	clock   *tierClock
-	regs    map[string]*regRead
-	runner  func(deviceID string) routeros.Runner
-	now     func() time.Time
+	// clock schedules the controllers; regs holds each one's latest
+	// registration read; now is the loop's clock (a test seam).
+	clock *tierClock
+	regs  map[string]*regRead
+	now   func() time.Time
 
 	// readings is the current registration reads by client MAC, published
 	// after every tick for readers outside the tracker (Reading).
@@ -138,13 +151,6 @@ func (wt *WifiTracker) publishReadings(current map[string]*wifiSnapshot) {
 	wt.readings.Store(&out)
 }
 
-// UseCadence schedules the controllers by cs. Call before Run.
-func (wt *WifiTracker) UseCadence(cs CadenceSource) {
-	if cs != nil {
-		wt.cadence = cs
-	}
-}
-
 // UseLogReader shares one log reader with the other pollers, so a device's
 // buffer is read once per window for all of them.
 func (wt *WifiTracker) UseLogReader(r *LogReader) {
@@ -172,30 +178,35 @@ const missedPollThreshold = 10
 // cycles.
 const logFingerprintTTL = 30 * time.Minute
 
-func NewWifiTracker(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, interval time.Duration) *WifiTracker {
+// NewWifiTracker builds the wifi tracker on s, with interval the absence
+// grace's read interval of a controller it knows no cadence of; now is the
+// loop's clock (nil: time.Now). It reads a log reader and a capability cache
+// of its own until UseLogReader and UseCapabilities hand it the shared ones.
+func NewWifiTracker(s Seams, interval time.Duration, now func() time.Time) *WifiTracker {
 	if interval <= 0 {
 		interval = defaultWifiFloor
 	}
-	wt := &WifiTracker{
-		db:       db,
-		pool:     pool,
-		hub:      hub,
+	if now == nil {
+		now = time.Now
+	}
+	return &WifiTracker{
+		config:   s.Config,
+		exec:     s.Exec,
+		state:    s.State,
+		sink:     s.Sink,
 		interval: interval,
 		clients:  make(map[string]*clientState),
 		seenLogs: make(map[string]map[string]time.Time),
 		logs:     NewLogReader(),
 		caps:     NewCapabilityCache(),
-		cadence:  newFleetCadence(db),
 		clock:    newTierClock(Schedule()),
 		regs:     make(map[string]*regRead),
-		now:      time.Now,
+		now:      now,
 	}
-	wt.runner = func(deviceID string) routeros.Runner { return poolRunner(wt.pool, deviceID) }
-	return wt
 }
 
 func (wt *WifiTracker) Run(ctx context.Context) {
-	wt.restoreState()
+	wt.restore()
 
 	if !sleepCtx(ctx, 15*time.Second) {
 		return
@@ -217,29 +228,29 @@ func (wt *WifiTracker) safePoll(ctx context.Context) {
 	wt.poll(ctx)
 }
 
+// wifiObs collects the observations of a tick, in the order they happened.
+type wifiObs []edgeproto.Observation
+
+// event adds a join, roam or leave of the client mac seen at at.
+func (o *wifiObs) event(mac string, at time.Time, e edgeproto.WifiEvent) {
+	*o = append(*o, edgeproto.Observation{Kind: edgeproto.KindWifiEvent, Subject: mac, ObservedAt: at, Body: e})
+}
+
 func (wt *WifiTracker) poll(ctx context.Context) {
-	devices, err := queries.ListDevices(wt.db)
+	devices, err := wt.config.Devices()
 	if err != nil {
 		return
 	}
 	now := wt.now()
-	wt.clock.retain(deviceIDs(devices))
-	byID := make(map[string]queries.Device, len(devices))
+	wt.clock.retain(specIDs(devices))
+	byID := make(map[string]edgeproto.DeviceSpec, len(devices))
 	for _, d := range devices {
 		byID[d.ID] = d
 	}
 
-	// The MAC cache names the clients of emitted events; read once, and only
-	// on a tick that emits something.
-	var macLookups map[string]*queries.MACLookup
-	lookups := func() map[string]*queries.MACLookup {
-		if macLookups == nil {
-			if macLookups, _ = queries.GetAllMACLookups(wt.db); macLookups == nil {
-				macLookups = map[string]*queries.MACLookup{}
-			}
-		}
-		return macLookups
-	}
+	// What the tick moves on is put back when its history cannot be stored.
+	restore := wt.save()
+	var obs wifiObs
 
 	// Phases 1–2, per controller due at now: drain its wireless log (the
 	// authoritative source for join / leave / roam) and read its
@@ -248,26 +259,28 @@ func (wt *WifiTracker) poll(ctx context.Context) {
 	read := make(map[string]bool)
 	for _, dev := range devices {
 		if ctx.Err() != nil {
+			// Stopping: what was read is stored, the rest is not judged.
+			wt.store(ctx, obs, restore)
 			return
 		}
 		var iv time.Duration
-		if dev.Status == "online" {
-			iv = runInterval(wt.cadence, dev, devclass.TierWifiRegistrations, now)
+		if dev.Online {
+			iv = dev.RunInterval(devclass.TierWifiRegistrations)
 		}
 		// A device probed without a wireless package has no registration
 		// read: it is visited again only when its probe is due.
-		if caps, known := wt.caps.Get(dev.ID); known && !caps.HasWifiRole() && !probeDue(caps, dev.ROSVersion, now) {
+		if caps, known := wt.caps.Get(dev.ID); known && !caps.HasWifiRole() && !probeDue(caps, dev.Version, now) {
 			iv = 0
 		}
 		if !wt.clock.due(dev.ID, devclass.TierWifiRegistrations, iv, now) {
 			continue
 		}
-		run := wt.runner(dev.ID)
+		run := wt.exec.Device(ctx, dev.ID)
 		if run == nil {
 			wt.clock.retryAt(dev.ID, devclass.TierWifiRegistrations, now.Add(noClientRetry))
 			continue
 		}
-		if wt.readController(dev, run, now, iv, lookups) {
+		if wt.readController(ctx, dev, run, now, iv, &obs) {
 			read[dev.ID] = true
 		}
 		wt.clock.ran(dev.ID, devclass.TierWifiRegistrations, iv, wt.now())
@@ -283,7 +296,7 @@ func (wt *WifiTracker) poll(ctx context.Context) {
 			delete(wt.regs, id)
 			continue
 		}
-		if now.Sub(rr.at) > 3*rr.interval && !wt.cadence.Paused(dev, now) {
+		if now.Sub(rr.at) > 3*rr.interval && !dev.Paused {
 			delete(wt.regs, id)
 			continue
 		}
@@ -304,7 +317,11 @@ func (wt *WifiTracker) poll(ctx context.Context) {
 		}
 		prev, exists := wt.clients[mac]
 		if !exists {
-			wt.emitFromSnapshot(snap, "join", "", lookups(), now)
+			obs.event(mac, now, edgeproto.WifiEvent{
+				Event: "join", Source: "snapshot", AP: snap.ap, SSID: snap.ssid, Band: snap.band,
+				Channel: snap.channel, Signal: snap.signal, TxRate: snap.txRate, RxRate: snap.rxRate,
+				ControllerID: snap.devID, LastIP: snap.lastIP,
+			})
 			wt.clients[mac] = &clientState{
 				AP: snap.ap, SSID: snap.ssid, Signal: snap.signal, Controller: snap.devID,
 			}
@@ -322,20 +339,18 @@ func (wt *WifiTracker) poll(ctx context.Context) {
 		// an access point and its controller both list would move between
 		// them with every read; the on-demand refresh sets it.
 		if snap.lastIP != "" {
-			reporter := byID[snap.devID]
-			_ = queries.UpsertMACLookup(wt.db, &queries.MACLookup{
-				MACAddress: mac,
-				IPAddress:  snap.lastIP,
-				Source:     "wifi",
-				DeviceName: nonempty(reporter.Identity, reporter.Address),
-				AP:         snap.ap,
-				SSID:       snap.ssid,
-				Band:       snap.band,
-				Channel:    snap.channel,
-				Signal:     snap.signal,
-				TxRate:     snap.txRate,
-				RxRate:     snap.rxRate,
-			})
+			obs = append(obs, edgeproto.Observation{Kind: edgeproto.KindWifiClientSeen, Subject: mac, ObservedAt: now,
+				Body: edgeproto.WifiClientSeen{
+					IP:       snap.lastIP,
+					Reporter: byID[snap.devID].Name,
+					AP:       snap.ap,
+					SSID:     snap.ssid,
+					Band:     snap.band,
+					Channel:  snap.channel,
+					Signal:   snap.signal,
+					TxRate:   snap.txRate,
+					RxRate:   snap.rxRate,
+				}})
 		}
 	}
 
@@ -353,9 +368,7 @@ func (wt *WifiTracker) poll(ctx context.Context) {
 			continue
 		}
 		// Client is gone from registration table — confirm the leave.
-		wt.emitLeave(mac, state.PendingLeave.AP, state.PendingLeave.SSID,
-			state.PendingLeave.Signal, state.PendingLeave.Source,
-			state.PendingLeave.Reason, lookups(), now)
+		obs.event(mac, now, leaveOf(*state.PendingLeave))
 		delete(wt.clients, mac)
 	}
 
@@ -371,7 +384,7 @@ func (wt *WifiTracker) poll(ctx context.Context) {
 			state.AbsentSince = time.Time{}
 			continue
 		}
-		if dev, ok := byID[state.Controller]; ok && wt.cadence.Paused(dev, now) {
+		if dev, ok := byID[state.Controller]; ok && dev.Paused {
 			state.AbsentSince = time.Time{}
 			continue
 		}
@@ -379,8 +392,10 @@ func (wt *WifiTracker) poll(ctx context.Context) {
 			state.AbsentSince = now
 			continue
 		}
-		if now.Sub(state.AbsentSince) >= wt.absenceGrace(state, byID, now) {
-			wt.emitLeave(mac, state.AP, state.SSID, state.Signal, "absence", "", lookups(), now)
+		if now.Sub(state.AbsentSince) >= wt.absenceGrace(state, byID) {
+			obs.event(mac, now, edgeproto.WifiEvent{
+				Event: "leave", Source: "absence", AP: state.AP, SSID: state.SSID, Signal: state.Signal,
+			})
 			delete(wt.clients, mac)
 		}
 	}
@@ -390,27 +405,73 @@ func (wt *WifiTracker) poll(ctx context.Context) {
 		wt.pruneLogFingerprints(now)
 		wt.lastLogPruneAt = now
 	}
+
+	wt.store(ctx, obs, restore)
 }
 
-// readController drains one controller's wireless log and reads its
+// store reports the tick's history in one Emit — even while the loop is
+// stopping, what was read is stored — and on failure puts back what the tick
+// moved on (restore).
+func (wt *WifiTracker) store(ctx context.Context, obs wifiObs, restore func()) {
+	if len(obs) == 0 {
+		return
+	}
+	if err := wt.sink.Emit(context.WithoutCancel(ctx), nil, obs...); err != nil {
+		restore()
+		log.Printf("wifi tracker: store %d client events: %v", len(obs), err)
+	}
+}
+
+// save copies what a tick moves on — the clients' positions, pending leaves
+// and absence marks, the log fingerprints — and returns what puts the copy
+// back. A pending leave is never changed in place, only set or cleared, so
+// the copy of a client may share it.
+func (wt *WifiTracker) save() (restore func()) {
+	clients := make(map[string]*clientState, len(wt.clients))
+	for mac, c := range wt.clients {
+		cp := *c
+		clients[mac] = &cp
+	}
+	seen := make(map[string]map[string]time.Time, len(wt.seenLogs))
+	for dev, fps := range wt.seenLogs {
+		m := make(map[string]time.Time, len(fps))
+		for fp, t := range fps {
+			m[fp] = t
+		}
+		seen[dev] = m
+	}
+	return func() {
+		wt.clients = clients
+		wt.seenLogs = seen
+	}
+}
+
+// leaveOf is the leave a deferred log disconnect confirms.
+func leaveOf(p pendingLeave) edgeproto.WifiEvent {
+	return edgeproto.WifiEvent{Event: "leave", Source: p.Source, AP: p.AP, SSID: p.SSID, Signal: p.Signal, Reason: p.Reason}
+}
+
+// readController drains one controller's wireless log into obs and reads its
 // registration tables (only the menus its capability probe found), making
-// the read its current one. It reports whether a table was read: when every
-// menu failed the previous read stands — a failing print is not "no clients".
-func (wt *WifiTracker) readController(dev queries.Device, run routeros.Runner, now time.Time, interval time.Duration, lookups func() map[string]*queries.MACLookup) (ok bool) {
+// the read its current one and reporting the clients it lists in an Emit of
+// its own (KindWifiRegistrationsSeen). It reports whether a table was read:
+// when every menu failed the previous read stands — a failing print is not
+// "no clients".
+func (wt *WifiTracker) readController(ctx context.Context, dev edgeproto.DeviceSpec, run routeros.Runner, now time.Time, interval time.Duration, obs *wifiObs) (ok bool) {
 	defer func() {
 		if r := recover(); r != nil {
-			log.Printf("wifi tracker: panic reading %s: %v", nonempty(dev.Identity, dev.Address), r)
+			log.Printf("wifi tracker: panic reading %s: %v", dev.Name, r)
 			ok = false
 		}
 	}()
-	caps := wt.caps.Ensure(dev.ID, dev.ROSVersion, run, now)
+	caps := wt.caps.Ensure(dev.ID, dev.Version, run, now)
 	if !caps.HasWifiRole() {
 		delete(wt.regs, dev.ID)
 		return false
 	}
-	window := logReadWindow(wt.cadence.Interval(dev, devclass.TierLogs, now))
+	window := logReadWindow(dev.Cadence[devclass.TierLogs])
 	if entries, err := wt.logs.Entries(logConsumerWifi, dev.ID, run, now, window); err == nil {
-		wt.processDeviceLogs(dev.ID, routeros.WirelessLogEventsFrom(entries), lookups(), now)
+		wt.processDeviceLogs(dev.ID, routeros.WirelessLogEventsFrom(entries), now, obs)
 	}
 
 	var regs []routeros.WifiRegistration
@@ -462,12 +523,17 @@ func (wt *WifiTracker) readController(dev queries.Device, run routeros.Runner, n
 	}
 	wt.regs[dev.ID] = &regRead{at: now, interval: interval, clients: clients}
 	// The clients these tables list are on the network now (Presence).
-	macs := make([]string, 0, len(clients))
-	for mac := range clients {
-		macs = append(macs, mac)
-	}
-	if err := queries.MarkSeenRegistered(wt.db, dev.ID, macs, now); err != nil {
-		log.Printf("wifi tracker: mark clients of %s seen: %v", nonempty(dev.Identity, dev.Address), err)
+	if len(clients) > 0 {
+		macs := make([]string, 0, len(clients))
+		for mac := range clients {
+			macs = append(macs, mac)
+		}
+		if err := wt.sink.Emit(context.WithoutCancel(ctx), nil, edgeproto.Observation{
+			Kind: edgeproto.KindWifiRegistrationsSeen, Subject: dev.ID, ObservedAt: now,
+			Body: edgeproto.WifiRegistrationsSeen{MACs: macs},
+		}); err != nil {
+			log.Printf("wifi tracker: mark clients of %s seen: %v", dev.Name, err)
+		}
 	}
 	return true
 }
@@ -475,10 +541,10 @@ func (wt *WifiTracker) readController(dev queries.Device, run routeros.Runner, n
 // absenceGrace is how long state may be missing from every registration read
 // before the safety net declares it left: missedPollThreshold of its
 // controller's reads (the tracker's interval when the controller is unknown).
-func (wt *WifiTracker) absenceGrace(state *clientState, devices map[string]queries.Device, now time.Time) time.Duration {
+func (wt *WifiTracker) absenceGrace(state *clientState, devices map[string]edgeproto.DeviceSpec) time.Duration {
 	iv := wt.interval
 	if dev, ok := devices[state.Controller]; ok {
-		if v := wt.cadence.Interval(dev, devclass.TierWifiRegistrations, now); v > 0 {
+		if v := dev.Cadence[devclass.TierWifiRegistrations]; v > 0 {
 			iv = v
 		}
 	}
@@ -491,7 +557,7 @@ func (wt *WifiTracker) absenceGrace(state *clientState, devices map[string]queri
 // its first read of the device is handed to nobody, so a backend restart does
 // not replay the log into wifi_history — and the fingerprints only guard
 // against a line delivered twice.
-func (wt *WifiTracker) processDeviceLogs(devID string, events []routeros.WirelessLogEvent, macLookups map[string]*queries.MACLookup, now time.Time) {
+func (wt *WifiTracker) processDeviceLogs(devID string, events []routeros.WirelessLogEvent, now time.Time, obs *wifiObs) {
 	seen := wt.seenLogs[devID]
 	if seen == nil {
 		seen = make(map[string]time.Time)
@@ -506,15 +572,13 @@ func (wt *WifiTracker) processDeviceLogs(devID string, events []routeros.Wireles
 			continue
 		}
 		seen[fp] = now
-		wt.handleLogEvent(ev, devID, macLookups, now)
+		wt.handleLogEvent(ev, devID, now, obs)
 	}
 }
 
 // handleLogEvent applies one parsed wireless log event to the in-memory
-// state, the wifi_history table, and the websocket hub.
-func (wt *WifiTracker) handleLogEvent(ev *routeros.WirelessLogEvent, devID string, macLookups map[string]*queries.MACLookup, now time.Time) {
-	hostname, ip := lookupHostnameIP(ev.MAC, macLookups)
-
+// state and adds the history it makes to obs.
+func (wt *WifiTracker) handleLogEvent(ev *routeros.WirelessLogEvent, devID string, now time.Time, obs *wifiObs) {
 	switch ev.Event {
 	case "connected", "reconnecting":
 		prev := wt.clients[ev.MAC]
@@ -544,9 +608,7 @@ func (wt *WifiTracker) handleLogEvent(ev *routeros.WirelessLogEvent, devID strin
 		event := "join"
 		if prev != nil {
 			if prev.PendingLeave != nil {
-				wt.emitLeave(ev.MAC, prev.PendingLeave.AP, prev.PendingLeave.SSID,
-					prev.PendingLeave.Signal, prev.PendingLeave.Source,
-					prev.PendingLeave.Reason, macLookups, now)
+				obs.event(ev.MAC, now, leaveOf(*prev.PendingLeave))
 				prev.PendingLeave = nil
 				prevAP = prev.AP
 				event = "roam"
@@ -560,20 +622,9 @@ func (wt *WifiTracker) handleLogEvent(ev *routeros.WirelessLogEvent, devID strin
 		wt.clients[ev.MAC] = &clientState{
 			AP: ev.AP, SSID: ev.SSID, Signal: ev.Signal, Controller: devID,
 		}
-		_ = queries.InsertWifiHistory(wt.db, &queries.WifiHistoryEntry{
-			MACAddress: ev.MAC, IPAddress: ip, HostName: hostname,
-			APName: ev.AP, SSID: ev.SSID, Signal: ev.Signal,
-			Event: event, ControllerID: devID,
-			Source: "log",
-		})
-		wt.hub.Publish("wifi.event", map[string]interface{}{
-			"mac":     ev.MAC,
-			"ap":      ev.AP,
-			"event":   event,
-			"prev_ap": prevAP,
-			"signal":  ev.Signal,
-			"source":  "log",
-			"time":    now.Format(time.RFC3339),
+		obs.event(ev.MAC, now, edgeproto.WifiEvent{
+			Event: event, Source: "log", AP: ev.AP, SSID: ev.SSID, Signal: ev.Signal,
+			PrevAP: prevAP, ControllerID: devID,
 		})
 
 	case "disconnected":
@@ -620,76 +671,11 @@ func (wt *WifiTracker) handleLogEvent(ev *routeros.WirelessLogEvent, devID strin
 		wt.clients[ev.MAC] = &clientState{
 			AP: ev.ToAP, SSID: ev.ToSSID, Signal: ev.Signal, Controller: devID,
 		}
-		_ = queries.InsertWifiHistory(wt.db, &queries.WifiHistoryEntry{
-			MACAddress: ev.MAC, IPAddress: ip, HostName: hostname,
-			APName: ev.ToAP, SSID: ev.ToSSID, Signal: ev.Signal,
-			Event: "roam", ControllerID: devID,
-			Source: "log",
-		})
-		wt.hub.Publish("wifi.event", map[string]interface{}{
-			"mac":     ev.MAC,
-			"ap":      ev.ToAP,
-			"event":   "roam",
-			"prev_ap": prevAP,
-			"signal":  ev.Signal,
-			"source":  "log",
-			"time":    now.Format(time.RFC3339),
+		obs.event(ev.MAC, now, edgeproto.WifiEvent{
+			Event: "roam", Source: "log", AP: ev.ToAP, SSID: ev.ToSSID, Signal: ev.Signal,
+			PrevAP: prevAP, ControllerID: devID,
 		})
 	}
-}
-
-func (wt *WifiTracker) emitFromSnapshot(snap *wifiSnapshot, event, prevAP string, macLookups map[string]*queries.MACLookup, now time.Time) {
-	hostname, ip := lookupHostnameIP(snap.mac, macLookups)
-	if ip == "" {
-		ip = snap.lastIP
-	}
-	_ = queries.InsertWifiHistory(wt.db, &queries.WifiHistoryEntry{
-		MACAddress:   snap.mac,
-		IPAddress:    ip,
-		HostName:     hostname,
-		APName:       snap.ap,
-		SSID:         snap.ssid,
-		Band:         snap.band,
-		Channel:      snap.channel,
-		Signal:       snap.signal,
-		TxRate:       snap.txRate,
-		RxRate:       snap.rxRate,
-		Event:        event,
-		ControllerID: snap.devID,
-		Source:       "snapshot",
-	})
-	wt.hub.Publish("wifi.event", map[string]interface{}{
-		"mac":     snap.mac,
-		"ap":      snap.ap,
-		"event":   event,
-		"prev_ap": prevAP,
-		"signal":  snap.signal,
-		"source":  "snapshot",
-		"time":    now.Format(time.RFC3339),
-	})
-}
-
-func (wt *WifiTracker) emitLeave(mac, ap, ssid, signal, source, reason string, macLookups map[string]*queries.MACLookup, now time.Time) {
-	hostname, ip := lookupHostnameIP(mac, macLookups)
-	_ = queries.InsertWifiHistory(wt.db, &queries.WifiHistoryEntry{
-		MACAddress: mac, IPAddress: ip, HostName: hostname,
-		APName: ap, SSID: ssid, Signal: signal,
-		Event:  "leave",
-		Source: source,
-		Reason: reason,
-	})
-	payload := map[string]interface{}{
-		"mac":    mac,
-		"ap":     ap,
-		"event":  "leave",
-		"signal": signal,
-		"source": source,
-		"time":   now.Format(time.RFC3339),
-	}
-	if reason != "" {
-		payload["reason"] = reason
-	}
-	wt.hub.Publish("wifi.event", payload)
 }
 
 func (wt *WifiTracker) pruneLogFingerprints(now time.Time) {
@@ -706,26 +692,21 @@ func (wt *WifiTracker) pruneLogFingerprints(now time.Time) {
 	}
 }
 
-func lookupHostnameIP(mac string, macLookups map[string]*queries.MACLookup) (hostname, ip string) {
-	if lookup, ok := macLookups[mac]; ok {
-		hostname = lookup.HostName
-		if hostname == "" {
-			hostname = lookup.DNSName
-		}
-		ip = lookup.IPAddress
+// restore resumes the client positions State holds (the clients wifi_history
+// last placed on an access point), once at the start. When they cannot be
+// read the tracker starts without them.
+func (wt *WifiTracker) restore() {
+	if wt.state == nil {
+		return
 	}
-	return
-}
-
-func (wt *WifiTracker) restoreState() {
-	clients, err := queries.GetWifiClientsCurrentAP(wt.db)
+	clients, err := wt.state.WifiClients()
 	if err != nil {
 		log.Printf("wifi tracker: failed to restore state: %v", err)
 		return
 	}
 	for _, c := range clients {
-		wt.clients[c.MACAddress] = &clientState{
-			AP: c.APName, Controller: c.ControllerID,
+		wt.clients[c.MAC] = &clientState{
+			AP: c.AP, Controller: c.ControllerID,
 		}
 	}
 	if len(clients) > 0 {

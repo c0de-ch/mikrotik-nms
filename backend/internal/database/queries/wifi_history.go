@@ -29,11 +29,32 @@ type WifiHistoryEntry struct {
 	RecordedAt time.Time `json:"recorded_at"`
 }
 
-func InsertWifiHistory(db *sql.DB, e *WifiHistoryEntry) error {
+// InsertWifiHistory stores e as it is, on its own or inside a caller's
+// transaction (db).
+func InsertWifiHistory(db DBTX, e *WifiHistoryEntry) error {
 	_, err := db.Exec(
 		`INSERT INTO wifi_history (mac_address, ip_address, host_name, ap_name, ssid, band, channel, signal, tx_rate, rx_rate, event, controller_id, source, reason)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		e.MACAddress, e.IPAddress, e.HostName, e.APName, e.SSID, e.Band, e.Channel, e.Signal, e.TxRate, e.RxRate, e.Event, e.ControllerID, e.Source, e.Reason,
+	)
+	return err
+}
+
+// InsertWifiHistoryNamed stores e with the client named and addressed by the
+// client cache (mac_lookup) as it stands at the insert, in the one statement
+// that writes the row: host_name is the cache's host name, else its DNS
+// name, else ""; ip_address the cache's address, else e.IPAddress (a
+// registration's last-ip, or ""). e.HostName is not used. On its own or
+// inside a caller's transaction (db).
+func InsertWifiHistoryNamed(db DBTX, e *WifiHistoryEntry) error {
+	_, err := db.Exec(
+		`INSERT INTO wifi_history (mac_address, ip_address, host_name, ap_name, ssid, band, channel, signal, tx_rate, rx_rate, event, controller_id, source, reason)
+		 VALUES (?,
+		    COALESCE(NULLIF((SELECT ip_address FROM mac_lookup WHERE mac_address = ?), ''), ?),
+		    COALESCE((SELECT COALESCE(NULLIF(host_name, ''), dns_name) FROM mac_lookup WHERE mac_address = ?), ''),
+		    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		e.MACAddress, e.MACAddress, e.IPAddress, e.MACAddress,
+		e.APName, e.SSID, e.Band, e.Channel, e.Signal, e.TxRate, e.RxRate, e.Event, e.ControllerID, e.Source, e.Reason,
 	)
 	return err
 }

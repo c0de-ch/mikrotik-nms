@@ -223,9 +223,9 @@ var dbTables = []dbTable{
 		name: "mac_lookup",
 		writers: []string{
 			"ClientDiscoveryPoller.store → ingest.Sink.Emit → ingest.ApplyClientSeen → queries.UpsertMACLookup",
-			"WifiTracker.poll → queries.UpsertMACLookup",
+			"WifiTracker.store (the tick's history) → ingest.Sink.Emit → ingest.ApplyWifiClientSeen → queries.UpsertMACLookup",
 			"HostsPoller.collectDeviceHosts → ingest.Sink.Emit → ingest.ApplyBridgePresenceSeen → queries.MarkSeenInBridgeTable (l2_seen_at, l2_seen_by)",
-			"WifiTracker.readController → queries.MarkSeenRegistered (l2_seen_at, l2_seen_by)",
+			"WifiTracker.readController → ingest.Sink.Emit → ingest.ApplyWifiRegistrationsSeen → queries.MarkSeenRegistered (l2_seen_at, l2_seen_by)",
 		},
 		times: map[string]dbClock{"updated_at": sqliteNow, "l2_seen_at": simClock},
 	},
@@ -273,9 +273,9 @@ var dbTables = []dbTable{
 	},
 	{
 		name:    "wifi_history",
-		writers: []string{"WifiTracker.emitFromSnapshot / handleLogEvent / emitLeave → queries.InsertWifiHistory"},
+		writers: []string{"WifiTracker.store (the tick's history) → ingest.Sink.Emit → ingest.ApplyWifiEvent → queries.InsertWifiHistoryNamed"},
 		times:   map[string]dbClock{"recorded_at": sqliteNow},
-		unstable: map[string]string{"id": "WifiTracker.poll emits the joins of one read in the order of a Go map, " +
+		unstable: map[string]string{"id": "WifiTracker.poll reports the joins of one read in the order of a Go map, " +
 			"which is random"},
 	},
 }
@@ -347,7 +347,7 @@ var wallClockColumns = map[string]dbClock{
 	"links.last_seen":                sqliteNow, // queries.UpsertLink
 	"mac_lookup.updated_at":          sqliteNow, // queries.UpsertMACLookup
 	"neighbors.last_seen":            sqliteNow, // queries.UpsertNeighbor
-	"wifi_history.recorded_at":       sqliteNow, // queries.InsertWifiHistory (the default)
+	"wifi_history.recorded_at":       sqliteNow, // queries.InsertWifiHistoryNamed (the default)
 	// Go stamps time.Now(): the writer has no clock of its own.
 	"ping_samples.recorded_at": goNow, // queries.InsertPingSample, for a sample without a time
 }

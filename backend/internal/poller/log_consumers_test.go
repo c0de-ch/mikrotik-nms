@@ -75,13 +75,8 @@ func TestWifiTrackerReprobesAfterPackageSwap(t *testing.T) {
 		"/log/print":                                   rep(),
 		"/interface/wireless/registration-table/print": rep(map[string]string{"mac-address": x, "interface": "wlan1", "signal-strength": "-60"}),
 	}}
-	wt := NewWifiTracker(db, nil, ws.NewHub(), 30*time.Second)
 	clock := &testClock{t: at(12, 0, 0)}
-	wt.now = clock.now
-	wt.clock = newTierClock(NewScheduleRegistry())
-	wt.clock.phase = noJitter
-	wt.UseCadence(NewCadence(db, nil))
-	wt.runner = scriptedRunners(map[string]*fakeRunner{"ap": run})
+	wt := newWifiUnderTest(t, db, ws.NewHub(), clock, map[string]*fakeRunner{"ap": run})
 	wt.poll(context.Background())
 	if joins := wifiEvents(t, db, "join"); len(joins) != 1 {
 		t.Fatalf("joins = %v, want x", joins)
@@ -124,13 +119,8 @@ func TestWifiRoamRecordedAfterQuietHour(t *testing.T) {
 			run := wifiController(x)
 			g := &growingLog{f: run}
 			g.add("11:59:00", "wireless,info", x+"@apA(lab) connected, signal strength -60")
-			wt := NewWifiTracker(db, nil, ws.NewHub(), 30*time.Second)
 			clock := &testClock{t: at(12, 0, 0)}
-			wt.now = clock.now
-			wt.clock = newTierClock(NewScheduleRegistry())
-			wt.clock.phase = noJitter
-			wt.UseCadence(NewCadence(db, nil))
-			wt.runner = scriptedRunners(map[string]*fakeRunner{"ap": run})
+			wt := newWifiUnderTest(t, db, ws.NewHub(), clock, map[string]*fakeRunner{"ap": run})
 			for ts := at(12, 0, 0); !ts.After(at(13, 0, 0)); ts = ts.Add(30 * time.Second) {
 				clock.set(ts)
 				if ts.Equal(c.roam) {
@@ -157,14 +147,9 @@ func TestWifiRestartDuringPauseNoFalseLeaves(t *testing.T) {
 		t.Fatal(err)
 	}
 	runners := map[string]*fakeRunner{"held": wifiController(z)}
-	wt := NewWifiTracker(db, nil, ws.NewHub(), 30*time.Second)
 	clock := &testClock{t: at(12, 0, 0)}
-	wt.now = clock.now
-	wt.clock = newTierClock(NewScheduleRegistry())
-	wt.clock.phase = noJitter
-	wt.UseCadence(NewCadence(db, nil))
-	wt.runner = scriptedRunners(runners)
-	wt.restoreState()
+	wt := newWifiUnderTest(t, db, ws.NewHub(), clock, runners)
+	restoreWifi(wt)
 	for ts := at(12, 0, 0); !ts.After(at(12, 10, 0)); ts = ts.Add(30 * time.Second) {
 		clock.set(ts)
 		wt.poll(context.Background())

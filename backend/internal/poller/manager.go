@@ -288,10 +288,10 @@ func (m *Manager) Start() {
 	logs := NewLogReader()
 	caps := m.caps
 
-	wifiTracker := NewWifiTracker(m.db, m.pool, m.hub, 30*time.Second)
+	// Built on the seams, on the loops' clock.
+	wifiTracker := NewWifiTracker(m.seams, 30*time.Second, m.clock)
 	wifiTracker.UseLogReader(logs)
 	wifiTracker.UseCapabilities(caps)
-	wifiTracker.UseCadence(m.cadence)
 	go wifiTracker.Run(ctx)
 
 	clientDisc := NewClientDiscoveryPoller(m.seams, m.externalLeases, resolver.New(m.db), 15*time.Minute)

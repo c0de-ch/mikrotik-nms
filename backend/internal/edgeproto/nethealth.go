@@ -157,9 +157,9 @@ type NetworkHealthSummary struct {
 	NewEvents int
 }
 
-// StateSource is what the network-health collect half's detectors resume
-// from after a start: the state they keep in memory, as the stored rows
-// last left it. In the monolith it reads the central tables; on the edge
+// StateSource is what the collect halves' detectors resume from after a
+// start — the network-health loop's and the wifi tracker's: the state they
+// keep in memory, as the stored rows last left it. In the monolith it reads the central tables; on the edge
 // (M2) its own state.db (design 4.12). An error means it could not be read:
 // the detectors start without it.
 type StateSource interface {
@@ -171,6 +171,9 @@ type StateSource interface {
 	// InterfaceTypes maps a device's interface names to their types, as its
 	// latest interface read stored them ("" when it did not say).
 	InterfaceTypes(deviceID string) (map[string]string, error)
+	// WifiClients are the wireless clients last placed on an access point:
+	// each client's newest wifi_history row, unless that is a leave.
+	WifiClients() ([]WifiClientPosition, error)
 }
 
 // PortState is one interface's state as the port monitor last stored it.

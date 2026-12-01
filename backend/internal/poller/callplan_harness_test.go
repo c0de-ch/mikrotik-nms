@@ -365,11 +365,11 @@ func (h *callPlan) wire() {
 
 	// The loops Start builds — see Manager.Start.
 	logs := NewLogReader()
-	wifi := NewWifiTracker(h.db, h.pool, hub, 30*time.Second)
+	// Built on the manager's seams, on its clock, now.
+	wifi := NewWifiTracker(m.seams, 30*time.Second, m.clock)
 	wifi.UseLogReader(logs)
 	wifi.UseCapabilities(m.caps)
-	wifi.UseCadence(m.cadence)
-	wifi.now, wifi.clock.phase = now, noJitter
+	wifi.clock.phase = noJitter
 
 	// Start hands this one a DNS resolver for the clients' names; names are
 	// not device I/O, and the test must not query a resolver. Its seams are
@@ -392,7 +392,7 @@ func (h *callPlan) wire() {
 
 	// What the Run methods do before their first wake-up.
 	m.portStats.startupRollup()
-	wifi.restoreState()
+	wifi.restore()
 	health.restore()
 
 	// Each loop's Run, as (start delay, one wake-up, the sleep after it). On
