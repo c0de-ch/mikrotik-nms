@@ -54,6 +54,10 @@ type Device struct {
 	// Polling is the live schedule the API attaches to a single device
 	// (GET /devices/{id}); never stored, nil elsewhere.
 	Polling *DevicePolling `json:"polling,omitempty"`
+	// Protect is the per-device scheduler's protect state the API attaches
+	// to every device of a list (GET /devices) while the NMS backs off from
+	// it or its reads get their cadence back; never stored, nil otherwise.
+	Protect *DeviceProtect `json:"protect,omitempty"`
 
 	// Role is what the stored facts say the device does in the network
 	// (devclass.Role: router | weak-router | switch | ap-cpe | unknown),

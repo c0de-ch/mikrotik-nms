@@ -96,6 +96,16 @@ func protectOf(cs CadenceSource, dev queries.Device, now time.Time) devclass.Pro
 	return devclass.Protect{}
 }
 
+// DeviceProtect is dev's protect state at now as cs knows it (the manager's
+// cadence, with the per-device scheduler on): what the API asks, by the
+// rules the loops apply.
+func DeviceProtect(cs CadenceSource, dev queries.Device, now time.Time) devclass.Protect {
+	if cs == nil {
+		return devclass.Protect{}
+	}
+	return protectOf(cs, dev, now)
+}
+
 // frozen reports whether dev's rows do not age at now: nobody reads the
 // device as its cadence says — an admin pause, or protect mode at L1 or L2
 // (design 4.5: the device's rows do not age while it is protected).

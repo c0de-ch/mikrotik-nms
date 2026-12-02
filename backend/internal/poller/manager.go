@@ -304,6 +304,9 @@ func (m *Manager) Start() {
 	go m.firmwareLoop(ctx)
 
 	trafficMgr := NewTrafficManager(m.db, m.pool, m.hub)
+	if m.sched != nil {
+		trafficMgr.UseProtect(m.sched.Protect)
+	}
 	go trafficMgr.Run(ctx)
 
 	liveTraffic := NewLiveTrafficCollector(m.db, m.portStats, m.hub)

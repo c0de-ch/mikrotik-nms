@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mikrotik-nms/backend/internal/alerts"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/devclass"
 	"github.com/mikrotik-nms/backend/internal/edgeproto"
@@ -425,5 +426,40 @@ func TestPollingViewShowsProtectMode(t *testing.T) {
 	if p := reg.Polling(dev, now); p.Protect == nil || !p.Protect.Restoring || p.Protect.RestoredGroups != 3 ||
 		p.Protect.Groups != devclass.RestoreGroups() || p.Protect.Level != "L0" {
 		t.Fatalf("restoring view = %+v", p.Protect)
+	}
+}
+
+// Protect mode starts a diagnose pass once per episode (design 4.5): at the
+// next look after the device entered L1, budgeted like any other.
+func TestProtectEpisodeStartsADiagnosePass(t *testing.T) {
+	h := newAuditHarness(t)
+	h.add("sw", hygienetest.Load(t, "switch48_clean"))
+	h.cs.protect = map[string]devclass.Protect{}
+	h.run(time.Minute) // before the start-up delay: no audit yet
+	since := h.clock.now()
+	h.cs.protect["sw"] = devclass.Protect{Level: devclass.ProtectShed, Since: since, Reason: "test"}
+	h.run(alertScanEvery + time.Second)
+	if got := h.a.Running("sw"); got != edgeproto.AuditKindDiagnose {
+		t.Fatalf("running %q after entering L1, want the diagnose pass", got)
+	}
+	h.run(10 * time.Minute)
+	run := h.lastRun("sw", queries.AuditKindDiagnose)
+	if run == nil || run.Reason != PassProtectMode || run.Status != queries.AuditComplete || run.StartedAt.Before(since.Truncate(time.Second)) {
+		t.Fatalf("diagnose run = %+v, want a complete pass for the episode", run)
+	}
+	// The same episode is answered: no second pass while it lasts.
+	h.run(2 * time.Hour)
+	if n := countRows(t, h.db, `SELECT COUNT(*) FROM device_audit_runs WHERE kind = ?`, queries.AuditKindDiagnose); n != 1 {
+		t.Fatalf("%d diagnose passes in one episode, want 1", n)
+	}
+	// A new episode, past the hourly budget: another one.
+	h.cs.protect["sw"] = devclass.Protect{Level: devclass.ProtectShed, Since: h.clock.now(), Reason: "again"}
+	h.run(alertScanEvery + 10*time.Minute)
+	if n := countRows(t, h.db, `SELECT COUNT(*) FROM device_audit_runs WHERE kind = ?`, queries.AuditKindDiagnose); n != 2 {
+		t.Fatalf("%d diagnose passes after a second episode, want 2", n)
+	}
+	if PassProtectMode != alerts.RuleNMSProtectMode {
+		t.Fatalf("PassProtectMode = %q, want the alert rule's name %q: the pass is that alert's likely cause",
+			PassProtectMode, alerts.RuleNMSProtectMode)
 	}
 }

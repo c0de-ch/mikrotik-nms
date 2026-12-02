@@ -23,12 +23,17 @@ type ScheduleRegistry struct {
 	protect atomic.Pointer[func(deviceID string) devclass.Protect]
 }
 
-// UseProtect makes Polling report each device's protect state as fn has it
-// (the per-device scheduler's).
+// UseProtect makes Polling and ProtectView report each device's protect
+// state as fn has it (the per-device scheduler's); nil forgets it.
 func (r *ScheduleRegistry) UseProtect(fn func(deviceID string) devclass.Protect) {
-	if r != nil && fn != nil {
-		r.protect.Store(&fn)
+	if r == nil {
+		return
 	}
+	if fn == nil {
+		r.protect.Store(nil)
+		return
+	}
+	r.protect.Store(&fn)
 }
 
 // NewScheduleRegistry returns an empty registry (tests; the loops publish into
@@ -98,6 +103,32 @@ func (r *ScheduleRegistry) Retain(keep map[string]bool) {
 	}
 }
 
+// ProtectView is deviceID's protect state for the API: nil unless the
+// per-device scheduler backs off from it, or its reads are still getting
+// their cadence back.
+func (r *ScheduleRegistry) ProtectView(deviceID string) *queries.DeviceProtect {
+	if r == nil {
+		return nil
+	}
+	fn := r.protect.Load()
+	if fn == nil {
+		return nil
+	}
+	pr := (*fn)(deviceID)
+	if !pr.Protected() && !pr.Restoring {
+		return nil
+	}
+	view := &queries.DeviceProtect{Level: pr.Level.String(), Reason: pr.Reason, Restoring: pr.Restoring}
+	if !pr.Since.IsZero() {
+		since := pr.Since.UTC().Truncate(time.Second)
+		view.Since = &since
+	}
+	if pr.Restoring {
+		view.RestoredGroups, view.Groups = pr.Restored, devclass.RestoreGroups()
+	}
+	return view
+}
+
 // Polling is dev's polling view for the API: the effective class and profile,
 // the pause in force, protect mode while it backs off or the device's reads
 // are still getting their cadence back, and the next run of every scheduled
@@ -109,21 +140,7 @@ func (r *ScheduleRegistry) Polling(dev queries.Device, now time.Time) *queries.D
 		Profile:  dev.Profile(),
 		NextRuns: map[string]time.Time{},
 	}
-	if r != nil {
-		if fn := r.protect.Load(); fn != nil {
-			if pr := (*fn)(dev.ID); pr.Protected() || pr.Restoring {
-				view := &queries.DeviceProtect{Level: pr.Level.String(), Reason: pr.Reason, Restoring: pr.Restoring}
-				if !pr.Since.IsZero() {
-					since := pr.Since.UTC().Truncate(time.Second)
-					view.Since = &since
-				}
-				if pr.Restoring {
-					view.RestoredGroups, view.Groups = pr.Restored, devclass.RestoreGroups()
-				}
-				p.Protect = view
-			}
-		}
-	}
+	p.Protect = r.ProtectView(dev.ID)
 	if dev.PollingPaused(now) {
 		until := dev.PollingPausedUntil.UTC()
 		p.PausedUntil = &until

@@ -27,7 +27,7 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { useAuth } from "@/context/auth";
 import { api, type Device, type DiscoveredDevice, type DeepDiscoveredDevice } from "@/lib/api";
 import { deviceStatusBadgeClass, deviceStatusLabel } from "@/lib/status";
-import { DeviceClassBadge, PauseGlyph, PausedBadge } from "@/components/devices/device-load";
+import { DeviceClassBadge, PauseGlyph, PausedBadge, ProtectedBadge } from "@/components/devices/device-load";
 import { AddressProposalsPanel } from "@/components/devices/address-proposals";
 import { TLSFields, TLSPinMissingBadge } from "@/components/devices/device-connection";
 import { isFingerprint, normalizeFingerprint } from "@/lib/device-tls";
@@ -799,6 +799,7 @@ function DevicesPageInner() {
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                   <DeviceClassBadge device={device} onClick={() => setFilterParam("class", budgetClass(device))} />
                   <PausedBadge device={device} onClick={() => setFilterParam("polling", "paused")} />
+                  <ProtectedBadge device={device} />
                 </div>
               </TableCell>
               <TableCell className="text-sm">{device.uptime || "—"}</TableCell>
