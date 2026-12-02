@@ -256,6 +256,9 @@ func TestDeviceLiveLimits(t *testing.T) {
 		{"C3 viewer", "viewer", "r", f.s, true, "", devclass.C3, 1},
 		{"paused", "admin", "a2", f.s, false, poller.LiveRefusedPaused, devclass.C1, 15},
 		{"polling off", "admin", "r", &Server{db: f.db, portStats: f.fake}, false, poller.LiveRefusedPollersOff, devclass.C3, 1},
+		{"protected", "admin", "r", &Server{db: f.db, portStats: f.fake, cfg: f.s.cfg,
+			cadence: protectedCadence{CadenceSource: poller.NewCadence(f.db, nil), id: "r"}},
+			false, poller.LiveRefusedProtected, devclass.C3, 1},
 	}
 	for _, tt := range tests {
 		var resp liveLimitsResponse
@@ -280,4 +283,18 @@ func TestDeviceLiveLimits(t *testing.T) {
 	if code := liveGet(t, liveRouter(f.s, "viewer"), "/devices/nope/live-limits", nil); code != http.StatusNotFound {
 		t.Errorf("unknown device = %d, want 404", code)
 	}
+}
+
+// protectedCadence is a cadence whose protect mode backs off from one device
+// (the manager's, with the per-device scheduler on).
+type protectedCadence struct {
+	poller.CadenceSource
+	id string
+}
+
+func (c protectedCadence) Protect(dev queries.Device, _ time.Time) devclass.Protect {
+	if dev.ID == c.id {
+		return devclass.Protect{Level: devclass.ProtectShed, Reason: "test"}
+	}
+	return devclass.Protect{}
 }

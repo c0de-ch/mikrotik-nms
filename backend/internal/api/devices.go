@@ -70,6 +70,7 @@ func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 	}
 	for i := range devices {
 		attachRole(&devices[i], roles[devices[i].ID])
+		devices[i].Protect = poller.Schedule().ProtectView(devices[i].ID)
 	}
 	writeJSON(w, http.StatusOK, devices)
 }

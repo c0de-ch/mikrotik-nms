@@ -73,10 +73,13 @@ const (
 )
 
 // Reasons a pass runs for (device_audit_runs.reason); a diagnose pass an
-// alert started carries the alert's rule name.
+// alert started carries the alert's rule name, and one protect mode started
+// PassProtectMode — the name of the alert rule that reports an episode
+// (alerts.RuleNMSProtectMode), whose likely cause the pass becomes.
 const (
-	PassScheduled = "scheduled"
-	PassAdmin     = "admin"
+	PassScheduled   = "scheduled"
+	PassAdmin       = "admin"
+	PassProtectMode = "nms_protect_mode"
 )
 
 // Errors of an admin request.
@@ -922,9 +925,10 @@ func (a *Auditor) finish(p *pass, dev edgeproto.DeviceSpec, detail string, abort
 }
 
 // diagnoseTriggers returns, per device, the open alert that is owed a
-// diagnose pass now: an alert that asks for one (AuditSource.DiagnoseAlerts)
-// that no pass has answered yet — none that judged something started since
-// the alert opened — on a device whose hourly budget is free. One pass per
+// diagnose pass now: an alert that asks for one (AuditSource.DiagnoseAlerts),
+// or a protect-mode episode (DeviceSpec.Protect, from its start), that no
+// pass has answered yet — none that judged something started since the
+// alert opened — on a device whose hourly budget is free. One pass per
 // episode; an alert that opens within the hour of the last pass gets its own
 // once the hour is over, if it is still open then. Asked every
 // alertScanEvery; between scans the last answer stands.
@@ -956,6 +960,21 @@ func (a *Auditor) diagnoseTriggers(devices []edgeproto.DeviceSpec, now time.Time
 		}
 		if a.owed(al, now) {
 			out[al.DeviceID] = al
+		}
+	}
+	// A device protect mode backs off from is owed a pass too, once per
+	// episode (design 4.5: "the diagnose pass runs once on entry"): the
+	// episode is answered by a pass started since it began, as an alert is.
+	for _, d := range devices {
+		if !d.Protect.Protected() || d.Protect.Since.IsZero() {
+			continue
+		}
+		if _, taken := out[d.ID]; taken {
+			continue
+		}
+		episode := edgeproto.DiagnoseAlert{Rule: PassProtectMode, DeviceID: d.ID, FirstAt: d.Protect.Since}
+		if a.owed(episode, now) {
+			out[d.ID] = episode
 		}
 	}
 	a.mu.Lock()

@@ -157,7 +157,7 @@ func TestManagerWiresProtectMode(t *testing.T) {
 	cfg := pollingOffConfig()
 	cfg.Devsched, cfg.FlowListen = config.DevschedOn, nil
 	m := NewManager(db, routeros.NewPool(), ws.NewHub(), cfg)
-	t.Cleanup(func() { Schedule().protect.Store(nil) }) // the registry is process-wide
+	t.Cleanup(func() { Schedule().UseProtect(nil) }) // the registry is process-wide
 	dev, err := queries.GetDevice(db, "sw")
 	if err != nil {
 		t.Fatal(err)

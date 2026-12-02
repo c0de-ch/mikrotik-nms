@@ -13,6 +13,7 @@ import (
 	"github.com/mikrotik-nms/backend/internal/auth"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/devclass"
+	"github.com/mikrotik-nms/backend/internal/poller"
 )
 
 func pollingTestServer(t *testing.T) (*Server, *queries.Device) {
@@ -202,5 +203,37 @@ func TestGetDeviceCarriesPollingView(t *testing.T) {
 	s.handleListDevices(rec, httptest.NewRequest(http.MethodGet, "/api/v1/devices", nil))
 	if strings.Contains(rec.Body.String(), `"polling"`) {
 		t.Fatalf("list carries polling views: %s", rec.Body.String())
+	}
+}
+
+// While the per-device scheduler backs off from a device, the list says so
+// per row (the Polling column's badge) and the detail in polling.protect;
+// otherwise neither carries it.
+func TestDevicesShowProtectMode(t *testing.T) {
+	s, d := pollingTestServer(t)
+	list := func() string {
+		rec := httptest.NewRecorder()
+		s.handleListDevices(rec, httptest.NewRequest(http.MethodGet, "/api/v1/devices", nil))
+		return rec.Body.String()
+	}
+	if body := list(); strings.Contains(body, `"protect"`) {
+		t.Fatalf("protect without the scheduler: %s", body)
+	}
+	poller.Schedule().UseProtect(func(id string) devclass.Protect {
+		if id == d.ID {
+			return devclass.Protect{Level: devclass.ProtectShed, Since: time.Now(), Reason: "CPU at or above 70 %"}
+		}
+		return devclass.Protect{}
+	})
+	t.Cleanup(func() { poller.Schedule().UseProtect(nil) })
+	if body := list(); !strings.Contains(body, `"protect":{"level":"L1"`) || !strings.Contains(body, "CPU at or above 70 %") {
+		t.Fatalf("list at L1: %s", body)
+	}
+	var dev map[string]any
+	if rec := call(t, s.handleResumePolling, http.MethodPost, d.ID, ``, &dev); rec.Code != http.StatusOK {
+		t.Fatalf("resume: %d", rec.Code)
+	}
+	if pv, ok := dev["polling"].(map[string]any); !ok || pv["protect"] == nil {
+		t.Fatalf("the detail's polling view lacks protect: %v", dev["polling"])
 	}
 }

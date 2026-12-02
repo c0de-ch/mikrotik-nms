@@ -391,3 +391,53 @@ control on trunks, debug logging to a remote server, a scheduler that runs
 every few seconds, an NMS account that can change the device, device-mode
 defaults, …) raise no alert. They are listed on the device page and on the
 Network Health page under *Configuration hygiene*.
+
+## nms_protect_mode
+
+**Fires when** the NMS has backed off from a device to protect it — the
+per-device scheduler's *protect mode*, which exists only with
+`MIKROTIK_NMS_DEVSCHED=on`:
+
+- the device has been protected (L1 or L2) for **10 minutes** — warning;
+- the device reached **L2** — critical, at once.
+
+**What the levels mean.** The scheduler enters **L1** when the device
+struggles: three CPU samples in a row at or above 70 % (C1), 80 % (C2) or
+85 % (C3), its commands taking more than three times their usual time,
+two commands running past their deadline within 5 minutes, or free memory
+below 5 % (8 MiB on a weak device). At L1 the NMS reads the device four
+times less often (interface counters, bridge and FDB reads, neighbors,
+routes, wifi registrations, logs) and stops the reads that can wait (ARP,
+DHCP leases, the inventory read, the audit); live traffic views and device
+pings are refused. After 10 minutes at L1 with the CPU still at or above
+90 %, or commands still timing out, it goes to **L2**: nothing but the
+liveness check and a CPU sample every 2 minutes. The device's data does not
+age while it is protected — the map, the bridge state and the client
+presence show its last reads, not "gone".
+
+**Resolves** once a window of 10 measured minutes holds none at L1 or above.
+The scheduler leaves a level only after 10 minutes there, five calm CPU
+samples since it entered, commands back near their usual time and no
+timeout for 10 minutes; then the reads get their cadence back one group
+every 5 minutes. A restart of the NMS starts every device at L0.
+
+**Likely cause.** On entering L1 the NMS runs a diagnose pass (once per
+episode, at most once per device per hour), as for `cpu_high`; what it found
+is attached to the alert. The alert's facts also carry the evidence: the
+CPU average and peak over the window, and what the NMS itself sent the
+device (commands and wall time per minute).
+
+What to do:
+
+1. **Read the likely cause** and follow `cpu_high`'s steps: protect mode is
+   the NMS stepping aside for a device that is busy for its own reasons more
+   often than not.
+2. **Is it us?** The device page's *CPU & NMS load* shows the NMS's commands
+   per minute. Protect mode already cut them; a device that stays protected
+   with the NMS reading this little is loaded by something else.
+3. **Commands timing out** without a high CPU point at the network path or
+   the device's API service (a firewall rule rate-limiting the API port, a
+   congested management link) rather than the CPU.
+4. **To give the device a rest for longer,** pause its polling on the device
+   page — a pause is an admin's decision and lasts until it runs out; protect
+   mode ends by itself.

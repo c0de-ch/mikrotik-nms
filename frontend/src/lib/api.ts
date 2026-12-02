@@ -754,6 +754,9 @@ export interface Device {
   // How the pollers treat the device right now — GET /devices/{id} and the
   // polling-control responses only.
   polling?: DevicePolling;
+  // Set on GET /devices rows while the NMS backs off from the device
+  // (protect mode) or its reads get their cadence back after it.
+  protect?: DeviceProtect;
   // What the stored facts say the device does in the network, with the
   // reason (GET /devices and /devices/{id}), and whether flow export may be
   // set up on it (only routers; never a C1 device).
@@ -771,6 +774,20 @@ export interface DevicePolling {
   profile: PollProfile;
   paused_until: string | null;
   next_runs: Record<string, string>;
+  protect?: DeviceProtect;
+}
+
+// The per-device scheduler's protect mode (MIKROTIK_NMS_DEVSCHED=on): L1 =
+// reads stretched ×4 and the ones that can wait stopped; L2 = only liveness
+// and the CPU sample; L0 = back, its reads getting their cadence back group
+// by group (restored_groups of groups).
+export interface DeviceProtect {
+  level: "L0" | "L1" | "L2";
+  since?: string;
+  reason?: string;
+  restoring?: boolean;
+  restored_groups?: number;
+  groups?: number;
 }
 
 export type DeviceClass = "C0" | "C1" | "C2" | "C3";

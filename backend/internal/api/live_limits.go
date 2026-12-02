@@ -35,7 +35,11 @@ func (s *Server) handleDeviceLiveLimits(w http.ResponseWriter, r *http.Request) 
 	// The same interval source the stream's subscribe.error quotes.
 	interval := poller.PortStatsInterval(s.db)
 	pollingOn := s.pollersMode() == config.PollersLocal
-	limits, code := poller.LiveAccessFor(d, admin, pollingOn, time.Now(), interval)
+	now := time.Now()
+	limits, code := poller.LiveAccessFor(d, admin, pollingOn, now, interval)
+	if code == "" && poller.DeviceProtect(s.cadence, *d, now).Protected() {
+		code = poller.LiveRefusedProtected // the stream would be refused the same way
+	}
 	resp := liveLimitsResponse{DeviceID: d.ID, LiveLimits: limits, Allowed: code == "", Reason: code}
 	if code != "" {
 		resp.Message = poller.LiveRefusalMessage(code, limits)

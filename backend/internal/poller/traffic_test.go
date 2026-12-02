@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -593,5 +594,33 @@ func TestTrafficManagerKeepsGrantsWhenTheDeviceCannotBeRead(t *testing.T) {
 	tm.mu.Unlock()
 	if !running {
 		t.Error("the stream stopped on a failed device read")
+	}
+}
+
+// Protect mode refuses a live stream (design 4.5): a granted one is dropped
+// at the next vetting, with device_protected, and samples nothing more
+// meanwhile; a new one is refused.
+func TestTrafficManagerRefusesAProtectedDevice(t *testing.T) {
+	tm, hub, rec, ctx := liveManager(t)
+	var states protectStates
+	tm.UseProtect(states.of)
+	admin := ws.NewClientFor(hub, nil, ws.ClientInfo{Role: "admin"})
+	topic := TrafficTopic("sw", "ether1")
+	subscribe(t, hub, admin, topic)
+	tm.reconcile(ctx)
+	wantNotice(t, rec.take(), admin.ID(), ws.TypeSubscribeAck, topic)
+	waitUntil(t, func() bool { return rec.readCount("sw") == 1 })
+
+	states.set("sw", atL1)
+	tm.sampleOnce(ctx, "sw", &deviceStream{ifaces: []string{"ether1"}})
+	if n := rec.readCount("sw"); n != 1 {
+		t.Errorf("reads after protect mode = %d, want none beyond the first", n)
+	}
+	tm.reconcile(ctx)
+	if n := wantNotice(t, rec.take(), admin.ID(), ws.TypeSubscribeError, topic); n.status.Code != LiveRefusedProtected {
+		t.Fatalf("granted stream at L1: %+v, want refused with %s", n.status, LiveRefusedProtected)
+	}
+	if msg := LiveRefusalMessage(LiveRefusedProtected, LiveLimits{}); !strings.Contains(msg, "protect mode") {
+		t.Errorf("refusal message = %q", msg)
 	}
 }

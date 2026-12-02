@@ -45,9 +45,12 @@ const (
 	LiveRefusedUnknownIface  = "unknown_interface"
 	LiveRefusedAdminOnly     = "admin_only"
 	LiveRefusedPaused        = "polling_paused"
-	LiveRefusedIfaceLimit    = "iface_limit"
-	LiveRefusedLeaseLimit    = "lease_limit"
-	LiveRefusedPollersOff    = "pollers_off"
+	// LiveRefusedProtected: the per-device scheduler's protect mode has
+	// backed off from the device (L1 or L2): no live stream (design 4.5).
+	LiveRefusedProtected  = "device_protected"
+	LiveRefusedIfaceLimit = "iface_limit"
+	LiveRefusedLeaseLimit = "lease_limit"
+	LiveRefusedPollersOff = "pollers_off"
 )
 
 // TrafficTopic is the stream topic of one interface.
@@ -141,6 +144,8 @@ func LiveRefusalMessage(code string, l LiveLimits) string {
 		return "Another session is using this device's live view — " + snapshot
 	case LiveRefusedPaused:
 		return "NMS polling is paused for this device — live view is off"
+	case LiveRefusedProtected:
+		return "The NMS is backing off from this device (protect mode) — live view is off until it recovers"
 	case LiveRefusedPollersOff:
 		return "Device polling is off on this instance"
 	case LiveRefusedUnknownIface:
@@ -175,6 +180,9 @@ type livePolicy struct {
 	caps        devclass.LiveCaps
 	limits      LiveLimits
 	ifaces      map[string]bool
+	// protected: protect mode backs off from the device. Read fresh at every
+	// vetting, not cached with the rest.
+	protected bool
 }
 
 // liveLeases is what one device streams: the viewers holding a lease and the
@@ -203,6 +211,8 @@ func vetLive(p livePolicy, leases *liveLeases, viewer uint64, admin bool, iface 
 		return LiveRefusedAdminOnly
 	case p.device.PollingPaused(now):
 		return LiveRefusedPaused
+	case p.protected:
+		return LiveRefusedProtected
 	}
 	if !leases.ifaces[iface] && len(leases.ifaces) >= p.caps.MaxIfaces {
 		return LiveRefusedIfaceLimit
@@ -255,6 +265,8 @@ type TrafficManager struct {
 	sample func(dev queries.Device, ifaces []string) (map[string]routeros.TrafficData, error)
 	notify func(c *ws.Client, typ, topic string, data any) bool
 	now    func() time.Time
+	// protect is the per-device scheduler's protect state (nil: none).
+	protect func(deviceID string) devclass.Protect
 
 	policyMu sync.Mutex
 	policies map[string]livePolicy // only devices someone subscribes to
@@ -283,6 +295,21 @@ func NewTrafficManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub) *TrafficMan
 	tm.sample = tm.poolSample
 	tm.notify = hub.Notify
 	return tm
+}
+
+// UseProtect makes the streams follow protect mode as fn reports it (the
+// per-device scheduler's): a protected device is refused a stream, and one
+// it had stops. Call before Run.
+func (tm *TrafficManager) UseProtect(fn func(deviceID string) devclass.Protect) {
+	tm.protect = fn
+}
+
+// protectOf is deviceID's protect state (L0 without protect mode).
+func (tm *TrafficManager) protectOf(deviceID string) devclass.Protect {
+	if tm.protect == nil {
+		return devclass.Protect{}
+	}
+	return tm.protect(deviceID)
 }
 
 // Run vets subscriptions and keeps the streams in step with them until ctx
@@ -342,7 +369,9 @@ func (tm *TrafficManager) reconcile(ctx context.Context) {
 	}
 	policies := make(map[string]livePolicy, len(byDevice))
 	for dev := range byDevice {
-		policies[dev] = tm.policy(dev, now)
+		p := tm.policy(dev, now)
+		p.protected = tm.protectOf(dev).Protected()
+		policies[dev] = p
 	}
 	tm.prunePolicies(byDevice)
 
@@ -559,6 +588,9 @@ func (tm *TrafficManager) sampleOnce(ctx context.Context, deviceID string, st *d
 	p := tm.cachedPolicy(deviceID)
 	if len(ifaces) == 0 || !p.exists || p.device.Status != "online" || p.device.PollingPaused(tm.now()) {
 		return // nothing granted, or nothing to read from: no dial
+	}
+	if tm.protectOf(deviceID).Protected() {
+		return // protect mode: the vetting drops the stream within a second
 	}
 	if tm.db != nil && DevicePaused(tm.db, deviceID, tm.now()) {
 		return
