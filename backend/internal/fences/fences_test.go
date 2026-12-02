@@ -59,6 +59,7 @@ var rawNetworkCalls = map[string]map[string]bool{
 type sourceFile struct {
 	rel  string // slash-separated, relative to the module root
 	file *ast.File
+	fset *token.FileSet // positions of file
 }
 
 func moduleRoot(t *testing.T) string {
@@ -108,7 +109,7 @@ func sources(t *testing.T) []sourceFile {
 		if err != nil {
 			return err
 		}
-		out = append(out, sourceFile{rel: filepath.ToSlash(rel), file: f})
+		out = append(out, sourceFile{rel: filepath.ToSlash(rel), file: f, fset: fset})
 		return nil
 	})
 	if err != nil {

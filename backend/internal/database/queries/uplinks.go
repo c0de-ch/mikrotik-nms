@@ -37,20 +37,16 @@ func IsVPNIfaceType(t string) bool { return vpnIfaceTypes[strings.ToLower(t)] }
 // are owned by the fleet-wide attachment pass (ReplaceGatewayHosts) and are
 // left alone. A caller that has a transaction already uses
 // DeleteDeviceUplinks and InsertDeviceUplinks in it, as the apply half does.
-func ReplaceDeviceUplinks(db *sql.DB, deviceID string, ups []DeviceUplink) error {
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	if err := DeleteDeviceUplinks(tx, deviceID); err != nil {
-		return err
-	}
-	if err := InsertDeviceUplinks(tx, ups); err != nil {
-		return err
-	}
-	return tx.Commit()
+func ReplaceDeviceUplinks(db DBTX, deviceID string, ups []DeviceUplink) error {
+	return inOwnTx(db, func(tx DBTX) error {
+		if err := DeleteDeviceUplinks(tx, deviceID); err != nil {
+			return err
+		}
+		if err := InsertDeviceUplinks(tx, ups); err != nil {
+			return err
+		}
+		return nil
+	})
 }
 
 // DeleteDeviceUplinks removes the device's egress rows (default-route / vpn),
@@ -185,26 +181,22 @@ func ListDeviceUplinks(db *sql.DB, notOlderThan time.Duration) ([]DeviceUplink, 
 // ReplaceGatewayHosts swaps ALL kind='gateway-host' rows for the given set.
 // One row per gateway IP: which device+port physically learned the gateway's
 // MAC (from the bridge FDB) — the map anchors the gateway node there.
-func ReplaceGatewayHosts(db *sql.DB, rows []DeviceUplink) error {
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	if _, err := tx.Exec(`DELETE FROM device_uplinks WHERE kind = 'gateway-host'`); err != nil {
-		return err
-	}
-	for _, u := range rows {
-		if _, err := tx.Exec(
-			`INSERT OR REPLACE INTO device_uplinks (id, device_id, kind, interface, iface_type, gateway_ip, last_seen)
-			 VALUES (?, ?, 'gateway-host', ?, ?, ?, CURRENT_TIMESTAMP)`,
-			"gwhost:"+u.GatewayIP, u.DeviceID, u.Interface, u.IfaceType, u.GatewayIP,
-		); err != nil {
+func ReplaceGatewayHosts(db DBTX, rows []DeviceUplink) error {
+	return inOwnTx(db, func(tx DBTX) error {
+		if _, err := tx.Exec(`DELETE FROM device_uplinks WHERE kind = 'gateway-host'`); err != nil {
 			return err
 		}
-	}
-	return tx.Commit()
+		for _, u := range rows {
+			if _, err := tx.Exec(
+				`INSERT OR REPLACE INTO device_uplinks (id, device_id, kind, interface, iface_type, gateway_ip, last_seen)
+				 VALUES (?, ?, 'gateway-host', ?, ?, ?, CURRENT_TIMESTAMP)`,
+				"gwhost:"+u.GatewayIP, u.DeviceID, u.Interface, u.IfaceType, u.GatewayIP,
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // MACForIP returns the MAC the client cache last saw for an IP, or "".

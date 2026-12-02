@@ -316,13 +316,15 @@ func (m *Manager) proposeMove(mv AddressMove, identity string, now time.Time) {
 		return
 	}
 	msg := fmt.Sprintf("seen at %s (polled at %s) — approve the move on the Devices page", mv.NewAddr, mv.OldAddr)
-	_, _ = queries.InsertLoopEvent(m.db, &queries.LoopEvent{
+	if _, err := queries.InsertLoopEvent(m.db, &queries.LoopEvent{
 		DeviceID:   mv.DeviceID,
 		EventType:  "ip_address_proposed",
 		Severity:   "warn",
 		MACAddress: mv.MAC,
 		Message:    msg,
-	})
+	}); err != nil {
+		log.Printf("poller: record the address proposal of %s: %v", mv.DeviceID, err)
+	}
 	m.hub.Publish("network.health.event", map[string]any{
 		"device_id":  mv.DeviceID,
 		"event_type": "ip_address_proposed",
@@ -471,13 +473,15 @@ func VerifyAndCommitAddressMove(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, mv
 	pool.Forget(mv.DeviceID)
 
 	summary := fmt.Sprintf("%s → %s (verified board=%s)", mv.OldAddr, mv.NewAddr, res.Board)
-	_, _ = queries.InsertLoopEvent(db, &queries.LoopEvent{
+	if _, err := queries.InsertLoopEvent(db, &queries.LoopEvent{
 		DeviceID:   dev.ID,
 		EventType:  "ip_address_changed",
 		Severity:   "warn",
 		MACAddress: mv.MAC,
 		Message:    summary,
-	})
+	}); err != nil {
+		log.Printf("poller: record the address move of %s: %v", dev.ID, err)
+	}
 	hub.Publish("network.health.event", map[string]any{
 		"device_id":  dev.ID,
 		"event_type": "ip_address_changed",

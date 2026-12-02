@@ -48,56 +48,57 @@ type AddressProposal struct {
 // created reports that, so the caller announces a proposal once, not every
 // cycle. A new proposal supersedes the device's other pending ones: the
 // newest sighting is the only move worth approving.
-func UpsertAddressProposal(db *sql.DB, deviceID, oldAddr, newAddr, mac string, now time.Time) (created bool, err error) {
-	tx, err := db.Begin()
+func UpsertAddressProposal(db DBTX, deviceID, oldAddr, newAddr, mac string, now time.Time) (created bool, err error) {
+	err = inOwnTx(db, func(tx DBTX) error {
+		ts := now.Unix()
+		res, err := tx.Exec(
+			`UPDATE device_address_proposals
+			    SET last_seen = ?, old_address = ?, mac = ?
+			  WHERE device_id = ? AND new_address = ? AND status = 'pending'`,
+			ts, oldAddr, mac, deviceID, newAddr)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			return nil
+		}
+		// An admin's decision on this very move stands for a while: a dismissed
+		// move is not re-proposed for DismissedProposalQuiet, a failed one for
+		// FailedProposalQuiet — otherwise the next topology cycle would reopen it
+		// within a minute, forever.
+		var quiet int
+		if err := tx.QueryRow(
+			`SELECT COUNT(*) FROM device_address_proposals
+			  WHERE device_id = ? AND old_address = ? AND new_address = ?
+			    AND ((status = 'dismissed' AND decided_at >= ?) OR (status = 'failed' AND decided_at >= ?))`,
+			deviceID, oldAddr, newAddr,
+			now.Add(-DismissedProposalQuiet).Unix(), now.Add(-FailedProposalQuiet).Unix()).Scan(&quiet); err != nil {
+			return err
+		}
+		if quiet > 0 {
+			return nil // nothing was written
+		}
+		if _, err := tx.Exec(
+			`UPDATE device_address_proposals
+			    SET status = 'superseded', decided_at = ?, result = 'a newer sighting proposes ' || ?
+			  WHERE device_id = ? AND status = 'pending'`,
+			ts, newAddr, deviceID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO device_address_proposals
+			   (device_id, old_address, new_address, mac, first_seen, last_seen, status)
+			 VALUES (?, ?, ?, ?, ?, ?, 'pending')`,
+			deviceID, oldAddr, newAddr, mac, ts, ts); err != nil {
+			return err
+		}
+		created = true
+		return nil
+	})
 	if err != nil {
 		return false, err
 	}
-	defer func() { _ = tx.Rollback() }()
-
-	ts := now.Unix()
-	res, err := tx.Exec(
-		`UPDATE device_address_proposals
-		    SET last_seen = ?, old_address = ?, mac = ?
-		  WHERE device_id = ? AND new_address = ? AND status = 'pending'`,
-		ts, oldAddr, mac, deviceID, newAddr)
-	if err != nil {
-		return false, err
-	}
-	if n, _ := res.RowsAffected(); n > 0 {
-		return false, tx.Commit()
-	}
-	// An admin's decision on this very move stands for a while: a dismissed
-	// move is not re-proposed for DismissedProposalQuiet, a failed one for
-	// FailedProposalQuiet — otherwise the next topology cycle would reopen it
-	// within a minute, forever.
-	var quiet int
-	if err := tx.QueryRow(
-		`SELECT COUNT(*) FROM device_address_proposals
-		  WHERE device_id = ? AND old_address = ? AND new_address = ?
-		    AND ((status = 'dismissed' AND decided_at >= ?) OR (status = 'failed' AND decided_at >= ?))`,
-		deviceID, oldAddr, newAddr,
-		now.Add(-DismissedProposalQuiet).Unix(), now.Add(-FailedProposalQuiet).Unix()).Scan(&quiet); err != nil {
-		return false, err
-	}
-	if quiet > 0 {
-		return false, nil
-	}
-	if _, err := tx.Exec(
-		`UPDATE device_address_proposals
-		    SET status = 'superseded', decided_at = ?, result = 'a newer sighting proposes ' || ?
-		  WHERE device_id = ? AND status = 'pending'`,
-		ts, newAddr, deviceID); err != nil {
-		return false, err
-	}
-	if _, err := tx.Exec(
-		`INSERT INTO device_address_proposals
-		   (device_id, old_address, new_address, mac, first_seen, last_seen, status)
-		 VALUES (?, ?, ?, ?, ?, ?, 'pending')`,
-		deviceID, oldAddr, newAddr, mac, ts, ts); err != nil {
-		return false, err
-	}
-	return true, tx.Commit()
+	return created, nil
 }
 
 // SettleAddressProposals closes the pending proposals nobody needs to decide

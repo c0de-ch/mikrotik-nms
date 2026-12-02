@@ -174,7 +174,9 @@ func (e *Engine) Run(stop <-chan struct{}) {
 			if _, err := queries.DeleteResolvedAlertsBefore(e.db, now.Add(-ResolvedRetention)); err != nil {
 				log.Printf("alerts: prune: %v", err)
 			}
-			_ = queries.DeleteExpiredAlertSilences(e.db, now.Add(-ResolvedRetention))
+			if err := queries.DeleteExpiredAlertSilences(e.db, now.Add(-ResolvedRetention)); err != nil {
+				log.Printf("alerts: prune silences: %v", err)
+			}
 		}
 	}
 }

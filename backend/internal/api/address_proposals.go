@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"sync"
@@ -115,8 +116,10 @@ func (s *Server) handleApproveAddressProposal(w http.ResponseWriter, r *http.Req
 	}
 	now := time.Now()
 	if dev.Address != p.OldAddress {
-		_, _ = queries.DecideAddressProposal(s.db, p.ID, queries.ProposalSuperseded, decider(r),
-			"the device address changed", now)
+		if _, err := queries.DecideAddressProposal(s.db, p.ID, queries.ProposalSuperseded, decider(r),
+			"the device address changed", now); err != nil {
+			log.Printf("api: supersede address proposal %d: %v", p.ID, err)
+		}
 		writeError(w, http.StatusConflict, fmt.Sprintf("the device is now polled at %s — proposal superseded", dev.Address))
 		return
 	}
@@ -139,15 +142,21 @@ func (s *Server) handleApproveAddressProposal(w http.ResponseWriter, r *http.Req
 			return
 		}
 		if me.Category == poller.MoveStale {
-			_, _ = queries.DecideAddressProposal(s.db, p.ID, queries.ProposalSuperseded, decider(r), me.Reason, now)
+			if _, err := queries.DecideAddressProposal(s.db, p.ID, queries.ProposalSuperseded, decider(r), me.Reason, now); err != nil {
+				log.Printf("api: supersede address proposal %d: %v", p.ID, err)
+			}
 			writeError(w, http.StatusConflict, me.Reason)
 			return
 		}
-		_ = queries.RecordAddressProposalOutcome(s.db, p.ID, queries.ProposalFailed, decider(r), me.Reason, now)
+		if err := queries.RecordAddressProposalOutcome(s.db, p.ID, queries.ProposalFailed, decider(r), me.Reason, now); err != nil {
+			log.Printf("api: record the refused address move %d: %v", p.ID, err)
+		}
 		s.audit(r, "address_move_refused", p.DeviceID,
 			fmt.Sprintf("%s → %s: %s", p.OldAddress, p.NewAddress, me.Reason))
 	} else {
-		_ = queries.RecordAddressProposalOutcome(s.db, p.ID, queries.ProposalApproved, decider(r), summary, now)
+		if err := queries.RecordAddressProposalOutcome(s.db, p.ID, queries.ProposalApproved, decider(r), summary, now); err != nil {
+			log.Printf("api: record the approved address move %d: %v", p.ID, err)
+		}
 		s.audit(r, "address_move_approved", p.DeviceID, summary)
 	}
 	s.writeProposal(w, p.ID)

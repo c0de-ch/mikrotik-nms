@@ -57,6 +57,22 @@ func NewUpgradeExecutor(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, creds *rou
 // it upgraded, read on the session that verified the new version — so the
 // firmware page shows the result at once instead of "update available" until
 // the device's next info pass.
+// jobStatus stores a job's status; a failure is logged (the job goes on —
+// its progress also reaches the browsers over WS — but the page's next
+// refetch would show the old status).
+func (ue *UpgradeExecutor) jobStatus(jobID, status string) {
+	if err := queries.UpdateUpgradeJobStatus(ue.db, jobID, status); err != nil {
+		log.Printf("firmware: store the status %q of job %s: %v", status, jobID, err)
+	}
+}
+
+// deviceStatus stores one device's status in a job; a failure is logged.
+func (ue *UpgradeExecutor) deviceStatus(jobDeviceID, status, message string) {
+	if err := queries.UpdateUpgradeJobDeviceStatus(ue.db, jobDeviceID, status, message); err != nil {
+		log.Printf("firmware: store the status %q of job device %s: %v", status, jobDeviceID, err)
+	}
+}
+
 func (ue *UpgradeExecutor) RecordFirmwareWith(c *FirmwareChecker) {
 	ue.firmware = c
 }
@@ -66,12 +82,12 @@ func (ue *UpgradeExecutor) Execute(jobID string) {
 	defer ue.creds.Zero()
 	log.Printf("firmware: starting upgrade job %s", jobID)
 
-	_ = queries.UpdateUpgradeJobStatus(ue.db, jobID, "running")
+	ue.jobStatus(jobID, "running")
 
 	devices, err := queries.ListUpgradeJobDevices(ue.db, jobID)
 	if err != nil {
 		log.Printf("firmware: list job devices: %v", err)
-		_ = queries.UpdateUpgradeJobStatus(ue.db, jobID, "failed")
+		ue.jobStatus(jobID, "failed")
 		return
 	}
 
@@ -86,7 +102,7 @@ func (ue *UpgradeExecutor) Execute(jobID string) {
 		ue.upgradeDevice(jobID, jd, reboot)
 	}
 	// Partial success is still "completed"; each device row has its outcome.
-	_ = queries.UpdateUpgradeJobStatus(ue.db, jobID, "completed")
+	ue.jobStatus(jobID, "completed")
 
 	ue.hub.Publish(fmt.Sprintf("upgrade.progress.%s", jobID), map[string]interface{}{
 		"job_id": jobID,
@@ -104,7 +120,7 @@ func LoginRefusedMessage(identity string) string {
 
 func (ue *UpgradeExecutor) skipDevice(jobID string, jd queries.UpgradeJobDevice) {
 	msg := "skipped: " + LoginRefusedMessage(ue.refusedOn)
-	_ = queries.UpdateUpgradeJobDeviceStatus(ue.db, jd.ID, "failed", msg)
+	ue.deviceStatus(jd.ID, "failed", msg)
 	ue.hub.Publish(fmt.Sprintf("upgrade.progress.%s", jobID), map[string]interface{}{
 		"job_id": jobID, "device_id": jd.DeviceID, "status": "failed", "message": msg,
 	})
@@ -119,7 +135,7 @@ func (ue *UpgradeExecutor) dial(dev *queries.Device) (*ros.Client, error) {
 func (ue *UpgradeExecutor) upgradeDevice(jobID string, jd queries.UpgradeJobDevice, reboot bool) bool {
 	topic := fmt.Sprintf("upgrade.progress.%s", jobID)
 	publish := func(status, message string) {
-		_ = queries.UpdateUpgradeJobDeviceStatus(ue.db, jd.ID, status, message)
+		ue.deviceStatus(jd.ID, status, message)
 		ue.hub.Publish(topic, map[string]interface{}{
 			"job_id":    jobID,
 			"device_id": jd.DeviceID,
@@ -233,7 +249,9 @@ func (ue *UpgradeExecutor) upgradeDevice(jobID string, jd queries.UpgradeJobDevi
 		publish("failed", fmt.Sprintf("post-reboot check failed: %v", err))
 		return false
 	}
-	_ = queries.UpdateDeviceInfo(ue.db, dev.ID, res.Platform, res.Board, res.Version, "", res.Architecture)
+	if err := queries.UpdateDeviceInfo(ue.db, dev.ID, res.Platform, res.Board, res.Version, "", res.Architecture); err != nil {
+		log.Printf("firmware: store the details of %s after the upgrade: %v", dev.ID, err)
+	}
 	if ue.firmware != nil {
 		// Two read-only prints on the job's own session, as the channel and
 		// RouterBOARD actions do; whatever the device reports is recorded,

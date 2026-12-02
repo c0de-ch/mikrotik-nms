@@ -353,7 +353,7 @@ type hourAcc struct {
 // re-rolling an hour replaces its figures, except the RouterOS version, which
 // stays the one the hour was first rolled with. An hour without minute rows
 // gets no row (the NMS was not running).
-func RollupDeviceHours(db *sql.DB, from, to time.Time) error {
+func RollupDeviceHours(db DBTX, from, to time.Time) error {
 	from = from.UTC().Truncate(time.Hour)
 	to = to.UTC().Truncate(time.Hour)
 	if !to.After(from) {
@@ -422,35 +422,32 @@ func RollupDeviceHours(db *sql.DB, from, to time.Time) error {
 		return err
 	}
 
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	stmt, err := tx.Prepare(
-		`INSERT INTO device_hours (device_id, bucket, covered_s, cpu_avg, cpu_max, cpu_p95, mem_free_min, nms_cmds, nms_cost_ms, ros_version)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULLIF(?, ''))
-		 ON CONFLICT(device_id, bucket) DO UPDATE SET
-		    covered_s = excluded.covered_s, cpu_avg = excluded.cpu_avg, cpu_max = excluded.cpu_max,
-		    cpu_p95 = excluded.cpu_p95, mem_free_min = excluded.mem_free_min, nms_cmds = excluded.nms_cmds,
-		    ros_version = COALESCE(device_hours.ros_version, excluded.ros_version)`)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-	for _, k := range order {
-		a := accs[k]
-		var avg, cpuMax, p95 any
-		if a.cpuSamples > 0 {
-			avg = float64(a.cpuSum) / float64(a.cpuSamples)
-			cpuMax = a.cpuMax
-			p95 = Percentile95(a.minuteAvgs)
-		}
-		if _, err := stmt.Exec(k.device, k.hour, a.covered, avg, cpuMax, p95, a.memMin, a.cmds, versions[k.device]); err != nil {
+	return inOwnTx(db, func(tx DBTX) error {
+		stmt, err := tx.Prepare(
+			`INSERT INTO device_hours (device_id, bucket, covered_s, cpu_avg, cpu_max, cpu_p95, mem_free_min, nms_cmds, nms_cost_ms, ros_version)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULLIF(?, ''))
+			 ON CONFLICT(device_id, bucket) DO UPDATE SET
+			    covered_s = excluded.covered_s, cpu_avg = excluded.cpu_avg, cpu_max = excluded.cpu_max,
+			    cpu_p95 = excluded.cpu_p95, mem_free_min = excluded.mem_free_min, nms_cmds = excluded.nms_cmds,
+			    ros_version = COALESCE(device_hours.ros_version, excluded.ros_version)`)
+		if err != nil {
 			return err
 		}
-	}
-	return tx.Commit()
+		defer stmt.Close()
+		for _, k := range order {
+			a := accs[k]
+			var avg, cpuMax, p95 any
+			if a.cpuSamples > 0 {
+				avg = float64(a.cpuSum) / float64(a.cpuSamples)
+				cpuMax = a.cpuMax
+				p95 = Percentile95(a.minuteAvgs)
+			}
+			if _, err := stmt.Exec(k.device, k.hour, a.covered, avg, cpuMax, p95, a.memMin, a.cmds, versions[k.device]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // ListDeviceHours returns one device's rows with from <= bucket < to,

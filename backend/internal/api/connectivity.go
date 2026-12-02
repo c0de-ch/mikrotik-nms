@@ -410,7 +410,9 @@ func (s *Server) handleRunPingTarget(w http.ResponseWriter, r *http.Request) {
 	if t.Kind == "client" {
 		devID, addr, _, reason := queries.ResolveClientProbe(s.db, t)
 		if addr != "" && addr != t.Address {
-			_ = queries.UpdatePingTargetAddress(s.db, t.ID, addr)
+			if err := queries.UpdatePingTargetAddress(s.db, t.ID, addr); err != nil {
+				log.Printf("api: cache the address of watch %s: %v", t.ID, err)
+			}
 		}
 		if reason != "" {
 			writeError(w, http.StatusConflict, "cannot probe client: "+reason)

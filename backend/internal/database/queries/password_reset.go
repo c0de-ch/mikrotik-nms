@@ -22,30 +22,26 @@ type PasswordResetToken struct {
 // immediately voids every older link. On the astronomically unlikely token_hash
 // UNIQUE collision the caller is expected to regenerate; IssueResetToken itself
 // returns the raw error so the handler can retry with a fresh hash.
-func IssueResetToken(db *sql.DB, userID, tokenHash string, expiresAt time.Time) error {
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+func IssueResetToken(db DBTX, userID, tokenHash string, expiresAt time.Time) error {
+	return inOwnTx(db, func(tx DBTX) error {
+		if _, err := tx.Exec(
+			`UPDATE password_reset_tokens SET consumed_at=CURRENT_TIMESTAMP
+			 WHERE user_id=? AND consumed_at IS NULL`,
+			userID,
+		); err != nil {
+			return err
+		}
 
-	if _, err := tx.Exec(
-		`UPDATE password_reset_tokens SET consumed_at=CURRENT_TIMESTAMP
-		 WHERE user_id=? AND consumed_at IS NULL`,
-		userID,
-	); err != nil {
-		return err
-	}
+		if _, err := tx.Exec(
+			`INSERT INTO password_reset_tokens (user_id, token_hash, expires_at)
+			 VALUES (?, ?, ?)`,
+			userID, tokenHash, expiresAt,
+		); err != nil {
+			return err
+		}
 
-	if _, err := tx.Exec(
-		`INSERT INTO password_reset_tokens (user_id, token_hash, expires_at)
-		 VALUES (?, ?, ?)`,
-		userID, tokenHash, expiresAt,
-	); err != nil {
-		return err
-	}
-
-	return tx.Commit()
+		return nil
+	})
 }
 
 // IsUniqueViolation reports whether err is a SQLite UNIQUE-constraint failure,

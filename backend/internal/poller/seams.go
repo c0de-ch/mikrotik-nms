@@ -649,7 +649,9 @@ func (c *dbConfig) probeSpec(t queries.PingTarget, presence *Presence) edgeproto
 	}
 	if address != "" && address != t.Address {
 		// Cache the freshly-resolved IP for the UI.
-		_ = queries.UpdatePingTargetAddress(c.db, t.ID, address)
+		if err := queries.UpdatePingTargetAddress(c.db, t.ID, address); err != nil {
+			log.Printf("connectivity: cache the address of watch %s: %v", t.ID, err)
+		}
 	}
 	spec.Address, spec.Unresolved = address, reason
 	return spec
