@@ -1,6 +1,6 @@
 # DB state after the fleet's hour: table device_audit, 5 rows.
 #
-# Written by: Auditor.storeSnapshot → queries.InsertDeviceAudit
+# Written by: Auditor.finish → ingest.Sink.Emit → ingest.ApplyAuditPassFinished → queries.InsertDeviceAudit (when the hash differs from the newest stored, queries.LatestDeviceAudit)
 # The hour:   the call-plan fleet of 5 fake devices (callplan_harness_test.go), every scheduled loop,
 #             one simulated hour and a minute from 2026-01-05 12:00 UTC; the devices' counters, CPU,
 #             memory and uptime move with the clock (callplan_motion_test.go)

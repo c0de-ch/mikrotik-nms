@@ -14,10 +14,11 @@ bridge_status                5 rows  NetworkHealthPoller.readBridges (Tier 2a–
 bridge_vlans                13 rows  NetworkHealthPoller.readVLANs (Tier 3a) → ingest.Sink.Emit → ingest.ApplyBridgeVLANsSeen → queries.UpsertBridgeVLAN (stale rows: healthPrune.run, triggered by NetworkHealthPoller.maintain → queries.DeleteStaleBridgeVLANs)
 client_history              43 rows  ClientDiscoveryPoller.store → ingest.Sink.Emit → ingest.ApplyClientSeen → queries.InsertClientHistory
 client_signal_samples      122 rows  ConnectivityPoller.collectSignals → ingest.Sink.Emit → ingest.ApplyProbeSignal → queries.InsertClientSignalSample
-device_audit                 5 rows  Auditor.storeSnapshot → queries.InsertDeviceAudit
-device_audit_runs            5 rows  Auditor.begin → queries.InsertAuditRun
-                                     Auditor.finish → queries.FinishAuditRun
-device_findings              4 rows  Auditor.storeFindings → queries.UpsertAuditFinding (and DeleteAuditFindingsExcept, ReleaseAuditFindings for what a pass no longer sees)
+device_audit                 5 rows  Auditor.finish → ingest.Sink.Emit → ingest.ApplyAuditPassFinished → queries.InsertDeviceAudit (when the hash differs from the newest stored, queries.LatestDeviceAudit)
+device_audit_runs            5 rows  Auditor.begin → ingest.Sink.Emit → ingest.ApplyAuditPassStarted → queries.InsertAuditRun
+                                     Auditor.finish → ingest.Sink.Emit → ingest.ApplyAuditPassFinished → queries.FinishAuditPass
+                                     Auditor.begun → ingest.Sink.Emit → ingest.ApplyAuditPassesCutOff → queries.AbortRunningAuditRuns
+device_findings              4 rows  Auditor.finish → ingest.Sink.Emit → ingest.ApplyAuditPassFinished → queries.UpsertAuditFinding (and DeleteAuditFindingsExcept, ReleaseAuditFindings for what a pass no longer sees)
 device_hours                 5 rows  centraljobs.PortRollup.Roll → queries.RollupDeviceHours (triggered by PortStatsCollector.flush; rolls when the flush crosses an hour; centraljobs.PortRollup.CatchUp at the start)
 device_minutes             300 rows  PortStatsCollector.flush (rows from LoadRecorder.MinuteRows, the collector's DeviceMinuteRows) → ingest.Sink.Emit → ingest.ApplyDeviceMinutesSeen → queries.UpsertDeviceMinutes; fed by the collector's Tier 0 coverage, LivenessPoller.check → LoadRecorder.NoteLiveness, CPUSampler.sample / samplePost → LoadRecorder.AddSample / AddPostSample, and the routeros observer → LoadRecorder.Command / Session
 device_uplinks               5 rows  TopologyPoller.readUplinks (Tier 3e) → ingest.Sink.Emit → ingest.ApplyUplinksSeen → queries.DeleteDeviceUplinks, InsertDeviceUplinks (gateway-host rows: Manager.resolveGatewayHosts → queries.ReplaceGatewayHosts)
@@ -59,7 +60,7 @@ flow_1h_meta             the flow collector is not part of the hour
 flow_1m                  the flow collector is not part of the hour
 flow_1m_meta             the flow collector is not part of the hour
 flow_export_checks       the flow collector is not part of the hour
-flow_export_watches      the flow collector is not part of the hour (a watch starts when it accepts an exporter)
+flow_export_watches      the flow collector is not part of the hour (a watch starts when it accepts an exporter: FlowExportWatcher, the flow-export-watch job)
 flow_exporter_ifaces     the flow collector is not part of the hour
 flow_exporters           the flow collector is not part of the hour, and an exporter is added by an admin
 flow_points              the flow collector is not part of the hour

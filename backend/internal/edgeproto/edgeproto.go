@@ -42,7 +42,8 @@ func Kinds() []Kind {
 		KindProbePing, KindProbeSignal, KindTracerouteRun, KindDeviceInfoSeen, KindFirmwareSeen, KindLivenessChecked,
 		KindBridgesSeen, KindBridgeVLANsSeen, KindPortStatesSeen, KindLoopEvent, KindDeviceFindingSeen, KindNetworkHealthSummary,
 		KindWifiEvent, KindWifiClientSeen, KindWifiRegistrationsSeen,
-		KindInterfacesSeen, KindPortMinutesSeen, KindDeviceMinutesSeen}
+		KindInterfacesSeen, KindPortMinutesSeen, KindDeviceMinutesSeen,
+		KindAuditPassStarted, KindAuditPassFinished, KindAuditPassesCutOff}
 }
 
 // LiveKinds lists the kinds handed over through Sink.Live: they are never
@@ -65,9 +66,11 @@ type Observation struct {
 	// timestamp was the collect half's clock: the FDB dumps (KindPortHostsSeen,
 	// KindBridgePresenceSeen), a speed test's recorded_at (KindSpeedTestRun),
 	// a watched client's signal (KindProbeSignal: the time of the
-	// registration read) and the wifi registration read's presence mark
-	// (KindWifiRegistrationsSeen); a notice may carry it too (KindWifiEvent:
-	// the time of the tracker's tick).
+	// registration read), the wifi registration read's presence mark
+	// (KindWifiRegistrationsSeen) and the time the audit closes the passes a
+	// restart cut off (KindAuditPassesCutOff); a notice may carry it too
+	// (KindWifiEvent: the time of the tracker's tick). The audit's passes
+	// carry their own times in their bodies, as the auditor stamped them.
 	ObservedAt time.Time
 	// UID identifies the record so that applying it twice is harmless; ""
 	// until the edge's outbox stamps one.
@@ -185,6 +188,18 @@ type DeviceSpec struct {
 	// saw, 0 when none did. The info pass judges a new probe against them.
 	Class     devclass.Class
 	CPUMHzMax int
+	// BudgetClass is the class the device's reads are paced as: C1 on the
+	// light profile, else the probed class or the admin's gentler override
+	// (never C0 — an unprobed device is budgeted as C1). The hygiene audit
+	// spaces its reads by it.
+	BudgetClass devclass.Class
+	// Board and Architecture are what the info pass stored ("" before it
+	// read the device), and Username the login the NMS's sessions use: the
+	// hygiene audit judges with them (a board's switch chip, its own
+	// sessions among the device's).
+	Board        string
+	Architecture string
+	Username     string
 	// HasDetails: the info pass has stored the device's board and RouterOS
 	// version. A device without them is new to the NMS, and the liveness
 	// check that first reaches it starts its info pass at once.

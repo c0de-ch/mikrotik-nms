@@ -139,20 +139,23 @@ var dbTables = []dbTable{
 		times:   map[string]dbClock{"recorded_at": simClock},
 	},
 	{
-		name:    "device_audit",
-		writers: []string{"Auditor.storeSnapshot → queries.InsertDeviceAudit"},
-		times:   map[string]dbClock{"taken_at": simClock},
-		json:    []string{"snapshot", "findings"},
+		name: "device_audit",
+		writers: []string{"Auditor.finish → ingest.Sink.Emit → ingest.ApplyAuditPassFinished → queries.InsertDeviceAudit " +
+			"(when the hash differs from the newest stored, queries.LatestDeviceAudit)"},
+		times: map[string]dbClock{"taken_at": simClock},
+		json:  []string{"snapshot", "findings"},
 	},
 	{
-		name:    "device_audit_runs",
-		writers: []string{"Auditor.begin → queries.InsertAuditRun", "Auditor.finish → queries.FinishAuditRun"},
-		times:   map[string]dbClock{"started_at": simClock, "finished_at": simClock},
-		json:    []string{"runtime", "findings", "checks"},
+		name: "device_audit_runs",
+		writers: []string{"Auditor.begin → ingest.Sink.Emit → ingest.ApplyAuditPassStarted → queries.InsertAuditRun",
+			"Auditor.finish → ingest.Sink.Emit → ingest.ApplyAuditPassFinished → queries.FinishAuditPass",
+			"Auditor.begun → ingest.Sink.Emit → ingest.ApplyAuditPassesCutOff → queries.AbortRunningAuditRuns"},
+		times: map[string]dbClock{"started_at": simClock, "finished_at": simClock},
+		json:  []string{"runtime", "findings", "checks"},
 	},
 	{
 		name: "device_findings",
-		writers: []string{"Auditor.storeFindings → queries.UpsertAuditFinding " +
+		writers: []string{"Auditor.finish → ingest.Sink.Emit → ingest.ApplyAuditPassFinished → queries.UpsertAuditFinding " +
 			"(and DeleteAuditFindingsExcept, ReleaseAuditFindings for what a pass no longer sees)"},
 		times: map[string]dbClock{"first_seen": simClock, "last_seen": simClock},
 		json:  []string{"fix"},
@@ -297,7 +300,7 @@ var dbEmptyTables = map[string]string{
 	"flow_1m":                  "the flow collector is not part of the hour",
 	"flow_1m_meta":             "the flow collector is not part of the hour",
 	"flow_export_checks":       "the flow collector is not part of the hour",
-	"flow_export_watches":      "the flow collector is not part of the hour (a watch starts when it accepts an exporter)",
+	"flow_export_watches":      "the flow collector is not part of the hour (a watch starts when it accepts an exporter: FlowExportWatcher, the flow-export-watch job)",
 	"flow_exporter_ifaces":     "the flow collector is not part of the hour",
 	"flow_exporters":           "the flow collector is not part of the hour, and an exporter is added by an admin",
 	"flow_points":              "the flow collector is not part of the hour",

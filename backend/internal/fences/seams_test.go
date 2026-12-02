@@ -62,6 +62,8 @@ var seamWiring = map[string]string{
 // Seams) or a method of one. One poller is added with each conversion;
 // collectHalfCrossings says what none of them may do.
 var collectHalves = []string{
+	"internal/poller/audit.go",
+	"internal/poller/audit_facts.go",
 	"internal/poller/client_discovery.go",
 	"internal/poller/connectivity.go",
 	"internal/poller/connectivity_host.go",
@@ -92,6 +94,8 @@ var collectHalfFieldTypes = map[string]string{
 	"edgeproto.Sink":         "the seam it reports to",
 	"edgeproto.StateSource": "the seam its detectors resume from after a start (the network-health loop: the port " +
 		"monitor's last states, the bridges known to run STP, the stored interface types)",
+	"edgeproto.AuditSource": "the seam the hygiene audit asks central through: the stored facts a pass judges with " +
+		"(role, trunks, bridge ports, the last runtime), the passes on record and the alerts owed a diagnose pass",
 	"time.Duration":              "a period",
 	"time.Time":                  "a time it keeps",
 	"func() time.Time":           "its clock (a test seam)",
@@ -114,7 +118,7 @@ var collectHalfFieldTypes = map[string]string{
 	"sync.Mutex":        "guards a collect half's memory (the CPU sampler's per-device state, the connectivity loop's traceroute cooldowns)",
 	"map[string]time.Time": "times kept in memory, by key: when each target was last traced, which registration read " +
 		"each watched client's last signal sample came from",
-	"chan struct{}": "a semaphore: how many traceroutes may run at once",
+	"chan struct{}": "a semaphore: how many traceroutes may run at once; the auditor's wake-up when an admin asks",
 	"WifiReadings": "the wifi tracker's latest registration reads, held in its memory (Reading, its one method): it " +
 		"reads no database and sends no device anything",
 	"HostProber": "the NMS host's own ICMP prober (icmpprobe, fenced by its probe allow-list): it pings and traces " +
@@ -122,7 +126,8 @@ var collectHalfFieldTypes = map[string]string{
 	"map[string]*cpuDevice":  "the CPU sampler's per-device memory: its slots, quiet-window waits and reads in flight",
 	"[]edgeproto.DeviceSpec": "the devices as the ConfigSource last described them, kept for a pollerTick",
 	"*classGate":             "the class probe's pending class changes (the hysteresis), in memory",
-	"map[string]bool":        "which devices have a pass running (the info pass's one-at-a-time guard), in memory",
+	"map[string]bool": "which devices have a pass running (the info pass's one-at-a-time guard), which devices' audit " +
+		"schedule was set up (the auditor), in memory",
 	"LivenessRecorder": "what the liveness check tells the device-load recorder (LoadRecorder.NoteLiveness, its one " +
 		"method, in memory): it returns nothing and reads no database",
 	"Enricher": "the info pass as the liveness check starts it for a new device (InfoPoller.Enrich, its one method): " +
@@ -150,7 +155,7 @@ var collectHalfFieldTypes = map[string]string{
 		"bridge reader), in memory",
 	"map[string]string":               "the bridge read path last logged per device, in memory",
 	"map[string]map[string]time.Time": "the bridge-log and wireless-log fingerprints already handled per device, in memory",
-	"int":                             "a count (the events stored since the last summary)",
+	"int":                             "a count (the events stored since the last summary); the flow collector's listen port (the auditor)",
 	"floorFunc": "answers the network-health floor interval (the manager's floors cache over a setting): it returns " +
 		"a period, and hands out no database or session",
 	"pruneTrigger": "runs the central prune job (Scheduler.Trigger in the monolith) and returns nothing: the job " +
@@ -180,6 +185,21 @@ var collectHalfFieldTypes = map[string]string{
 	"DeviceMinuteRows": "turns the coverage of the flushed minutes into device-minutes (LoadRecorder.MinuteRows, its " +
 		"one method): it computes from the recorder's memory — the devices listed by the func the collector hands " +
 		"it —, returns the rows for the collector to emit and writes nothing",
+	// The hygiene auditor.
+	"cpuReadings": "a device's latest quiet-window CPU sample, from the device-load recorder's memory " +
+		"(LoadRecorder.CPUOf): no database, no device",
+	"ifaceSnapshots": "a device's interface snapshot with its ethernet read, from the port-stats collector's memory " +
+		"(DeviceIfaces): no database, no device",
+	"portRates":  "a device's port rates, from the port-stats collector's memory (DeviceRates): no database, no device",
+	"capsLookup": "a device's capability probe, from the capability cache's memory (CapabilityCache.Get): no probe is sent",
+	"selfAddresses": "the addresses the NMS's sessions to a device come from (LoginWatch.SelfAddresses: the setting " +
+		"through the ConfigSource, the outbound address through the dial policy): it returns addresses, no session",
+	"func(deviceID string) time.Duration": "a device's share of the start-up spread (devclass.Phase): pure (a test seam)",
+	"func() error": "the polling fence (routeros.PollingAllowed): it says whether devices may be contacted, and " +
+		"opens nothing",
+	"map[string]*pass":                   "the passes in progress, by device, in memory",
+	"map[string]edgeproto.LastAudit":     "each device's newest judged audit, as AuditSource answered at the start, in memory",
+	"map[string]edgeproto.DiagnoseAlert": "the alerts owed a diagnose pass, as AuditSource last answered, in memory",
 	"portRollup": "the hourly rollup's triggers (Scheduler.Begun / Trigger of the central port-rollup job in the " +
 		"monolith) and how far it got: the job is central's, the collect half only says when a flush crossed an hour",
 }
@@ -206,6 +226,9 @@ var collectHalfForbidden = map[string]string{
 	"resetPoolBackoff": "takes the pool: a collect half is given the backoffResetter it builds",
 	"storedState": "reads the stored interface states, bridges and interface types from the database: a collect " +
 		"half is given its edgeproto.StateSource",
+	"storedAudit": "reads the stored role, links, bridge ports, passes and open alerts from the database: a collect " +
+		"half is given its edgeproto.AuditSource",
+	"FlowExportWatcher": "the flow-export CPU watch writes flow_export_watches: it is central's (the flow-export-watch job)",
 	"healthPrune": "the network-health prune job deletes from the database: a collect half only triggers it, " +
 		"through the pruneTrigger it is given",
 	"applyNow":     "applies observations through ingest itself: a collect half reports to its Sink",
@@ -478,7 +501,8 @@ func seamField(expr ast.Expr, names map[string]string) bool {
 		}
 		switch names[pkg.Name] {
 		case modulePath + "internal/edgeproto":
-			return e.Sel.Name == "Sink" || e.Sel.Name == "ConfigSource" || e.Sel.Name == "StateSource"
+			return e.Sel.Name == "Sink" || e.Sel.Name == "ConfigSource" || e.Sel.Name == "StateSource" ||
+				e.Sel.Name == "AuditSource"
 		case modulePath + "internal/routeros":
 			return e.Sel.Name == "DeviceExec" || e.Sel.Name == "DedicatedExec" || e.Sel.Name == "DeviceConnect" ||
 				e.Sel.Name == "DeviceReach"

@@ -96,7 +96,7 @@ func TestAuditOverTheWireNeverStoresASecret(t *testing.T) {
 	h.add("sw", p)
 	pool := routeros.NewPool()
 	fake := h.onTheWire("sw", pool)
-	h.a.runner = func(id string) routeros.Runner { return poolRunner(pool, id) }
+	h.a.exec = routeros.PoolExec{Pool: pool}
 
 	h.run(15 * time.Minute)
 
@@ -194,7 +194,7 @@ func TestGoldenDevicesOverTheWireRaiseNoCriticalAlert(t *testing.T) {
 	h.add("ap", hygienetest.Load(t, "ap_clean"))
 	pool := routeros.NewPool()
 	swFake, apFake := h.onTheWire("sw", pool), h.onTheWire("ap", pool)
-	h.a.runner = func(id string) routeros.Runner { return poolRunner(pool, id) }
+	h.a.exec = routeros.PoolExec{Pool: pool}
 	engine := alerts.NewEngine(h.db, nil, alerts.DefaultRules(h.db)...)
 	auditAlerts := func() []queries.Alert {
 		t.Helper()
@@ -296,7 +296,7 @@ func TestCPUHighAlertGetsItsLikelyCauseFromTheDiagnosePass(t *testing.T) {
 	h.setCPU("sw", 100)
 	pool := routeros.NewPool()
 	fake := h.onTheWire("sw", pool)
-	h.a.runner = func(id string) routeros.Runner { return poolRunner(pool, id) }
+	h.a.exec = routeros.PoolExec{Pool: pool}
 
 	var minutes []queries.DeviceMinute
 	for i := 12; i >= 3; i-- { // the newest final minute is three minutes back

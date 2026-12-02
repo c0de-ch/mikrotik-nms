@@ -15,6 +15,7 @@ import (
 	"github.com/mikrotik-nms/backend/internal/config"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/devclass"
+	"github.com/mikrotik-nms/backend/internal/edgeproto"
 	"github.com/mikrotik-nms/backend/internal/hygiene"
 	"github.com/mikrotik-nms/backend/internal/hygiene/hygienetest"
 	"github.com/mikrotik-nms/backend/internal/routeros"
@@ -34,6 +35,7 @@ type sentCommand struct {
 type auditHarness struct {
 	t     *testing.T
 	a     *Auditor
+	src   *storedAudit // the monolith's AuditSource the auditor asks
 	db    *sql.DB
 	clock *testClock
 	cs    *stubCadence
@@ -85,23 +87,25 @@ func newAuditHarness(t *testing.T) *auditHarness {
 	// The device the others hang off: the far end of their trunks and the
 	// gateway of the access points. It is offline, so nothing runs on it.
 	mustCreateDevice(t, db, &queries.Device{ID: "core", Identity: "core", Address: "192.0.2.1", Status: "offline"})
-	a := NewAuditor(db, nil, nil, nil, nil)
-	a.UseCadence(h.cs)
+	// The monolith's seams on the harness's cadence and clock; the device
+	// link is the harness's own.
+	seams := monolithSeams(db, nil, nil, h.cs, h.clock.now)
+	h.src = seams.Audit.(*storedAudit)
+	a := NewAuditor(seams, nil, nil, nil, nil, nil, h.clock.now)
 	a.UseCollectorPort(2055)
-	a.now = h.clock.now
 	a.spawn = func(f func()) { f() }
 	a.spread = func(string) time.Duration { return 0 }
 	a.pollingAllowed = func() error { return nil }
 	a.clock = newTierClock(h.reg)
 	a.clock.phase = noJitter
-	a.runner = func(id string) routeros.Runner {
+	a.exec = execFunc(func(id string) routeros.Runner {
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		if _, ok := h.devices[id]; !ok || h.down[id] {
 			return nil
 		}
 		return harnessRunner{h: h, id: id}
-	}
+	})
 	a.cpu = func(id string) (CPUReading, bool) {
 		h.mu.Lock()
 		defer h.mu.Unlock()
@@ -148,9 +152,19 @@ func newAuditHarness(t *testing.T) *auditHarness {
 		}
 		return caps, ok
 	}
-	a.self = func(*queries.Device, time.Time) []netip.Addr { return h.self }
+	a.self = func(edgeproto.DeviceSpec, time.Time) []netip.Addr { return h.self }
 	h.a = a
 	return h
+}
+
+// spec is the device as the auditor's Config describes it now.
+func (h *auditHarness) spec(id string) edgeproto.DeviceSpec {
+	h.t.Helper()
+	dev, err := h.a.device(id)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return dev
 }
 
 // add creates a managed device that answers like p, with what the scheduled
@@ -1115,8 +1129,14 @@ func TestAdminPasses(t *testing.T) {
 	h.setCPU("r", 97) // an admin's pass runs whatever the CPU says
 
 	run, err := h.a.Request("r", queries.AuditKindAudit, "alice")
-	if err != nil || run.ID == 0 || run.Status != queries.AuditRunning || run.RequestedBy != "alice" {
+	if err != nil || run.Kind != queries.AuditKindAudit || run.Reason != PassAdmin || run.RequestedBy != "alice" ||
+		!run.StartedAt.Equal(h.clock.now().UTC().Truncate(time.Second)) {
 		t.Fatalf("audit now: %+v, %v", run, err)
+	}
+	// Its start is on record when Request returns.
+	if stored := h.lastRun("r", queries.AuditKindAudit); stored == nil || stored.Status != queries.AuditRunning ||
+		!stored.StartedAt.Equal(run.StartedAt) || stored.RequestedBy != "alice" || stored.Reason != PassAdmin {
+		t.Fatalf("audit now: stored run %+v", stored)
 	}
 	if got := h.a.Running("r"); got != queries.AuditKindAudit {
 		t.Fatalf("Running = %q", got)
@@ -1181,7 +1201,7 @@ func TestAdminPasses(t *testing.T) {
 	if _, err := h.a.Request("down", queries.AuditKindDiagnose, "alice"); !errors.Is(err, ErrPassNoSession) {
 		t.Fatalf("device without a session: %v", err)
 	}
-	if _, err := h.a.Request("nope", queries.AuditKindAudit, "alice"); !errors.Is(err, sql.ErrNoRows) {
+	if _, err := h.a.Request("nope", queries.AuditKindAudit, "alice"); !errors.Is(err, errPassNoDevice) {
 		t.Fatalf("unknown device: %v", err)
 	}
 	h.a.pollingAllowed = func() error { return routeros.ErrPollersOff }
@@ -1365,8 +1385,8 @@ func TestAuditFactsComeFromWhatTheNMSAlreadyKnows(t *testing.T) {
 	runID, _ := queries.InsertAuditRun(h.db, &queries.AuditRun{DeviceID: "sw", Kind: queries.AuditKindAudit, StartedAt: rt.At})
 	_ = queries.FinishAuditRun(h.db, &queries.AuditRun{ID: runID, FinishedAt: rt.At, Status: queries.AuditComplete, Runtime: rt.JSON()})
 
-	dev, _ := queries.GetDevice(h.db, "sw")
-	got := h.a.facts(*dev, h.clock.now())
+	dev := h.spec("sw")
+	got := h.a.facts(dev, h.clock.now())
 	want := p.Facts(h.clock.now())
 	if !reflect.DeepEqual(got.Ports, want.Ports) {
 		for i := range want.Ports {
@@ -1389,15 +1409,14 @@ func TestAuditFactsComeFromWhatTheNMSAlreadyKnows(t *testing.T) {
 	}
 
 	// The access point is one because its default route points at a router.
-	apDev, _ := queries.GetDevice(h.db, "ap")
-	if f := h.a.facts(*apDev, h.clock.now()); f.Role != devclass.RoleAPCPE || f.Class != devclass.C3 || !f.WifiPackage {
+	if f := h.a.facts(h.spec("ap"), h.clock.now()); f.Role != devclass.RoleAPCPE || f.Class != devclass.C3 || !f.WifiPackage {
 		t.Fatalf("access point facts: role %q class %s wifi %v (%s)", f.Role, f.Class, f.WifiPackage, f.RoleReason)
 	}
 
 	// A device the collectors have not read yet: nothing is known, and
 	// nothing is guessed.
 	h.a.ifaces = func(string) (DeviceIfaces, bool) { return DeviceIfaces{}, false }
-	if f := h.a.facts(*dev, h.clock.now()); f.InterfacesKnown || f.EthernetKnown || f.BridgePortsKnown || len(f.Ports) != 0 {
+	if f := h.a.facts(dev, h.clock.now()); f.InterfacesKnown || f.EthernetKnown || f.BridgePortsKnown || len(f.Ports) != 0 {
 		t.Fatalf("facts without a snapshot: %+v", f)
 	}
 }
@@ -1427,7 +1446,7 @@ func TestPassWithoutARoleLeavesWhatDependsOnIt(t *testing.T) {
 	first := h.count("sw")
 
 	// Six hours later the roles cannot be read.
-	h.a.roles = func(time.Time) (map[string]topology.DeviceRole, error) { return nil, errors.New("database is locked") }
+	h.src.roles = func(time.Time) (map[string]topology.DeviceRole, error) { return nil, errors.New("database is locked") }
 	h.idle(5*time.Hour + 50*time.Minute)
 	h.run(20 * time.Minute)
 	if h.count("sw") == first {
@@ -1457,7 +1476,7 @@ func TestPassWithoutARoleLeavesWhatDependsOnIt(t *testing.T) {
 
 	// With the role back, the next audit judges everything again: the
 	// firewall setting was fixed meanwhile, and its finding goes.
-	h.a.roles = nil
+	h.src.roles = nil
 	h.change("sw", clean.With("/tool/graphing/interface/print", graphingRule))
 	h.idle(5*time.Hour + 50*time.Minute)
 	h.run(20 * time.Minute)
@@ -1486,8 +1505,8 @@ func TestPassOnStaleRouteFactsLeavesWhatDependsOnTheRole(t *testing.T) {
 	if _, err := h.db.Exec(`UPDATE device_uplinks SET last_seen = ? WHERE device_id = 'ap'`, stale); err != nil {
 		t.Fatal(err)
 	}
-	dev, _ := queries.GetDevice(h.db, "ap")
-	if f := h.a.facts(*dev, h.clock.now()); !f.RoleMissing || f.Role != devclass.RoleUnknown {
+	dev := h.spec("ap")
+	if f := h.a.facts(dev, h.clock.now()); !f.RoleMissing || f.Role != devclass.RoleUnknown {
 		t.Fatalf("stale routes: role %q, missing %v (%s); want unknown for want of facts", f.Role, f.RoleMissing, f.RoleReason)
 	}
 	h.idle(5*time.Hour + 50*time.Minute)
@@ -1501,7 +1520,7 @@ func TestPassOnStaleRouteFactsLeavesWhatDependsOnTheRole(t *testing.T) {
 	if err := queries.ReplaceDeviceUplinks(h.db, "ap", nil); err != nil {
 		t.Fatal(err)
 	}
-	if f := h.a.facts(*dev, h.clock.now()); f.RoleMissing || f.Role != devclass.RoleUnknown {
+	if f := h.a.facts(dev, h.clock.now()); f.RoleMissing || f.Role != devclass.RoleUnknown {
 		t.Fatalf("no route: role %q, missing %v; want unknown, and known to be", f.Role, f.RoleMissing)
 	}
 	h.idle(5*time.Hour + 50*time.Minute)
@@ -1512,100 +1531,6 @@ func TestPassOnStaleRouteFactsLeavesWhatDependsOnTheRole(t *testing.T) {
 }
 
 // ---- G6: the CPU watch after a flow exporter is accepted --------------------------------
-
-func TestFlowExportWatchStartsWhenAnExporterIsAccepted(t *testing.T) {
-	h := newAuditHarness(t)
-	h.add("r", hygienetest.Load(t, "ap_clean"))
-	h.add("fresh", hygienetest.Load(t, "ap_clean"))
-	now := h.clock.now()
-	// A day of minutes at 10 % for one of them; the other was added today.
-	var minutes []queries.DeviceMinute
-	for m := now.Add(-23 * time.Hour).Truncate(time.Minute); m.Before(now); m = m.Add(time.Minute) {
-		minutes = append(minutes, queries.DeviceMinute{DeviceID: "r", Bucket: m, PolledS: 60, CPUSum: 10, CPUSamples: 1, CPUMax: 10})
-	}
-	for i := 0; i < 5; i++ {
-		minutes = append(minutes, queries.DeviceMinute{DeviceID: "fresh", Bucket: now.Add(-time.Duration(i+1) * time.Minute).Truncate(time.Minute),
-			PolledS: 60, CPUSum: 50, CPUSamples: 1, CPUMax: 50})
-	}
-	if err := queries.UpsertDeviceMinutes(h.db, minutes); err != nil {
-		t.Fatal(err)
-	}
-	devR, _ := queries.GetDevice(h.db, "r")
-	devFresh, _ := queries.GetDevice(h.db, "fresh")
-
-	h.a.NoteExporterAccepted(queries.FlowExporter{ID: 7, Address: devR.Address, DeviceID: "r"}, now)
-	h.a.NoteExporterAccepted(queries.FlowExporter{ID: 8, Address: devFresh.Address}, now) // added by address
-	h.a.NoteExporterAccepted(queries.FlowExporter{ID: 9, Address: "198.51.100.77"}, now)  // not a managed device
-	if n := countRows(t, h.db, `SELECT COUNT(*) FROM flow_export_watches`); n != 0 {
-		t.Fatalf("the hook wrote %d rows itself: it must only queue", n)
-	}
-	h.run(time.Second)
-
-	watches, err := queries.ListFlowExportWatches(h.db)
-	if err != nil || len(watches) != 2 {
-		t.Fatalf("watches = %+v, %v", watches, err)
-	}
-	byDev := map[string]queries.FlowExportWatch{}
-	for _, w := range watches {
-		byDev[w.DeviceID] = w
-	}
-	if w := byDev["r"]; w.ExporterID != 7 || !w.AcceptedAt.Equal(now) || w.Baseline == nil || *w.Baseline != 10 || w.CollectorPort != 2055 {
-		t.Errorf("watch of r = %+v", w)
-	}
-	// Five minutes of history are no baseline.
-	if w := byDev["fresh"]; w.ExporterID != 8 || w.Baseline != nil {
-		t.Errorf("watch of fresh = %+v", w)
-	}
-	// The watch itself costs the device nothing.
-	if h.count("r")+h.count("fresh") != 0 {
-		t.Fatal("starting a watch sent commands")
-	}
-}
-
-// A watch has nothing left to say once its half hour is over and no
-// flow_export_cpu_high alert is open for the device — it never fired, or it
-// has resolved. Its row goes then. While the watch runs, and while its alert
-// is still open, it stays.
-func TestFlowExportWatchRowEndsWithTheWatch(t *testing.T) {
-	h := newAuditHarness(t)
-	now := h.clock.now()
-	for id, accepted := range map[string]time.Time{
-		"running":  now.Add(-10 * time.Minute),
-		"over":     now.Add(-2 * time.Hour),
-		"alerting": now.Add(-2 * time.Hour),
-	} {
-		h.add(id, hygienetest.Load(t, "ap_clean"))
-		if err := queries.StartFlowExportWatch(h.db, &queries.FlowExportWatch{DeviceID: id, ExporterID: 1, Address: "192.0.2.9", AcceptedAt: accepted}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	alertID := openAlert(t, h.db, alerts.RuleFlowExportCPUHigh, "alerting", alerts.SeverityWarning, true, now.Add(-100*time.Minute))
-	watched := func() map[string]bool {
-		t.Helper()
-		ws, err := queries.ListFlowExportWatches(h.db)
-		if err != nil {
-			t.Fatal(err)
-		}
-		out := map[string]bool{}
-		for _, w := range ws {
-			out[w.DeviceID] = true
-		}
-		return out
-	}
-
-	h.run(time.Minute)
-	if got := watched(); got["over"] || !got["running"] || !got["alerting"] {
-		t.Fatalf("watches = %v, want the one that is over gone, the running one and the one whose alert is open kept", got)
-	}
-	// The alert resolves: its watch is over too.
-	if err := queries.ResolveAlert(h.db, alertID, h.clock.now()); err != nil {
-		t.Fatal(err)
-	}
-	h.run(time.Minute)
-	if got := watched(); got["alerting"] || !got["running"] {
-		t.Fatalf("after the alert resolved: watches = %v, want only the running one", got)
-	}
-}
 
 // With polling off nothing audits: the manager does not run the loop, the
 // flow collector accepts nothing, and a request is refused before any

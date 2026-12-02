@@ -18,6 +18,10 @@ const (
 	// JobNetworkHealthPrune drops the network-health rows devices stopped
 	// reporting; the network-health loop drives it (polling instances only).
 	JobNetworkHealthPrune = "network-health-prune"
+	// JobFlowExportWatch starts the CPU watch of a device whose flow
+	// exporter was accepted and ends the watches that are over (polling
+	// instances only: the accepts come from their flow collector).
+	JobFlowExportWatch = "flow-export-watch"
 )
 
 // ErrNotLeading is returned by Trigger while this process does not lead.

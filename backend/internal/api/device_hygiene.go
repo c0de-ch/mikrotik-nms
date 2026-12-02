@@ -10,6 +10,7 @@ import (
 	"github.com/mikrotik-nms/backend/internal/alerts"
 	"github.com/mikrotik-nms/backend/internal/auth"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
+	"github.com/mikrotik-nms/backend/internal/edgeproto"
 	"github.com/mikrotik-nms/backend/internal/hygiene"
 	"github.com/mikrotik-nms/backend/internal/poller"
 )
@@ -22,7 +23,7 @@ import (
 // passRunner is the part of *poller.Auditor the API uses; tests substitute a
 // fake. nil = this instance has no auditor (polling off, tests).
 type passRunner interface {
-	Request(deviceID, kind, user string) (*queries.AuditRun, error)
+	Request(deviceID, kind, user string) (edgeproto.AuditPassStarted, error)
 	Running(deviceID string) string
 	NextAllowed(deviceID, kind string, now time.Time) time.Time
 }
@@ -201,7 +202,7 @@ func (s *Server) requestPass(w http.ResponseWriter, r *http.Request, kind, actio
 	if u := auth.UserFromContext(r.Context()); u != nil {
 		who = u.Username
 	}
-	run, err := s.auditor.Request(id, kind, who)
+	started, err := s.auditor.Request(id, kind, who)
 	var budget *poller.PassBudgetError
 	var paused *poller.PassPausedError
 	switch {
@@ -221,5 +222,17 @@ func (s *Server) requestPass(w http.ResponseWriter, r *http.Request, kind, actio
 		return
 	}
 	s.audit(r, action, id, "")
-	writeJSON(w, http.StatusAccepted, toPassView(run))
+	writeJSON(w, http.StatusAccepted, toPassView(s.startedPass(id, started)))
+}
+
+// startedPass is the run of a pass that has just started: the start the
+// auditor reports, with the id of its row — the pass is on record when
+// Request returns, and it is the device's newest of its kind.
+func (s *Server) startedPass(deviceID string, started edgeproto.AuditPassStarted) *queries.AuditRun {
+	run := &queries.AuditRun{DeviceID: deviceID, Kind: started.Kind, Reason: started.Reason, AlertID: started.AlertID,
+		RequestedBy: started.RequestedBy, StartedAt: started.StartedAt.UTC().Truncate(time.Second), Status: queries.AuditRunning}
+	if last, err := queries.LatestAuditRun(s.db, deviceID, started.Kind); err == nil && last != nil && last.StartedAt.Equal(run.StartedAt) {
+		run.ID = last.ID
+	}
+	return run
 }

@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -12,26 +13,40 @@ import (
 	"github.com/mikrotik-nms/backend/internal/auth"
 	"github.com/mikrotik-nms/backend/internal/config"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
+	"github.com/mikrotik-nms/backend/internal/edgeproto"
 	"github.com/mikrotik-nms/backend/internal/poller"
 	"github.com/mikrotik-nms/backend/internal/routeros"
 )
 
 // fakePassRunner answers Request with a scripted error and records what was
-// asked.
+// asked. A pass it starts is on record when Request returns, as the
+// auditor's is (its start is emitted before Request returns).
 type fakePassRunner struct {
+	db      *sql.DB
 	err     error
 	running string
 	next    map[string]time.Time
 	asked   []string // "kind by user"
 }
 
-func (f *fakePassRunner) Request(deviceID, kind, user string) (*queries.AuditRun, error) {
+func (f *fakePassRunner) Request(deviceID, kind, user string) (edgeproto.AuditPassStarted, error) {
 	f.asked = append(f.asked, kind+" by "+user)
 	if f.err != nil {
-		return nil, f.err
+		return edgeproto.AuditPassStarted{}, f.err
 	}
-	return &queries.AuditRun{ID: 7, DeviceID: deviceID, Kind: kind, Reason: poller.PassAdmin, RequestedBy: user,
-		StartedAt: time.Now().UTC().Truncate(time.Second), Status: queries.AuditRunning}, nil
+	started := edgeproto.AuditPassStarted{Kind: kind, Reason: poller.PassAdmin, RequestedBy: user, StartedAt: time.Now()}
+	if f.db != nil {
+		// An older pass of the kind first: the id must be the new one's.
+		if _, err := queries.InsertAuditRun(f.db, &queries.AuditRun{DeviceID: deviceID, Kind: kind, Reason: poller.PassScheduled,
+			StartedAt: started.StartedAt.Add(-2 * time.Hour)}); err != nil {
+			return edgeproto.AuditPassStarted{}, err
+		}
+		if _, err := queries.InsertAuditRun(f.db, &queries.AuditRun{DeviceID: deviceID, Kind: kind, Reason: started.Reason,
+			RequestedBy: user, StartedAt: started.StartedAt}); err != nil {
+			return edgeproto.AuditPassStarted{}, err
+		}
+	}
+	return started, nil
 }
 func (f *fakePassRunner) Running(string) string { return f.running }
 func (f *fakePassRunner) NextAllowed(_, kind string, now time.Time) time.Time {
@@ -55,10 +70,11 @@ func hygieneCall(t *testing.T, h http.HandlerFunc, method, id, role string) *htt
 func TestAuditNowAndDiagnoseNow(t *testing.T) {
 	s, d := pollingTestServer(t)
 	s.cfg = &config.Config{Pollers: config.PollersLocal}
-	runner := &fakePassRunner{}
+	runner := &fakePassRunner{db: s.db}
 	s.auditor = runner
 
-	// Accepted: the run comes back, and the request is in the audit log.
+	// Accepted: the run comes back with the id of its row, and the request
+	// is in the audit log.
 	for kind, h := range map[string]http.HandlerFunc{queries.AuditKindAudit: s.handleAuditNow, queries.AuditKindDiagnose: s.handleDiagnoseNow} {
 		rec := hygieneCall(t, h, http.MethodPost, d.ID, "admin")
 		if rec.Code != http.StatusAccepted {
@@ -67,6 +83,10 @@ func TestAuditNowAndDiagnoseNow(t *testing.T) {
 		var run map[string]any
 		if err := json.Unmarshal(rec.Body.Bytes(), &run); err != nil || run["kind"] != kind || run["status"] != "running" || run["requested_by"] != "alice" {
 			t.Fatalf("%s now: body %s (%v)", kind, rec.Body.String(), err)
+		}
+		stored, err := queries.LatestAuditRun(s.db, d.ID, kind)
+		if err != nil || stored == nil || run["id"] != float64(stored.ID) || run["started_at"] != stored.StartedAt.UTC().Format(time.RFC3339) {
+			t.Fatalf("%s now: body %s; want the id and start of the stored run %+v (%v)", kind, rec.Body.String(), stored, err)
 		}
 	}
 	if len(runner.asked) != 2 {

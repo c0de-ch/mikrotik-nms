@@ -64,6 +64,10 @@ type Manager struct {
 	// passes an admin asks for. Built in NewManager because main hands it to
 	// the API; its loop only runs with polling on.
 	audit *Auditor
+	// flowWatch turns the flow collector's "exporter accepted" into the CPU
+	// watch of its device (G6); the central job flow-export-watch runs it,
+	// on an instance that polls.
+	flowWatch *FlowExportWatcher
 	// hostProbe is the NMS host's ICMP prober, which the plain internet
 	// targets and the client watches ping from (the connectivity loop, the
 	// API's run-nows). Built in NewManager because main hands it to the API;
@@ -178,6 +182,8 @@ func NewManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cfg *config.Config
 	m.portStats.UseDeviceMinutes(m.load)
 	// The jobs that need no device: built here so the harness and the tests
 	// step the very scheduler Start runs.
+	m.flowWatch = NewFlowExportWatcher(db, flow.ListenPort(flowCfg.Listen))
+	m.flows.UseAcceptHook(m.flowWatch.NoteExporterAccepted)
 	m.wireCentralJobs()
 	// The CPU samples, built on the seams: they go into the recorder above,
 	// the post-poll one follows the collector's counter reads, and a panic in
@@ -188,14 +194,13 @@ func NewManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cfg *config.Config
 	// enriched by the info pass at once.
 	m.liveness = NewLivenessPoller(m.seams, cfg.HealthInterval, m.load, m.info, resetPoolBackoff(pool),
 		closePooledSession(pool), m.clock)
-	// The hygiene audit and the diagnose pass: they read the device's CPU
-	// samples, interface snapshot and capabilities from the collectors
-	// above, and take the flow collector's "exporter accepted" as the start
-	// of a CPU watch (G6).
-	m.audit = NewAuditor(db, pool, m.load, m.portStats, m.caps)
-	m.audit.UseCadence(m.cadence)
+	// The hygiene audit and the diagnose pass, built on the seams: they read
+	// the device's CPU samples, interface snapshot and capabilities from the
+	// collectors above, and tell the NMS's own sessions by the address this
+	// host reaches each device from.
+	m.audit = NewAuditor(m.seams, m.load.CPUOf, m.portStats.DeviceIfaces, m.portStats.DeviceRates, m.caps,
+		NewLoginWatch(m.seams.Config, routeros.OutboundAddress), m.clock)
 	m.audit.UseCollectorPort(flow.ListenPort(flowCfg.Listen))
-	m.flows.UseAcceptHook(m.audit.NoteExporterAccepted)
 	m.hostProbe = newHostProber()
 	return m
 }
