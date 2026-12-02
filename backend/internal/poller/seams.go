@@ -21,7 +21,9 @@ import (
 // 3.5, the M1 series converts one poller at a time): where it learns what to
 // read (Config), how it reaches a device (Exec, or Dedicated for a read too
 // long for the shared session), what its detectors resume from after a
-// start (State), and where what it saw goes (Sink). Its collect half holds
+// start (State), what only central can tell it of a device (Audit: the
+// hygiene audit's stored facts, passes on record and diagnose alerts), and
+// where what it saw goes (Sink). Its collect half holds
 // neither the database nor the pool (internal/fences, which list what it may
 // hold). The manager builds the monolith's seams once.
 type Seams struct {
@@ -31,6 +33,7 @@ type Seams struct {
 	Reach     routeros.DeviceReach
 	Dedicated routeros.DedicatedExec
 	State     edgeproto.StateSource
+	Audit     edgeproto.AuditSource
 	Sink      edgeproto.Sink
 }
 
@@ -40,7 +43,9 @@ type Seams struct {
 // pooled sessions for Exec, and for Connect, dialled with the stored login
 // when the pool has none; a one-shot dial with the stored login for
 // Dedicated; a TCP connect to the stored address and API port for Reach; the
-// stored interface states, bridges and interface types for State; ingest,
+// stored interface states, bridges and interface types for State; the stored
+// role, links, bridge ports, passes and open alerts for Audit (storedAudit,
+// judged by cadence's staleness rules); ingest,
 // applying every Emit in one transaction and then
 // publishing on hub what the writes give browsers to know (nil: nothing is
 // published), for Sink. now is the loops' clock the cadence and the pause are
@@ -57,6 +62,7 @@ func monolithSeams(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cadence Cadence
 		Reach:     storedAddressReach{db: db},
 		Dedicated: storedLoginDial{db: db},
 		State:     storedState{db: db},
+		Audit:     &storedAudit{db: db, cadence: cadence},
 		Sink:      ingest.NewSink(db, publisher),
 	}
 }
@@ -96,6 +102,11 @@ func deviceSpec(dev queries.Device, cadence CadenceSource, now time.Time) edgepr
 		Status:  dev.Status,
 		Paused:  cadence.Paused(dev, now),
 		Class:   devclass.Class(dev.DeviceClass),
+		// The budget class as the live view and the audit pace by it.
+		BudgetClass:  liveClassOf(&dev),
+		Board:        dev.Board,
+		Architecture: dev.Architecture,
+		Username:     dev.Username,
 		// HasDetails as the liveness check judged it: board and version.
 		HasDetails: dev.Board != "" && dev.ROSVersion != "",
 		Cadence:    make(map[devclass.Tier]time.Duration),

@@ -21,7 +21,7 @@ const (
 // wireCentralJobs builds the scheduler of the jobs that need no device or UDP
 // I/O (internal/centraljobs) and registers them: the hourly port and
 // device-hour rollup, retention, the topology pass and — on an instance that
-// polls — the network-health prune. Start runs it on every instance. With
+// polls — the network-health prune and the flow-export CPU watch. Start runs it on every instance. With
 // polling on, the loops whose reads a job follows drive it — the port-stats
 // flush the rollup, the topology loop the topology pass — so
 // each runs exactly where it ran before it moved, and the counters loop
@@ -73,6 +73,14 @@ func (m *Manager) wireCentralJobs() {
 			Name:   centraljobs.JobNetworkHealthPrune,
 			Run:    m.healthPrune.run,
 			Driven: true,
+		})
+		// The CPU watch of an accepted flow exporter (G6): the accepts come
+		// from this instance's flow collector, which binds only here.
+		m.jobs.Add(centraljobs.Job{
+			Name:  centraljobs.JobFlowExportWatch,
+			Run:   m.flowWatch.run,
+			First: flowWatchFirst,
+			Every: func(time.Time) time.Duration { return flowWatchEvery },
 		})
 	}
 

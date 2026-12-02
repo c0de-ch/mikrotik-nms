@@ -14,6 +14,7 @@ import (
 	"github.com/mikrotik-nms/backend/internal/config"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/devclass"
+	"github.com/mikrotik-nms/backend/internal/edgeproto"
 	"github.com/mikrotik-nms/backend/internal/hygiene/hygienetest"
 	"github.com/mikrotik-nms/backend/internal/routeros"
 	"github.com/mikrotik-nms/backend/internal/routeros/routerostest"
@@ -351,7 +352,7 @@ func (h *callPlan) wire() {
 	m.audit.now, m.audit.clock.phase, m.audit.spawn = now, noJitter, inline
 	// The address the NMS's sessions come from, as the personalities' session
 	// tables list it (a routing-table lookup of the test host otherwise).
-	m.audit.self = func(*queries.Device, time.Time) []netip.Addr {
+	m.audit.self = func(edgeproto.DeviceSpec, time.Time) []netip.Addr {
 		return []netip.Addr{netip.MustParseAddr(hygienetest.NMSAddress)}
 	}
 	// The host's ICMP prober: a fake that answers on the simulated clock —

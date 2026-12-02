@@ -37,7 +37,7 @@ type DeviceAudit struct {
 }
 
 // InsertDeviceAudit stores a snapshot.
-func InsertDeviceAudit(db *sql.DB, a *DeviceAudit) error {
+func InsertDeviceAudit(db DBTX, a *DeviceAudit) error {
 	findings := a.Findings
 	if findings == "" {
 		findings = "[]"
@@ -48,7 +48,7 @@ func InsertDeviceAudit(db *sql.DB, a *DeviceAudit) error {
 }
 
 // LatestDeviceAudit returns a device's newest snapshot, nil when it has none.
-func LatestDeviceAudit(db *sql.DB, deviceID string) (*DeviceAudit, error) {
+func LatestDeviceAudit(db DBTX, deviceID string) (*DeviceAudit, error) {
 	var a DeviceAudit
 	var taken int64
 	err := db.QueryRow(`SELECT id, device_id, taken_at, hash, ros_version, snapshot, findings
@@ -128,7 +128,7 @@ func oneAuditRun(db *sql.DB, query string, args ...any) (*AuditRun, error) {
 }
 
 // InsertAuditRun records the start of a pass and returns its id.
-func InsertAuditRun(db *sql.DB, r *AuditRun) (int64, error) {
+func InsertAuditRun(db DBTX, r *AuditRun) (int64, error) {
 	res, err := db.Exec(`INSERT INTO device_audit_runs (device_id, kind, reason, alert_id, requested_by, started_at, status)
 		VALUES (?, ?, ?, ?, ?, ?, ?)`, r.DeviceID, r.Kind, r.Reason, r.AlertID, r.RequestedBy, r.StartedAt.Unix(), AuditRunning)
 	if err != nil {
@@ -149,6 +149,28 @@ func FinishAuditRun(db *sql.DB, r *AuditRun) error {
 	_, err := db.Exec(`UPDATE device_audit_runs SET finished_at = ?, status = ?, reads = ?, failed_reads = ?, hash = ?,
 		detail = ?, runtime = ?, findings = ?, checks = ? WHERE id = ?`,
 		r.FinishedAt.Unix(), r.Status, r.Reads, r.FailedReads, r.Hash, r.Detail, r.Runtime, findings, checks, r.ID)
+	return err
+}
+
+// FinishAuditPass records how a pass ended, by the pass: the running row of
+// r.DeviceID's pass of r.Kind that started at r.StartedAt (to the second) —
+// one pass runs on a device at a time, and two of a kind start an hour apart
+// at least. The columns and values are FinishAuditRun's. A pass whose row is
+// gone (its device was deleted) or no longer running (a restart closed it)
+// changes nothing.
+func FinishAuditPass(db DBTX, r *AuditRun) error {
+	findings, checks := r.Findings, r.Checks
+	if findings == "" {
+		findings = "[]"
+	}
+	if checks == "" {
+		checks = "[]"
+	}
+	_, err := db.Exec(`UPDATE device_audit_runs SET finished_at = ?, status = ?, reads = ?, failed_reads = ?, hash = ?,
+		detail = ?, runtime = ?, findings = ?, checks = ?
+		WHERE device_id = ? AND kind = ? AND started_at = ? AND status = ?`,
+		r.FinishedAt.Unix(), r.Status, r.Reads, r.FailedReads, r.Hash, r.Detail, r.Runtime, findings, checks,
+		r.DeviceID, r.Kind, r.StartedAt.Unix(), AuditRunning)
 	return err
 }
 
@@ -247,7 +269,7 @@ func LatestAuditRuntime(db *sql.DB, deviceID string) (runtime string, at time.Ti
 
 // AbortRunningAuditRuns closes every pass still marked running — after a
 // restart nothing is running — and reports how many there were.
-func AbortRunningAuditRuns(db *sql.DB, now time.Time, detail string) (int64, error) {
+func AbortRunningAuditRuns(db DBTX, now time.Time, detail string) (int64, error) {
 	res, err := db.Exec(`UPDATE device_audit_runs SET status = ?, finished_at = ?, detail = ? WHERE status = ?`,
 		AuditAborted, now.Unix(), detail, AuditRunning)
 	if err != nil {

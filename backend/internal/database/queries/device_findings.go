@@ -93,7 +93,7 @@ func UpsertDeviceFinding(db DBTX, f *DeviceFinding) error {
 // with its title, explanation and fix: a new (device, kind, detail) inserts a
 // row, a repeat bumps count and last_seen and takes the latest severity and
 // text.
-func UpsertAuditFinding(db *sql.DB, f *DeviceFinding, now time.Time) error {
+func UpsertAuditFinding(db DBTX, f *DeviceFinding, now time.Time) error {
 	fix := ""
 	if len(f.Fix) > 0 {
 		b, err := json.Marshal(f.Fix)
@@ -122,8 +122,9 @@ func UpsertAuditFinding(db *sql.DB, f *DeviceFinding, now time.Time) error {
 // DeleteAuditFindingsExcept removes a device's audit findings of the given
 // kinds that are not among keep: a pass evaluated those kinds and no longer
 // found them. Findings of other kinds, of other sources and of other
-// devices are never touched.
-func DeleteAuditFindingsExcept(db *sql.DB, deviceID string, kinds []string, keep []FindingKey) (int64, error) {
+// devices are never touched. Given a *sql.DB it removes them in one
+// transaction of its own.
+func DeleteAuditFindingsExcept(db DBTX, deviceID string, kinds []string, keep []FindingKey) (int64, error) {
 	if len(kinds) == 0 {
 		return 0, nil
 	}
@@ -137,34 +138,40 @@ func DeleteAuditFindingsExcept(db *sql.DB, deviceID string, kinds []string, keep
 	for _, k := range kinds {
 		args = append(args, k)
 	}
-	rows, err := db.Query(q, args...)
-	if err != nil {
-		return 0, err
-	}
-	var gone []int64
-	for rows.Next() {
-		var id int64
-		var key FindingKey
-		if err := rows.Scan(&id, &key.Kind, &key.Detail); err != nil {
-			rows.Close()
-			return 0, err
-		}
-		if !kept[key] {
-			gone = append(gone, id)
-		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return 0, err
-	}
 	var n int64
-	for _, id := range gone {
-		res, err := db.Exec(`DELETE FROM device_findings WHERE id = ?`, id)
+	err := inOwnTx(db, func(tx DBTX) error {
+		rows, err := tx.Query(q, args...)
 		if err != nil {
-			return n, err
+			return err
 		}
-		affected, _ := res.RowsAffected()
-		n += affected
+		var gone []int64
+		for rows.Next() {
+			var id int64
+			var key FindingKey
+			if err := rows.Scan(&id, &key.Kind, &key.Detail); err != nil {
+				rows.Close()
+				return err
+			}
+			if !kept[key] {
+				gone = append(gone, id)
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, id := range gone {
+			res, err := tx.Exec(`DELETE FROM device_findings WHERE id = ?`, id)
+			if err != nil {
+				return err
+			}
+			affected, _ := res.RowsAffected()
+			n += affected
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err // rolled back whole when it had a transaction of its own
 	}
 	return n, nil
 }
@@ -175,7 +182,7 @@ func DeleteAuditFindingsExcept(db *sql.DB, deviceID string, kinds []string, keep
 // watcher may be seeing the same thing — and from then on count by their
 // last_seen, like any row the audit never held. It reports how many rows
 // were let go.
-func ReleaseAuditFindings(db *sql.DB, deviceID, kind string, keep []string) (int64, error) {
+func ReleaseAuditFindings(db DBTX, deviceID, kind string, keep []string) (int64, error) {
 	q := `UPDATE device_findings SET source = NULL WHERE device_id = ? AND kind = ? AND source = ?`
 	args := []any{deviceID, kind, FindingSourceAudit}
 	if len(keep) > 0 {

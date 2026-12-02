@@ -8,8 +8,9 @@
 // (the FDB dumps: ApplyPortHostsSeen, ApplyBridgePresenceSeen; a speed test's
 // recorded_at: ApplySpeedTestRun; a watched client's signal, stamped with its
 // registration read: ApplyProbeSignal; the wifi registration read's presence
-// mark: ApplyWifiRegistrationsSeen) — a ping sample and a traceroute keep
-// the time of their insert. What a poller
+// mark: ApplyWifiRegistrationsSeen; the time the audit closes the passes a
+// restart cut off: ApplyAuditPassesCutOff) — a ping sample and a traceroute
+// keep the time of their insert. What a poller
 // read from the database before writing is read here after the write begins:
 // the interfaces table that stands in for a missing interface list
 // (ApplyUplinksSeen), the device's memory_total that its memory in use is
@@ -71,6 +72,9 @@ var applyFuncs = map[edgeproto.Kind]applyFunc{
 	edgeproto.KindInterfacesSeen:        silent(ApplyInterfacesSeen),
 	edgeproto.KindPortMinutesSeen:       silent(ApplyPortMinutesSeen),
 	edgeproto.KindDeviceMinutesSeen:     silent(ApplyDeviceMinutesSeen),
+	edgeproto.KindAuditPassStarted:      silent(ApplyAuditPassStarted),
+	edgeproto.KindAuditPassFinished:     silent(ApplyAuditPassFinished),
+	edgeproto.KindAuditPassesCutOff:     silent(ApplyAuditPassesCutOff),
 }
 
 // silent is an apply function whose writes tell the browsers nothing.
