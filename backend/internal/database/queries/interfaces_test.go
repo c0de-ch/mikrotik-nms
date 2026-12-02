@@ -45,7 +45,7 @@ func TestSyncInterfacesUpsertsAndPrunesInOneCall(t *testing.T) {
 		}
 	}
 
-	if n, err := SyncInterfaces(db, "1", nil, nil); err != nil || n != 0 {
+	if n, err := SyncInterfaces(db, "1", nil, nil, Stamp{}); err != nil || n != 0 {
 		t.Fatalf("nothing to do: n=%d err=%v", n, err)
 	}
 
@@ -53,7 +53,8 @@ func TestSyncInterfacesUpsertsAndPrunesInOneCall(t *testing.T) {
 	n, err := SyncInterfaces(db, "1", []Interface{
 		{ID: "1:ether1", DeviceID: "ignored", Name: "ether1", Type: "ether", MACAddress: "02:00:00:00:00:01", MTU: &mtu, Running: true, Comment: "uplink"},
 		{ID: "1:ether2", Name: "ether2", Type: "ether", Disabled: true},
-	}, []string{"ether1", "ether2"})
+	}, []string{"ether1", "ether2"}, Stamp{})
+
 	if err != nil || n != 1 {
 		t.Fatalf("sync: pruned=%d err=%v, want wifi18 pruned", n, err)
 	}
@@ -74,7 +75,7 @@ func TestSyncInterfacesUpsertsAndPrunesInOneCall(t *testing.T) {
 	}
 
 	// Upserts without a keep list never prune (the empty-reply guard).
-	if n, err := SyncInterfaces(db, "1", []Interface{{ID: "1:ether1", Name: "ether1"}}, nil); err != nil || n != 0 {
+	if n, err := SyncInterfaces(db, "1", []Interface{{ID: "1:ether1", Name: "ether1"}}, nil, Stamp{}); err != nil || n != 0 {
 		t.Fatalf("upsert-only: n=%d err=%v", n, err)
 	}
 	if left, _ := ListInterfacesByDevice(db, "1"); len(left) != 2 {

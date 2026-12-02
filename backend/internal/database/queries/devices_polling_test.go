@@ -67,7 +67,7 @@ func TestSetDeviceClassKeepsMaxFrequency(t *testing.T) {
 	probed := time.Date(2026, 10, 16, 12, 0, 0, 0, time.UTC)
 
 	facts := devclass.ResourceFacts{Architecture: "arm64", CPUCount: 4, CPUFrequencyMHz: 1400, BoardName: "RB5009UG+S+"}
-	if err := SetDeviceClass(db, seeded.ID, devclass.Classify(facts), facts, probed); err != nil {
+	if err := SetDeviceClass(db, seeded.ID, devclass.Classify(facts), facts, probed, Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	d, _ := GetDevice(db, seeded.ID)
@@ -81,7 +81,7 @@ func TestSetDeviceClassKeepsMaxFrequency(t *testing.T) {
 	// A later probe under frequency scaling must not lower the maximum, and
 	// a missing cpu-count must not blank the cached one.
 	scaled := devclass.ResourceFacts{Architecture: "arm64", CPUFrequencyMHz: 600, BoardName: "RB5009UG+S+"}
-	if err := SetDeviceClass(db, seeded.ID, devclass.C3, scaled, probed.Add(time.Hour)); err != nil {
+	if err := SetDeviceClass(db, seeded.ID, devclass.C3, scaled, probed.Add(time.Hour), Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	d, _ = GetDevice(db, seeded.ID)
@@ -121,7 +121,7 @@ func TestPollingControls(t *testing.T) {
 		t.Fatal(err)
 	}
 	facts := devclass.ResourceFacts{Architecture: "arm", CPUCount: 1, CPUFrequencyMHz: 800, TotalMemoryBytes: 512 << 20}
-	if err := SetDeviceClass(db, seeded.ID, devclass.Classify(facts), facts, now); err != nil {
+	if err := SetDeviceClass(db, seeded.ID, devclass.Classify(facts), facts, now, Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	d, _ = GetDevice(db, seeded.ID)

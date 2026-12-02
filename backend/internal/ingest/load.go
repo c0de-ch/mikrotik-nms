@@ -13,7 +13,7 @@ import (
 // (edgeproto.KindDeviceLoadSeen; queries.UpdateDeviceLoad): the CPU load; the
 // memory in use, the row's own memory_total less the sample's free memory
 // (never below 0), when the sample has free memory and that total is above 0;
-// and the uptime when the sample has one; updated_at CURRENT_TIMESTAMP. What
+// and the uptime when the sample has one; updated_at stamped at. What
 // the sample does not have keeps its stored value; status, last_seen and
 // last_error stay the liveness check's.
 //
@@ -21,7 +21,7 @@ import (
 // (it has just answered), cpu_load, memory_pct when the memory in use was
 // stored, and uptime when the sample has one. A device whose row is gone is
 // neither stored nor told of.
-func ApplyDeviceLoadSeen(tx queries.DBTX, o edgeproto.Observation) ([]Notice, error) {
+func ApplyDeviceLoadSeen(tx queries.DBTX, o edgeproto.Observation, at queries.Stamp) ([]Notice, error) {
 	l, ok := o.Body.(edgeproto.DeviceLoadSeen)
 	if !ok {
 		return nil, fmt.Errorf("ingest: %s %q: body is %T, want edgeproto.DeviceLoadSeen", o.Kind, o.Subject, o.Body)
@@ -33,7 +33,7 @@ func ApplyDeviceLoadSeen(tx queries.DBTX, o edgeproto.Observation) ([]Notice, er
 	if l.HasFreeMemory {
 		free = &l.FreeMemory
 	}
-	used, total, err := queries.UpdateDeviceLoad(tx, o.Subject, l.CPULoad, free, l.Uptime)
+	used, total, err := queries.UpdateDeviceLoad(tx, o.Subject, l.CPULoad, free, l.Uptime, at)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

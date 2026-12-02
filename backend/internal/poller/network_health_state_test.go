@@ -23,12 +23,12 @@ func TestStoredStateAnswersFromTheTables(t *testing.T) {
 		{ID: "sw:b3", DeviceID: "sw", BridgeName: "b3", Protocol: "mstp"},
 		{ID: "sw:b4", DeviceID: "sw", BridgeName: "b4", Protocol: "stp"},
 	} {
-		if err := queries.UpsertBridgeStatus(db, &b); err != nil {
+		if err := queries.UpsertBridgeStatus(db, &b, queries.Stamp{}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if err := queries.UpsertInterfaceState(db, &queries.InterfaceState{ID: "sw:ether1", DeviceID: "sw", InterfaceName: "ether1",
-		Running: true, Disabled: true, LastLinkUp: "up", LastLinkDown: "down", LoopProtectStatus: "on"}); err != nil {
+		Running: true, Disabled: true, LastLinkUp: "up", LastLinkDown: "down", LoopProtectStatus: "on"}, queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := queries.UpsertInterface(db, &queries.Interface{ID: "sw:ether1", DeviceID: "sw", Name: "ether1", Type: "ether"}); err != nil {

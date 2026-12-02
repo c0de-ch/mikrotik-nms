@@ -25,7 +25,7 @@ import (
 // Its notice tells the browsers on device.health: device_id, status online,
 // cpu_load, memory_pct (0 without a total), uptime and last_seen, the time of
 // the read.
-func ApplyDeviceInfoSeen(tx queries.DBTX, o edgeproto.Observation) ([]Notice, error) {
+func ApplyDeviceInfoSeen(tx queries.DBTX, o edgeproto.Observation, at queries.Stamp) ([]Notice, error) {
 	i, ok := o.Body.(edgeproto.DeviceInfoSeen)
 	if !ok {
 		return nil, fmt.Errorf("ingest: %s %q: body is %T, want edgeproto.DeviceInfoSeen", o.Kind, o.Subject, o.Body)
@@ -35,12 +35,12 @@ func ApplyDeviceInfoSeen(tx queries.DBTX, o edgeproto.Observation) ([]Notice, er
 		return nil, fmt.Errorf("ingest: %s without a device", o.Kind)
 	}
 	if c := i.Class; c != nil {
-		if err := queries.SetDeviceClass(tx, id, c.Class, c.Facts, c.ProbedAt); err != nil {
+		if err := queries.SetDeviceClass(tx, id, c.Class, c.Facts, c.ProbedAt, at); err != nil {
 			return nil, fmt.Errorf("ingest: class of %s: %w", id, err)
 		}
 		if c.Class != c.Previous {
 			if _, err := queries.InsertAuditLog(tx, &queries.AuditEntry{
-				Action: "device_class_probed", DeviceID: id,
+				At: at.Time(), Action: "device_class_probed", DeviceID: id,
 				Detail: fmt.Sprintf("%s → %s (%s)", c.Previous, c.Class, c.Facts.Describe()),
 			}); err != nil {
 				return nil, fmt.Errorf("ingest: audit the class change of %s: %w", id, err)
@@ -48,10 +48,10 @@ func ApplyDeviceInfoSeen(tx queries.DBTX, o edgeproto.Observation) ([]Notice, er
 		}
 	}
 	memUsed := i.MemoryTotal - i.MemoryFree
-	if err := queries.UpdateDeviceHealth(tx, id, "online", &i.CPULoad, &memUsed, &i.MemoryTotal, &i.Uptime, nil); err != nil {
+	if err := queries.UpdateDeviceHealth(tx, id, "online", &i.CPULoad, &memUsed, &i.MemoryTotal, &i.Uptime, nil, at); err != nil {
 		return nil, fmt.Errorf("ingest: health of %s: %w", id, err)
 	}
-	if err := queries.UpdateDeviceInfo(tx, id, i.Platform, i.Board, i.Version, "", i.Architecture); err != nil {
+	if err := queries.UpdateDeviceInfo(tx, id, i.Platform, i.Board, i.Version, "", i.Architecture, at); err != nil {
 		return nil, fmt.Errorf("ingest: details of %s: %w", id, err)
 	}
 	memPct := 0
@@ -78,7 +78,7 @@ func ApplyDeviceInfoSeen(tx queries.DBTX, o edgeproto.Observation) ([]Notice, er
 // Its notice tells the browsers on firmware.update when the read makes an
 // update available that the stored row did not have: device_id, installed,
 // latest, update_available.
-func ApplyFirmwareSeen(tx queries.DBTX, o edgeproto.Observation) ([]Notice, error) {
+func ApplyFirmwareSeen(tx queries.DBTX, o edgeproto.Observation, at queries.Stamp) ([]Notice, error) {
 	f, ok := o.Body.(edgeproto.FirmwareSeen)
 	if !ok {
 		return nil, fmt.Errorf("ingest: %s %q: body is %T, want edgeproto.FirmwareSeen", o.Kind, o.Subject, o.Body)
@@ -108,7 +108,7 @@ func ApplyFirmwareSeen(tx queries.DBTX, o edgeproto.Observation) ([]Notice, erro
 		st.RouterboardCurrent = &f.RouterboardCurrent
 		st.RouterboardUpgrade = &f.RouterboardUpgrade
 	}
-	if err := queries.UpsertDeviceFirmware(tx, st); err != nil {
+	if err := queries.UpsertDeviceFirmware(tx, st, at); err != nil {
 		return nil, fmt.Errorf("ingest: store the firmware of %s: %w", id, err)
 	}
 	if !avail || (prev != nil && prev.UpdateAvailable) {

@@ -22,15 +22,15 @@ type InterfaceRelation struct {
 // the dump did not read them (the device refused that menu). The rows are
 // replaced whole or not at all: in the caller's transaction (ingest.Sink), or
 // in one of its own when db is the database.
-func ReplaceInterfaceRelations(db DBTX, deviceID string, rels []InterfaceRelation, keep ...string) error {
+func ReplaceInterfaceRelations(db DBTX, deviceID string, rels []InterfaceRelation, at Stamp, keep ...string) error {
 	return inOwnTx(db, func(db DBTX) error {
-		return replaceRelationRows(db, deviceID, rels, keep)
+		return replaceRelationRows(db, deviceID, rels, keep, at)
 	})
 }
 
 // replaceRelationRows deletes the device's rows of the kinds read and inserts
 // the dump's, stopping at the first it cannot store.
-func replaceRelationRows(db DBTX, deviceID string, rels []InterfaceRelation, keep []string) error {
+func replaceRelationRows(db DBTX, deviceID string, rels []InterfaceRelation, keep []string, at Stamp) error {
 	del, args := `DELETE FROM interface_relations WHERE device_id = ?`, []any{deviceID}
 	if len(keep) > 0 {
 		del += ` AND kind NOT IN (?` + strings.Repeat(`, ?`, len(keep)-1) + `)`
@@ -43,7 +43,7 @@ func replaceRelationRows(db DBTX, deviceID string, rels []InterfaceRelation, kee
 	}
 	stmt, err := db.Prepare(
 		`INSERT OR REPLACE INTO interface_relations (device_id, interface_name, kind, parent, updated_at)
-		 VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)`)
+		 VALUES (?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))`)
 	if err != nil {
 		return err
 	}
@@ -53,7 +53,7 @@ func replaceRelationRows(db DBTX, deviceID string, rels []InterfaceRelation, kee
 		if iface == "" || kind == "" || parent == "" {
 			continue
 		}
-		if _, err := stmt.Exec(deviceID, iface, kind, parent); err != nil {
+		if _, err := stmt.Exec(deviceID, iface, kind, parent, at.arg()); err != nil {
 			return err
 		}
 	}

@@ -232,10 +232,10 @@ func TestTrafficLinksFromSnapshot(t *testing.T) {
 func TestDeviceLiveLimits(t *testing.T) {
 	f := newTrafficFixture(t)
 	f.s.cfg = &config.Config{Pollers: config.PollersLocal}
-	if err := queries.SetDeviceClass(f.db, "r", devclass.C3, devclass.ResourceFacts{}, time.Now()); err != nil {
+	if err := queries.SetDeviceClass(f.db, "r", devclass.C3, devclass.ResourceFacts{}, time.Now(), queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := queries.SetDeviceClass(f.db, "s", devclass.C1, devclass.ResourceFacts{}, time.Now()); err != nil {
+	if err := queries.SetDeviceClass(f.db, "s", devclass.C1, devclass.ResourceFacts{}, time.Now(), queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := queries.PauseDevicePolling(f.db, "a2", time.Now().Add(time.Hour)); err != nil {

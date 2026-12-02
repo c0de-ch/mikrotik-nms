@@ -59,7 +59,7 @@ func TestCPUGaugeExportsOnlyFreshSamples(t *testing.T) {
 			t.Fatal(err)
 		}
 		// What the device row still holds from an hour ago must not leak out.
-		if _, _, err := queries.UpdateDeviceLoad(db, id, stale, nil, ""); err != nil {
+		if _, _, err := queries.UpdateDeviceLoad(db, id, stale, nil, "", queries.Stamp{}); err != nil {
 			t.Fatal(err)
 		}
 	}

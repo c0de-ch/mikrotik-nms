@@ -406,7 +406,7 @@ func (cr *ClientRefresher) store(found map[string]*queries.MACLookup) {
 				c.HostName = name
 			}
 		}
-		if err := queries.UpsertMACLookup(cr.db, c); err != nil {
+		if err := queries.UpsertMACLookup(cr.db, c, queries.Stamp{}); err != nil {
 			log.Printf("client refresh: store %s: %v", c.MACAddress, err)
 		}
 	}

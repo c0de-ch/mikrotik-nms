@@ -120,7 +120,7 @@ func (d *pollingOffDay) exec(q string, args ...any) {
 func (d *pollingOffDay) neighbors(ns ...queries.Neighbor) {
 	d.t.Helper()
 	for _, n := range ns {
-		if err := queries.UpsertNeighbor(d.db, &n); err != nil {
+		if err := queries.UpsertNeighbor(d.db, &n, queries.Stamp{}); err != nil {
 			d.t.Fatal(err)
 		}
 	}
@@ -173,7 +173,7 @@ func seedDay(t *testing.T, db *sql.DB, start time.Time) *pollingOffDay {
 	if err := queries.ReplaceDeviceUplinks(db, "d1", []queries.DeviceUplink{{DeviceID: "d1", Kind: "default-route", Interface: "ether1", GatewayIP: gwIP}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := queries.UpsertMACLookup(db, &queries.MACLookup{MACAddress: gwMAC, IPAddress: gwIP, Source: "arp"}); err != nil {
+	if err := queries.UpsertMACLookup(db, &queries.MACLookup{MACAddress: gwMAC, IPAddress: gwIP, Source: "arp"}, queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := queries.UpsertPortHosts(db, "d2", []queries.PortHost{{InterfaceName: "ether5", MACAddress: gwMAC}}, time.Now()); err != nil {

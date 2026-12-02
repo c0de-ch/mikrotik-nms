@@ -26,20 +26,20 @@ type VLANLabel struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
-func UpsertBridgeVLAN(db DBTX, v *BridgeVLAN) error {
+func UpsertBridgeVLAN(db DBTX, v *BridgeVLAN, at Stamp) error {
 	_, err := db.Exec(
 		`INSERT INTO bridge_vlans (id, device_id, bridge_name, vlan_ids, tagged, untagged,
 		   current_tagged, current_untagged, comment, last_polled)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))
 		 ON CONFLICT(device_id, bridge_name, vlan_ids) DO UPDATE SET
 		   tagged=excluded.tagged,
 		   untagged=excluded.untagged,
 		   current_tagged=excluded.current_tagged,
 		   current_untagged=excluded.current_untagged,
 		   comment=excluded.comment,
-		   last_polled=CURRENT_TIMESTAMP`,
+		   last_polled=excluded.last_polled`,
 		v.ID, v.DeviceID, v.BridgeName, v.VLANIDs, v.Tagged, v.Untagged,
-		v.CurrentTagged, v.CurrentUntagged, v.Comment,
+		v.CurrentTagged, v.CurrentUntagged, v.Comment, at.arg(),
 	)
 	return err
 }

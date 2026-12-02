@@ -34,7 +34,7 @@ func liveDevice(t *testing.T, db *sql.DB, id string, class devclass.Class, iface
 		t.Fatalf("create device %s: %v", id, err)
 	}
 	if class != "" {
-		if err := queries.SetDeviceClass(db, id, class, devclass.ResourceFacts{}, time.Now()); err != nil {
+		if err := queries.SetDeviceClass(db, id, class, devclass.ResourceFacts{}, time.Now(), queries.Stamp{}); err != nil {
 			t.Fatalf("set class: %v", err)
 		}
 	}

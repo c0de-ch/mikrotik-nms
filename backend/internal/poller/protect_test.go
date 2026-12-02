@@ -146,7 +146,7 @@ func TestNetworkHealthPruneKeepsAProtectedDevicesRows(t *testing.T) {
 	classFleet(t, db, map[string]devclass.Class{"r3": devclass.C3, "held": devclass.C3})
 	now := time.Now().UTC().Truncate(time.Second)
 	for _, id := range []string{"r3", "held"} {
-		if err := queries.UpsertInterfaceState(db, &queries.InterfaceState{ID: id + ":ether1", DeviceID: id, InterfaceName: "ether1"}); err != nil {
+		if err := queries.UpsertInterfaceState(db, &queries.InterfaceState{ID: id + ":ether1", DeviceID: id, InterfaceName: "ether1"}, queries.Stamp{}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -174,7 +174,7 @@ func TestSweepNeighborsKeepsAProtectedDevicesRows(t *testing.T) {
 	mustCreateDevice(t, db, &queries.Device{ID: "held", Identity: "held", Address: "192.0.2.11"})
 	now := time.Now().UTC()
 	for _, id := range []string{"sw", "held"} {
-		if err := queries.UpsertNeighbor(db, &queries.Neighbor{ID: id + ":ether1:x", DeviceID: id, LocalInterface: "ether1", NeighborMAC: "02:00:00:00:10:01"}); err != nil {
+		if err := queries.UpsertNeighbor(db, &queries.Neighbor{ID: id + ":ether1:x", DeviceID: id, LocalInterface: "ether1", NeighborMAC: "02:00:00:00:10:01"}, queries.Stamp{}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -546,5 +546,33 @@ func TestManagerUnderTenure(t *testing.T) {
 	cfg.Tenure = config.TenureOff
 	if specs, _ := NewManager(db, routeros.NewPool(), ws.NewHub(), cfg).seams.Config.Devices(); len(specs) != 2 {
 		t.Errorf("tenure off lists %d devices, want both", len(specs))
+	}
+}
+
+// Both flags: the fenced sink tenure puts in place stamps under the
+// configured ingest semantics too — under v2 the record's read time.
+func TestManagerUnderTenureAndIngestV2(t *testing.T) {
+	db := pollerTestDB(t)
+	mustCreateDevice(t, db, &queries.Device{ID: "mine", Identity: "mine", Address: "192.0.2.21", Status: "online"})
+	cfg := pollingOffConfig()
+	cfg.Tenure, cfg.IngestSemantics, cfg.FlowListen = config.TenureEnforce, config.IngestV2, nil
+	m := NewManager(db, routeros.NewPool(), ws.NewHub(), cfg)
+	read := time.Date(2025, 6, 1, 10, 0, 0, 0, time.UTC)
+	if err := m.seams.Sink.Emit(context.Background(), nil, edgeproto.Observation{Kind: edgeproto.KindInterfacesSeen,
+		Subject: "mine", ObservedAt: read,
+		Body: edgeproto.InterfacesSeen{Upserts: []edgeproto.Interface{{Name: "ether1", Type: "ether"}}}}); err != nil {
+		t.Fatal(err)
+	}
+	var stamped string
+	if err := db.QueryRow(`SELECT CAST(last_updated AS TEXT) FROM interfaces WHERE device_id = 'mine'`).Scan(&stamped); err != nil {
+		t.Fatal(err)
+	}
+	if stamped != "2025-06-01 10:00:00" {
+		t.Fatalf("last_updated = %q under tenure and v2, want the read's time", stamped)
+	}
+	// Without its read's time the record is refused, fence or not.
+	if err := m.seams.Sink.Emit(context.Background(), nil, edgeproto.Observation{Kind: edgeproto.KindInterfacesSeen,
+		Subject: "mine", Body: edgeproto.InterfacesSeen{Upserts: []edgeproto.Interface{{Name: "ether2", Type: "ether"}}}}); err == nil {
+		t.Fatal("a record without observed_at was applied under v2")
 	}
 }

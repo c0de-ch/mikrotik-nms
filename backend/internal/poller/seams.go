@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mikrotik-nms/backend/internal/config"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/devclass"
 	"github.com/mikrotik-nms/backend/internal/devsched"
@@ -252,6 +253,7 @@ func (m *Manager) useTenure() {
 	}
 	sink := ingest.NewSink(m.db, publisher)
 	sink.UseFence(t)
+	sink.UseSemantics(ingestSemantics(m.cfg))
 	m.seams.Sink = ownerStamp{inner: sink, gen: t.Generation}
 }
 
@@ -561,15 +563,38 @@ func (r storedAddressReach) Reach(_ context.Context, deviceID string, timeout ti
 }
 
 // applyNow applies obs as the monolith's Sink does — in one transaction,
-// then its notices published on hub (nil: none) — for a read made outside
-// the loops: an admin's firmware action re-reads the firmware on its own
-// session (FirmwareChecker.RecordDevice).
-func applyNow(db *sql.DB, hub *ws.Hub, obs ...edgeproto.Observation) error {
+// then its notices published on hub (nil: none), under ingest semantics v2
+// or v1 — for a read made outside the loops: an admin's firmware action
+// re-reads the firmware on its own session (FirmwareChecker.RecordDevice).
+// It is not fenced by ownership (MIKROTIK_NMS_TENURE): the admin's action
+// reads the device itself.
+func applyNow(db *sql.DB, hub *ws.Hub, ingestV2 bool, obs ...edgeproto.Observation) error {
 	var publisher ingest.Publisher
 	if hub != nil {
 		publisher = hub // a nil *ws.Hub would not be a nil Publisher
 	}
-	return ingest.NewSink(db, publisher).Emit(context.Background(), nil, obs...)
+	sink := ingest.NewSink(db, publisher)
+	if ingestV2 {
+		sink.UseSemantics(ingest.V2)
+	}
+	return sink.Emit(context.Background(), nil, obs...)
+}
+
+// ingestSemantics is how cfg has ingest stamp its rows
+// (MIKROTIK_NMS_INGEST_SEMANTICS; nil: v1).
+func ingestSemantics(cfg *config.Config) ingest.Semantics {
+	if cfg != nil && cfg.IngestV2() {
+		return ingest.V2
+	}
+	return ingest.V1
+}
+
+// useIngestSemantics makes the loops' sink stamp the rows it applies as the
+// manager's config says.
+func (m *Manager) useIngestSemantics() {
+	if s, ok := m.seams.Sink.(*ingest.Sink); ok {
+		s.UseSemantics(ingestSemantics(m.cfg))
+	}
 }
 
 // RunSpeedTest runs test now, for the API's run-now: measured exactly as the

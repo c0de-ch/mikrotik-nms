@@ -19,7 +19,7 @@ import (
 // last-ip. It tells the browsers on wifi.event with the payload the tracker
 // published: the time is ObservedAt's, a leave names no prev_ap, and a
 // reason only when there is one.
-func ApplyWifiEvent(tx queries.DBTX, o edgeproto.Observation) ([]Notice, error) {
+func ApplyWifiEvent(tx queries.DBTX, o edgeproto.Observation, at queries.Stamp) ([]Notice, error) {
 	e, ok := o.Body.(edgeproto.WifiEvent)
 	if !ok {
 		return nil, fmt.Errorf("ingest: %s %q: body is %T, want edgeproto.WifiEvent", o.Kind, o.Subject, o.Body)
@@ -42,7 +42,7 @@ func ApplyWifiEvent(tx queries.DBTX, o edgeproto.Observation) ([]Notice, error) 
 		ControllerID: e.ControllerID,
 		Source:       e.Source,
 		Reason:       e.Reason,
-	}); err != nil {
+	}, at); err != nil {
 		return nil, fmt.Errorf("ingest: wifi %s of %s: %w", e.Event, mac, err)
 	}
 	payload := map[string]interface{}{
@@ -66,7 +66,7 @@ func ApplyWifiEvent(tx queries.DBTX, o edgeproto.Observation) ([]Notice, error) 
 // client a registration read lists with an address
 // (edgeproto.KindWifiClientSeen): queries.UpsertMACLookup with source wifi
 // and the reporting controller's name, updated at the database's clock.
-func ApplyWifiClientSeen(tx queries.DBTX, o edgeproto.Observation) error {
+func ApplyWifiClientSeen(tx queries.DBTX, o edgeproto.Observation, at queries.Stamp) error {
 	c, ok := o.Body.(edgeproto.WifiClientSeen)
 	if !ok {
 		return fmt.Errorf("ingest: %s %q: body is %T, want edgeproto.WifiClientSeen", o.Kind, o.Subject, o.Body)
@@ -86,7 +86,7 @@ func ApplyWifiClientSeen(tx queries.DBTX, o edgeproto.Observation) error {
 		Signal:     c.Signal,
 		TxRate:     c.TxRate,
 		RxRate:     c.RxRate,
-	}); err != nil {
+	}, at); err != nil {
 		return fmt.Errorf("ingest: client cache of %s: %w", o.Subject, err)
 	}
 	return nil

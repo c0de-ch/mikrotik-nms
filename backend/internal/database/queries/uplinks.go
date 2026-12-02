@@ -42,7 +42,7 @@ func ReplaceDeviceUplinks(db DBTX, deviceID string, ups []DeviceUplink) error {
 		if err := DeleteDeviceUplinks(tx, deviceID); err != nil {
 			return err
 		}
-		if err := InsertDeviceUplinks(tx, ups); err != nil {
+		if err := InsertDeviceUplinks(tx, ups, Stamp{}); err != nil {
 			return err
 		}
 		return nil
@@ -61,12 +61,13 @@ func DeleteDeviceUplinks(db DBTX, deviceID string) error {
 // under the id device:kind:interface:gateway — a row of the same id is
 // replaced. It stops at the first row it cannot store: to replace a device's
 // rows, call DeleteDeviceUplinks and this in one transaction.
-func InsertDeviceUplinks(db DBTX, ups []DeviceUplink) error {
+func InsertDeviceUplinks(db DBTX, ups []DeviceUplink, at Stamp) error {
 	for _, u := range ups {
 		if _, err := db.Exec(
 			`INSERT OR REPLACE INTO device_uplinks (id, device_id, kind, interface, iface_type, gateway_ip, last_seen)
-			 VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
+			 VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))`,
 			u.DeviceID+":"+u.Kind+":"+u.Interface+":"+u.GatewayIP, u.DeviceID, u.Kind, u.Interface, u.IfaceType, u.GatewayIP,
+			at.arg(),
 		); err != nil {
 			return err
 		}

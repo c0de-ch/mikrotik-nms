@@ -81,8 +81,8 @@ func newFlowFixture(t *testing.T) *flowFixture {
 	// The first device is a strong router with an internet egress of its
 	// own (the default route below): a router-role exporter. The second has
 	// no board read yet, so its role is unknown.
-	must(queries.UpdateDeviceInfo(db, labRB, "MikroTik", "RB5009UG+S+", "7.23.1 (stable)", "7.23.1", "arm64"))
-	must(queries.SetDeviceClass(db, labRB, devclass.C3, devclass.ResourceFacts{}, time.Now()))
+	must(queries.UpdateDeviceInfo(db, labRB, "MikroTik", "RB5009UG+S+", "7.23.1 (stable)", "7.23.1", "arm64", queries.Stamp{}))
+	must(queries.SetDeviceClass(db, labRB, devclass.C3, devclass.ResourceFacts{}, time.Now(), queries.Stamp{}))
 	for dev, specs := range map[string][]string{
 		labRB: {"eth1-wan:ether", "eth3:ether", "sfp-sfpplus1:ether", "bridge:bridge", "management:vlan", "net28:vlan", "wg-labnet:wg"},
 		labSW: {"ether1:ether", "ether12:ether", "sfp-sfpplus2:ether", "bridge:bridge"},
@@ -119,7 +119,7 @@ func newFlowFixture(t *testing.T) *flowFixture {
 		{MACAddress: macHV, IPAddress: "192.168.40.25", HostName: "ccr2004-hv05", Source: "arp"},
 		{MACAddress: macSL, IPAddress: "100.64.0.1", Source: "arp"},
 	} {
-		must(queries.UpsertMACLookup(db, &m))
+		must(queries.UpsertMACLookup(db, &m, queries.Stamp{}))
 	}
 	for _, v := range []queries.BridgeVLAN{
 		{DeviceID: labRB, BridgeName: "bridge", VLANIDs: "1", CurrentUntagged: "bridge,sfp-sfpplus1"},
@@ -128,7 +128,7 @@ func newFlowFixture(t *testing.T) *flowFixture {
 		{DeviceID: labRB, BridgeName: "bridge", VLANIDs: "88"},
 	} {
 		v.ID = uuid.NewString()
-		must(queries.UpsertBridgeVLAN(db, &v))
+		must(queries.UpsertBridgeVLAN(db, &v, queries.Stamp{}))
 	}
 	must(queries.ReplaceFlowPrefixes(db, []queries.FlowPrefix{
 		{Prefix: netip.MustParsePrefix("100.64.0.0/10"), Class: "transit", DeviceID: labRB, Iface: "eth1-wan", UpdatedAt: now},

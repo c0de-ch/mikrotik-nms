@@ -138,7 +138,7 @@ func buildFixtureDB(t *testing.T) *sql.DB {
 	}
 	if err := queries.UpsertMACLookup(db, &queries.MACLookup{
 		MACAddress: "AA:BB:CC:00:00:01", IPAddress: "192.168.1.1", HostName: "fritz.box", Source: "dhcp",
-	}); err != nil {
+	}, queries.Stamp{}); err != nil {
 		t.Fatalf("mac lookup: %v", err)
 	}
 	return db

@@ -20,10 +20,10 @@ func TestInterfaceRelationsReplaceAndList(t *testing.T) {
 		{InterfaceName: "ether2", Kind: "bond", Parent: "bond1"},
 		{InterfaceName: "ether1", Kind: "bond", Parent: "bond1"},
 		{InterfaceName: "pppoe-out1", Kind: "pppoe", Parent: "ether9"},
-		{InterfaceName: "", Kind: "bond", Parent: "bond9"},                       // skipped
-		{DeviceID: "2", InterfaceName: "vlan10", Kind: "vlan", Parent: "bridge"}, // device arg wins
-	}))
-	must(ReplaceInterfaceRelations(db, "2", []InterfaceRelation{{InterfaceName: "vlan20", Kind: "vlan", Parent: "ether1"}}))
+		{InterfaceName: "", Kind: "bond", Parent: "bond9"},
+		{DeviceID: "2", InterfaceName: "vlan10", Kind: "vlan", Parent: "bridge"},
+	}, Stamp{}))
+	must(ReplaceInterfaceRelations(db, "2", []InterfaceRelation{{InterfaceName: "vlan20", Kind: "vlan", Parent: "ether1"}}, Stamp{}))
 
 	got, err := ListInterfaceRelations(db)
 	must(err)
@@ -40,7 +40,7 @@ func TestInterfaceRelationsReplaceAndList(t *testing.T) {
 
 	// A dump that did not read a kind keeps the device's rows of it and
 	// replaces the others.
-	must(ReplaceInterfaceRelations(db, "1", []InterfaceRelation{{InterfaceName: "vlan11", Kind: "vlan", Parent: "bridge"}}, "bond", "pppoe"))
+	must(ReplaceInterfaceRelations(db, "1", []InterfaceRelation{{InterfaceName: "vlan11", Kind: "vlan", Parent: "bridge"}}, Stamp{}, "bond", "pppoe"))
 	got, err = ListInterfaceRelations(db)
 	must(err)
 	want = []InterfaceRelation{
@@ -55,7 +55,7 @@ func TestInterfaceRelationsReplaceAndList(t *testing.T) {
 	}
 
 	// A new dump replaces the device's rows wholesale; others are untouched.
-	must(ReplaceInterfaceRelations(db, "1", nil))
+	must(ReplaceInterfaceRelations(db, "1", nil, Stamp{}))
 	got, err = ListInterfaceRelations(db)
 	must(err)
 	if len(got) != 1 || got[0].DeviceID != "2" {

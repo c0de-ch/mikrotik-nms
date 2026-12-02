@@ -34,11 +34,11 @@ var (
 func seedRoleDevice(t *testing.T, db *sql.DB, id string, addr netip.Addr, board string, class devclass.Class, route string) {
 	t.Helper()
 	seedDevice(t, db, id, addr.String(), id)
-	if err := queries.UpdateDeviceInfo(db, id, "MikroTik", board, "7.23.1 (stable)", "", "arm64"); err != nil {
+	if err := queries.UpdateDeviceInfo(db, id, "MikroTik", board, "7.23.1 (stable)", "", "arm64", queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	if class != "" {
-		if err := queries.SetDeviceClass(db, id, class, devclass.ResourceFacts{}, time.Now()); err != nil {
+		if err := queries.SetDeviceClass(db, id, class, devclass.ResourceFacts{}, time.Now(), queries.Stamp{}); err != nil {
 			t.Fatal(err)
 		}
 	}

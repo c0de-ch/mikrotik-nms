@@ -156,6 +156,8 @@ func NewManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cfg *config.Config
 	// The seams of the loops split into collect and apply halves: their
 	// cadence and pause are this schedule's, judged on the loops' clock.
 	m.seams = monolithSeams(db, pool, hub, m.cadence, m.clock)
+	// MIKROTIK_NMS_INGEST_SEMANTICS: what the rows are stamped with.
+	m.useIngestSemantics()
 	// Every device the NMS has is owned by its own pollers until it is handed
 	// to an edge: devices an older binary added get their first tenure now,
 	// so the fence can be turned on at any start.
@@ -199,7 +201,7 @@ func NewManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cfg *config.Config
 	// The refresh pulls the scheduled client reads forward: with the
 	// scheduler on, at their priority and within the device's budget.
 	m.clients.UseDeviceLink(m.Link(devsched.L2State))
-	m.firmware = NewFirmwareChecker(db, hub)
+	m.firmware = NewFirmwareChecker(db, hub).UseIngestV2(cfg != nil && cfg.IngestV2())
 	// The port-stats collector's Tier 0 read is the one interface print:
 	// the flow ifIndex sync (here), the port monitor and the uplink pass
 	// (Start, topology) read its snapshot instead of printing again; its
@@ -497,8 +499,9 @@ func (m *Manager) topologyPass(ctx context.Context, now time.Time) error {
 	m.reconcileAddresses(ctx)
 
 	// Rebuild topology from neighbors, each judged by its reporting device's
-	// own neighbor cadence (egress rows by its route cadence).
-	graph, err := NewTopologyBuilder(m.db, m.cadence).Build()
+	// own neighbor cadence (egress rows by its route cadence), at the pass's
+	// now — the central scheduler's clock, which the loops share.
+	graph, err := NewTopologyBuilder(m.db, m.cadence).UseClock(func() time.Time { return now }).Build()
 	if err != nil {
 		return fmt.Errorf("build graph: %w", err)
 	}

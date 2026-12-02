@@ -22,10 +22,10 @@ func exportDevice(t *testing.T, db *sql.DB, id, addr, version string, at time.Ti
 		Status: "online", Tags: "[]"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := queries.UpdateDeviceInfo(db, id, "MikroTik", "CRS326-24G-2S+", version, "", "arm"); err != nil {
+	if err := queries.UpdateDeviceInfo(db, id, "MikroTik", "CRS326-24G-2S+", version, "", "arm", queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := queries.SetDeviceClass(db, id, devclass.C2, devclass.ResourceFacts{}, at); err != nil {
+	if err := queries.SetDeviceClass(db, id, devclass.C2, devclass.ResourceFacts{}, at, queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := queries.NoteFlowExportSighting(db, id, addr, 2055, at); err != nil {
@@ -122,7 +122,7 @@ func TestFlowExportOnSwitchRule(t *testing.T) {
 	}
 
 	// On RouterOS 7.25 the same alert carries no kernel warning and no download.
-	if err := queries.UpdateDeviceInfo(db, "sw", "MikroTik", "CRS326-24G-2S+", "7.25 (stable)", "", "arm"); err != nil {
+	if err := queries.UpdateDeviceInfo(db, "sw", "MikroTik", "CRS326-24G-2S+", "7.25 (stable)", "", "arm", queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	obs, _ = rule.Evaluate(now.Add(time.Minute))

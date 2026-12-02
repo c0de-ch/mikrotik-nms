@@ -177,10 +177,10 @@ func (h *auditHarness) add(id string, p hygienetest.Personality) {
 		h.t.Fatal(err)
 	}
 	mustCreateDevice(h.t, h.db, &queries.Device{ID: id, Identity: id, Address: "192.0.2." + string(rune('0'+n+1)), Username: p.NMSUser})
-	if err := queries.UpdateDeviceInfo(h.db, id, "MikroTik", p.Board, p.Version, "", p.Architecture); err != nil {
+	if err := queries.UpdateDeviceInfo(h.db, id, "MikroTik", p.Board, p.Version, "", p.Architecture, queries.Stamp{}); err != nil {
 		h.t.Fatal(err)
 	}
-	if err := queries.SetDeviceClass(h.db, id, p.Class, devclass.ResourceFacts{}, h.clock.now()); err != nil {
+	if err := queries.SetDeviceClass(h.db, id, p.Class, devclass.ResourceFacts{}, h.clock.now(), queries.Stamp{}); err != nil {
 		h.t.Fatal(err)
 	}
 	h.mu.Lock()
@@ -216,7 +216,7 @@ func (h *auditHarness) syncPorts(id string) {
 			if port.HWOffloadKnown {
 				bp.HWOffload = ptr(port.HWOffload)
 			}
-			if err := queries.UpsertBridgePortStatus(h.db, bp); err != nil {
+			if err := queries.UpsertBridgePortStatus(h.db, bp, queries.Stamp{}); err != nil {
 				h.t.Fatal(err)
 			}
 		}
@@ -612,7 +612,7 @@ func TestAuditFindingsAppearAndAreRemovedWhenFixed(t *testing.T) {
 		{DeviceID: "sw", Kind: FindingParallelAPIPoller, Severity: "warn", Detail: "user x from 198.51.100.9 via api"},
 		{DeviceID: "sw", Kind: "flow_export_on_switch", Severity: "warn", Detail: "flow datagrams from 192.0.2.1"},
 	} {
-		if err := queries.UpsertDeviceFinding(h.db, f); err != nil {
+		if err := queries.UpsertDeviceFinding(h.db, f, queries.Stamp{}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -743,7 +743,7 @@ func TestForeignAPISessionAlertDoesNotFlapBetweenAudits(t *testing.T) {
 		t.Fatal("the session is back and the audit saw it: no alert")
 	}
 	// … the login watch records each login …
-	if err := queries.UpsertDeviceFinding(h.db, &queries.DeviceFinding{DeviceID: "r", Kind: FindingParallelAPIPoller, Severity: "warn", Detail: detail}); err != nil {
+	if err := queries.UpsertDeviceFinding(h.db, &queries.DeviceFinding{DeviceID: "r", Kind: FindingParallelAPIPoller, Severity: "warn", Detail: detail}, queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := h.db.Exec(`UPDATE device_findings SET last_seen = ? WHERE detail = ?`,

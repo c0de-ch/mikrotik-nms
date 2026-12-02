@@ -12,15 +12,15 @@ func TestDeviceFindingsUpsertListAndRetention(t *testing.T) {
 	}
 	f := &DeviceFinding{DeviceID: "d1", Kind: "parallel_api_poller", Severity: "info", Detail: "user x from 192.0.2.50 via api"}
 	for i := 0; i < 3; i++ {
-		if err := UpsertDeviceFinding(db, f); err != nil {
+		if err := UpsertDeviceFinding(db, f, Stamp{}); err != nil {
 			t.Fatalf("upsert %d: %v", i, err)
 		}
 	}
 	f.Severity = "warn"
-	if err := UpsertDeviceFinding(db, f); err != nil {
+	if err := UpsertDeviceFinding(db, f, Stamp{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := UpsertDeviceFinding(db, &DeviceFinding{DeviceID: "d1", Kind: "login_failure", Severity: "info", Detail: "user y from 192.0.2.60 via ssh"}); err != nil {
+	if err := UpsertDeviceFinding(db, &DeviceFinding{DeviceID: "d1", Kind: "login_failure", Severity: "info", Detail: "user y from 192.0.2.60 via ssh"}, Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 

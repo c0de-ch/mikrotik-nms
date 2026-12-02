@@ -54,12 +54,12 @@ func newGuardFixture(t *testing.T) *guardFixture {
 		}
 		g.ids = append(g.ids, d.id)
 		if d.board != "" {
-			if err := queries.UpdateDeviceInfo(db, d.id, "MikroTik", d.board, d.version, "", "arm"); err != nil {
+			if err := queries.UpdateDeviceInfo(db, d.id, "MikroTik", d.board, d.version, "", "arm", queries.Stamp{}); err != nil {
 				t.Fatal(err)
 			}
 		}
 		if d.class != "" {
-			if err := queries.SetDeviceClass(db, d.id, d.class, devclass.ResourceFacts{}, time.Now()); err != nil {
+			if err := queries.SetDeviceClass(db, d.id, d.class, devclass.ResourceFacts{}, time.Now(), queries.Stamp{}); err != nil {
 				t.Fatal(err)
 			}
 		}

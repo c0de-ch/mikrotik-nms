@@ -181,16 +181,16 @@ func LastDeviceUptime(db *sql.DB, deviceID string) (uptimeS int64, at time.Time,
 // memUsed is the memory in use it wrote (nil: none) and memTotal the total it
 // went by; err is sql.ErrNoRows when there is no such device. It is one write
 // that returns what it wrote, so it can come first in a DEFERRED transaction.
-func UpdateDeviceLoad(db DBTX, id string, cpuLoad int, freeMemory *int64, uptime string) (memUsed *int64, memTotal int64, err error) {
+func UpdateDeviceLoad(db DBTX, id string, cpuLoad int, freeMemory *int64, uptime string, at Stamp) (memUsed *int64, memTotal int64, err error) {
 	var used, total sql.NullInt64
 	// With no free memory, or no total above 0, the CASE is NULL.
 	err = db.QueryRow(
 		`UPDATE devices SET cpu_load = ?,
 		        memory_used = COALESCE(CASE WHEN memory_total > 0 THEN MAX(memory_total - ?, 0) END, memory_used),
-		        uptime = COALESCE(NULLIF(?, ''), uptime), updated_at = CURRENT_TIMESTAMP
+		        uptime = COALESCE(NULLIF(?, ''), uptime), updated_at = COALESCE(?, CURRENT_TIMESTAMP)
 		 WHERE id = ?
 		 RETURNING memory_used, memory_total`,
-		cpuLoad, freeMemory, uptime, id).Scan(&used, &total)
+		cpuLoad, freeMemory, uptime, at.arg(), id).Scan(&used, &total)
 	if err != nil {
 		return nil, 0, err
 	}

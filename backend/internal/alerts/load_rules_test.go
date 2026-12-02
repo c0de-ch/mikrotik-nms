@@ -208,7 +208,7 @@ func addDevice(t *testing.T, db *sql.DB, id string, class devclass.Class, memTot
 		t.Fatal(err)
 	}
 	if class != "" {
-		if err := queries.SetDeviceClass(db, id, class, devclass.ResourceFacts{}, ruleNow); err != nil {
+		if err := queries.SetDeviceClass(db, id, class, devclass.ResourceFacts{}, ruleNow, queries.Stamp{}); err != nil {
 			t.Fatal(err)
 		}
 	}

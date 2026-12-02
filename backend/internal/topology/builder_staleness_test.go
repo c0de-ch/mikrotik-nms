@@ -40,7 +40,7 @@ func seen(t *testing.T, db *sql.DB, reporter, mac string, ts time.Time) {
 	t.Helper()
 	if err := queries.UpsertNeighbor(db, &queries.Neighbor{
 		ID: reporter + ":ether1:" + mac, DeviceID: reporter, LocalInterface: "ether1", NeighborMAC: mac,
-	}); err != nil {
+	}, queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`UPDATE neighbors SET last_seen = ? WHERE device_id = ? AND neighbor_mac = ?`,

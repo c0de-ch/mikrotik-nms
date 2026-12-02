@@ -90,7 +90,7 @@ func TestPauseAndResumePolling(t *testing.T) {
 func TestUpdatePollingProfileAndOverride(t *testing.T) {
 	s, d := pollingTestServer(t)
 	facts := devclass.ResourceFacts{Architecture: "arm", CPUCount: 1, CPUFrequencyMHz: 800, TotalMemoryBytes: 512 << 20}
-	if err := queries.SetDeviceClass(s.db, d.ID, devclass.Classify(facts), facts, time.Now()); err != nil {
+	if err := queries.SetDeviceClass(s.db, d.ID, devclass.Classify(facts), facts, time.Now(), queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 

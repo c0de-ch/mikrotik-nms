@@ -64,11 +64,11 @@ func PreferIP(existing, candidate string) string {
 // UpsertMACLookup writes m to the MAC lookup cache, on its own or inside a
 // caller's transaction (db). A field m leaves empty keeps the stored value,
 // except source; an IPv6 address never replaces a stored IPv4 one.
-func UpsertMACLookup(db DBTX, m *MACLookup) error {
+func UpsertMACLookup(db DBTX, m *MACLookup, at Stamp) error {
 	_, err := db.Exec(
 		`INSERT INTO mac_lookup (mac_address, ip_address, host_name, dns_name, source, device_name,
 		    interface_name, device_id, ap, ssid, band, channel, frequency, signal, tx_rate, rx_rate, uptime, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))
 		 ON CONFLICT(mac_address) DO UPDATE SET
 		    -- Prefer IPv4 over IPv6: a new IPv4 always wins, but a new IPv6 never
 		    -- overwrites a stored IPv4 (it only refreshes a stored IPv6 or fills a blank).
@@ -95,9 +95,10 @@ func UpsertMACLookup(db DBTX, m *MACLookup) error {
 		    tx_rate=CASE WHEN excluded.tx_rate != '' THEN excluded.tx_rate ELSE mac_lookup.tx_rate END,
 		    rx_rate=CASE WHEN excluded.rx_rate != '' THEN excluded.rx_rate ELSE mac_lookup.rx_rate END,
 		    uptime=CASE WHEN excluded.uptime != '' THEN excluded.uptime ELSE mac_lookup.uptime END,
-		    updated_at=CURRENT_TIMESTAMP`,
+		    updated_at=excluded.updated_at`,
 		m.MACAddress, m.IPAddress, m.HostName, m.DNSName, m.Source, m.DeviceName,
 		m.InterfaceName, m.DeviceID, m.AP, m.SSID, m.Band, m.Channel, m.Frequency, m.Signal, m.TxRate, m.RxRate, m.Uptime,
+		at.arg(),
 	)
 	return err
 }
@@ -169,10 +170,11 @@ type ClientHistoryEntry struct {
 
 // InsertClientHistory appends e to client_history, on its own or inside a
 // caller's transaction (db).
-func InsertClientHistory(db DBTX, e *ClientHistoryEntry) error {
+func InsertClientHistory(db DBTX, e *ClientHistoryEntry, at Stamp) error {
 	_, err := db.Exec(
-		`INSERT INTO client_history (mac_address, ip_address, host_name, source, device_name) VALUES (?, ?, ?, ?, ?)`,
-		e.MACAddress, e.IPAddress, e.HostName, e.Source, e.DeviceName,
+		`INSERT INTO client_history (mac_address, ip_address, host_name, source, device_name, recorded_at)
+		 VALUES (?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))`,
+		e.MACAddress, e.IPAddress, e.HostName, e.Source, e.DeviceName, at.arg(),
 	)
 	return err
 }

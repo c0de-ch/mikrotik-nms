@@ -68,7 +68,7 @@ func TestClientListIsTheCacheWithItsAge(t *testing.T) {
 	db := newTestDB(t)
 	if err := queries.UpsertMACLookup(db, &queries.MACLookup{
 		MACAddress: "02:00:00:00:00:0A", IPAddress: "192.0.2.10", HostName: "laptop", Source: "dhcp",
-	}); err != nil {
+	}, queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	next := time.Now().Add(3 * time.Minute).UTC()
@@ -173,7 +173,7 @@ func TestClientRefreshEndpointStatuses(t *testing.T) {
 func TestClientInactivityFollowsTheSlowestReader(t *testing.T) {
 	routeros.SetDialPolicy(nil)
 	db := newTestDB(t)
-	if err := queries.UpsertMACLookup(db, &queries.MACLookup{MACAddress: "02:00:00:00:00:0A", IPAddress: "192.0.2.10", Source: "arp"}); err != nil {
+	if err := queries.UpsertMACLookup(db, &queries.MACLookup{MACAddress: "02:00:00:00:00:0A", IPAddress: "192.0.2.10", Source: "arp"}, queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`UPDATE mac_lookup SET updated_at = datetime('now', '-45 minutes')`); err != nil {
@@ -196,7 +196,7 @@ func TestClientInactivityFollowsTheSlowestReader(t *testing.T) {
 	if err := queries.CreateDevice(db, &queries.Device{ID: "r3", Identity: "r3", Address: "198.51.100.1", Username: "u", APIPort: 8728, Status: "online"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := queries.SetDeviceClass(db, "r3", devclass.C3, devclass.ResourceFacts{}, time.Now()); err != nil {
+	if err := queries.SetDeviceClass(db, "r3", devclass.C3, devclass.ResourceFacts{}, time.Now(), queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	if active() {
@@ -206,7 +206,7 @@ func TestClientInactivityFollowsTheSlowestReader(t *testing.T) {
 	if err := queries.CreateDevice(db, &queries.Device{ID: "s1", Identity: "s1", Address: "198.51.100.2", Username: "u", APIPort: 8728, Status: "online"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := queries.SetDeviceClass(db, "s1", devclass.C1, devclass.ResourceFacts{}, time.Now()); err != nil {
+	if err := queries.SetDeviceClass(db, "s1", devclass.C1, devclass.ResourceFacts{}, time.Now(), queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	if !active() {
@@ -239,7 +239,7 @@ func TestAClientThatLeftTheNetwork(t *testing.T) {
 		}
 		arp = func(m string) {
 			t.Helper()
-			if err := queries.UpsertMACLookup(db, &queries.MACLookup{MACAddress: m, IPAddress: "192.0.2.10", Source: "arp"}); err != nil {
+			if err := queries.UpsertMACLookup(db, &queries.MACLookup{MACAddress: m, IPAddress: "192.0.2.10", Source: "arp"}, queries.Stamp{}); err != nil {
 				t.Fatal(err)
 			}
 		}

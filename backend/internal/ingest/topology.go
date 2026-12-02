@@ -10,9 +10,9 @@ import (
 // ApplyNeighborSeen stores one row of a device's neighbor table
 // (edgeproto.KindNeighborSeen): the row of (device, local interface,
 // neighbor MAC) is inserted or updated (queries.UpsertNeighbor), last_seen
-// CURRENT_TIMESTAMP. Nothing is deleted: rows the device no longer reports
+// stamped at. Nothing is deleted: rows the device no longer reports
 // age out (retention).
-func ApplyNeighborSeen(tx queries.DBTX, o edgeproto.Observation) error {
+func ApplyNeighborSeen(tx queries.DBTX, o edgeproto.Observation, at queries.Stamp) error {
 	n, ok := o.Body.(edgeproto.NeighborSeen)
 	if !ok {
 		return fmt.Errorf("ingest: %s %q: body is %T, want edgeproto.NeighborSeen", o.Kind, o.Subject, o.Body)
@@ -32,7 +32,7 @@ func ApplyNeighborSeen(tx queries.DBTX, o edgeproto.Observation) error {
 		NeighborVersion:   n.Version,
 		NeighborInterface: n.RemoteInterface,
 		DiscoveredBy:      n.DiscoveredBy,
-	}); err != nil {
+	}, at); err != nil {
 		return fmt.Errorf("ingest: neighbor %s of %s: %w", n.MAC, o.Subject, err)
 	}
 	return nil
@@ -42,14 +42,14 @@ func ApplyNeighborSeen(tx queries.DBTX, o edgeproto.Observation) error {
 // (edgeproto.KindUplinksSeen): one "default-route" row per route, with the
 // type of its egress interface, and one "vpn" row per running, enabled
 // tunnel interface (queries.IsVPNIfaceType); the gateway-host rows of the
-// attachment pass stay. Every row is stamped CURRENT_TIMESTAMP.
+// attachment pass stay. Every row is stamped at.
 //
 // When the observation brought no interface list, the interfaces table
 // stands in, read after the delete: the delete takes the write lock first,
 // as Sink.Emit asks of an apply function. A failed read of the table leaves
 // the types unknown — and no vpn rows — and the rows are replaced all the
 // same.
-func ApplyUplinksSeen(tx queries.DBTX, o edgeproto.Observation) error {
+func ApplyUplinksSeen(tx queries.DBTX, o edgeproto.Observation, at queries.Stamp) error {
 	u, ok := o.Body.(edgeproto.UplinksSeen)
 	if !ok {
 		return fmt.Errorf("ingest: %s %q: body is %T, want edgeproto.UplinksSeen", o.Kind, o.Subject, o.Body)
@@ -64,7 +64,7 @@ func ApplyUplinksSeen(tx queries.DBTX, o edgeproto.Observation) error {
 	if !u.InterfacesKnown {
 		ifaces = storedInterfaces(tx, o.Subject)
 	}
-	if err := queries.InsertDeviceUplinks(tx, egressRows(o.Subject, u.Routes, ifaces)); err != nil {
+	if err := queries.InsertDeviceUplinks(tx, egressRows(o.Subject, u.Routes, ifaces), at); err != nil {
 		return fmt.Errorf("ingest: uplinks of %s: %w", o.Subject, err)
 	}
 	return nil

@@ -20,7 +20,7 @@ func sqlStamp(t time.Time) string { return t.UTC().Format("2006-01-02 15:04:05")
 // setClass stores a probed class for a test device.
 func setClass(t *testing.T, db *sql.DB, id string, c devclass.Class) {
 	t.Helper()
-	if err := queries.SetDeviceClass(db, id, c, devclass.ResourceFacts{}, time.Now()); err != nil {
+	if err := queries.SetDeviceClass(db, id, c, devclass.ResourceFacts{}, time.Now(), queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -251,7 +251,7 @@ func TestSweepNeighborsPerDeviceAndPause(t *testing.T) {
 		{"sw", "02:00:00:00:10:02", time.Hour},
 		{"held", "02:00:00:00:11:01", 30 * time.Hour},
 	} {
-		if err := queries.UpsertNeighbor(db, &queries.Neighbor{ID: n.dev + ":ether1:" + n.mac, DeviceID: n.dev, LocalInterface: "ether1", NeighborMAC: n.mac}); err != nil {
+		if err := queries.UpsertNeighbor(db, &queries.Neighbor{ID: n.dev + ":ether1:" + n.mac, DeviceID: n.dev, LocalInterface: "ether1", NeighborMAC: n.mac}, queries.Stamp{}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := db.Exec(`UPDATE neighbors SET last_seen = ? WHERE device_id = ? AND neighbor_mac = ?`, sqlStamp(now.Add(-n.age)), n.dev, n.mac); err != nil {

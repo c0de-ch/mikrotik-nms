@@ -21,7 +21,7 @@ type InterfaceState struct {
 	LastPolled        time.Time `json:"last_polled"`
 }
 
-func UpsertInterfaceState(db DBTX, s *InterfaceState) error {
+func UpsertInterfaceState(db DBTX, s *InterfaceState, at Stamp) error {
 	running := 0
 	if s.Running {
 		running = 1
@@ -38,7 +38,7 @@ func UpsertInterfaceState(db DBTX, s *InterfaceState) error {
 		`INSERT INTO interface_state (id, device_id, interface_name, interface_type,
 		   running, disabled, slave, last_link_up, last_link_down, flap_count_window,
 		   loop_protect_status, comment, last_polled)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))
 		 ON CONFLICT(device_id, interface_name) DO UPDATE SET
 		   interface_type=excluded.interface_type,
 		   running=excluded.running,
@@ -49,10 +49,10 @@ func UpsertInterfaceState(db DBTX, s *InterfaceState) error {
 		   flap_count_window=excluded.flap_count_window,
 		   loop_protect_status=excluded.loop_protect_status,
 		   comment=excluded.comment,
-		   last_polled=CURRENT_TIMESTAMP`,
+		   last_polled=excluded.last_polled`,
 		s.ID, s.DeviceID, s.InterfaceName, s.InterfaceType,
 		running, disabled, slave, s.LastLinkUp, s.LastLinkDown, s.FlapCountWindow,
-		s.LoopProtectStatus, s.Comment,
+		s.LoopProtectStatus, s.Comment, at.arg(),
 	)
 	return err
 }

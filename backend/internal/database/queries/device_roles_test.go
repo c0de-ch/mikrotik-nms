@@ -25,7 +25,7 @@ func TestDeviceRoleCounts(t *testing.T) {
 	}
 	for _, port := range []string{"ether1", "ether2", "ether3"} {
 		if err := UpsertBridgePortStatus(db, &BridgePortStatus{ID: uuid.NewString(), DeviceID: "sw", BridgeName: "bridge",
-			PortInterface: port}); err != nil {
+			PortInterface: port}, Stamp{}); err != nil {
 			t.Fatal(err)
 		}
 	}

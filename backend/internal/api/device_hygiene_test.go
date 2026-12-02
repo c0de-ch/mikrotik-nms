@@ -232,7 +232,7 @@ func TestDeviceHygieneView(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	_ = queries.UpsertDeviceFinding(s.db, &queries.DeviceFinding{DeviceID: d.ID, Kind: "parallel_api_poller", Severity: "warn", Detail: "user x from 198.51.100.2 via api"})
+	_ = queries.UpsertDeviceFinding(s.db, &queries.DeviceFinding{DeviceID: d.ID, Kind: "parallel_api_poller", Severity: "warn", Detail: "user x from 198.51.100.2 via api"}, queries.Stamp{})
 	s.auditor = &fakePassRunner{running: queries.AuditKindDiagnose, next: map[string]time.Time{queries.AuditKindDiagnose: now.Add(30 * time.Minute)}}
 
 	rec = hygieneCall(t, s.handleDeviceHygiene, http.MethodGet, d.ID, "viewer")
@@ -317,7 +317,7 @@ func TestNetworkHealthListsHygieneFindings(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	_ = queries.UpsertDeviceFinding(s.db, &queries.DeviceFinding{DeviceID: d.ID, Kind: "login_failure", Severity: "info", Detail: "user y"})
+	_ = queries.UpsertDeviceFinding(s.db, &queries.DeviceFinding{DeviceID: d.ID, Kind: "login_failure", Severity: "info", Detail: "user y"}, queries.Stamp{})
 
 	rec := httptest.NewRecorder()
 	s.handleNetworkHealth(rec, httptest.NewRequest(http.MethodGet, "/api/v1/network-health", nil))

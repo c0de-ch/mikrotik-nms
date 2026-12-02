@@ -24,7 +24,7 @@ func wifiHistoryRows(t *testing.T, db *sql.DB) []string {
 
 func cacheClient(t *testing.T, db *sql.DB, m queries.MACLookup) {
 	t.Helper()
-	if err := queries.UpsertMACLookup(db, &m); err != nil {
+	if err := queries.UpsertMACLookup(db, &m, queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 }

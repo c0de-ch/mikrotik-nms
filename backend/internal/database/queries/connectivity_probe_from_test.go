@@ -155,13 +155,13 @@ func TestResolveClientAddress(t *testing.T) {
 	if _, _, reason := ResolveClientAddress(db, watch); reason != "client not seen in ARP/DHCP (no mac_lookup entry)" {
 		t.Errorf("no entry: reason %q", reason)
 	}
-	if err := UpsertMACLookup(db, &MACLookup{MACAddress: mac, HostName: "laptop", Source: "arp"}); err != nil {
+	if err := UpsertMACLookup(db, &MACLookup{MACAddress: mac, HostName: "laptop", Source: "arp"}, Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, host, reason := ResolveClientAddress(db, watch); reason != "no known IP address for client" || host != "laptop" {
 		t.Errorf("no IP: host %q reason %q", host, reason)
 	}
-	if err := UpsertMACLookup(db, &MACLookup{MACAddress: mac, IPAddress: "192.0.2.101", Source: "arp", DeviceID: "sw-weak"}); err != nil {
+	if err := UpsertMACLookup(db, &MACLookup{MACAddress: mac, IPAddress: "192.0.2.101", Source: "arp", DeviceID: "sw-weak"}, Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	addr, host, reason := ResolveClientAddress(db, watch)

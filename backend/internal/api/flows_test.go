@@ -416,7 +416,7 @@ func TestFlowStatusMerge(t *testing.T) {
 		}}
 	f.s.flows = f.fake
 	if err := queries.UpsertMACLookup(f.db, &queries.MACLookup{MACAddress: "AA:00:00:00:00:99", IPAddress: "10.9.9.9",
-		HostName: "probe.lab.example", Source: "dhcp"}); err != nil {
+		HostName: "probe.lab.example", Source: "dhcp"}, queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	st = flowStatusResponse{}

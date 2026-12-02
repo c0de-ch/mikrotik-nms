@@ -110,7 +110,7 @@ func maxOf(xs []float64) float64 {
 func TestManagerWiresTheScheduler(t *testing.T) {
 	db := pollerTestDB(t)
 	mustCreateDevice(t, db, &queries.Device{ID: "sw", Identity: "sw", Address: "192.0.2.9", Status: "online"})
-	if err := queries.SetDeviceClass(db, "sw", devclass.C2, devclass.ResourceFacts{}, time.Now()); err != nil {
+	if err := queries.SetDeviceClass(db, "sw", devclass.C2, devclass.ResourceFacts{}, time.Now(), queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	for _, mode := range []string{config.DevschedOff, config.DevschedOn} {
@@ -152,7 +152,7 @@ func TestManagerWiresTheScheduler(t *testing.T) {
 func TestManagerWiresProtectMode(t *testing.T) {
 	db := pollerTestDB(t)
 	mustCreateDevice(t, db, &queries.Device{ID: "sw", Identity: "sw", Address: "192.0.2.9", Status: "online"})
-	if err := queries.SetDeviceClass(db, "sw", devclass.C1, devclass.ResourceFacts{}, time.Now()); err != nil {
+	if err := queries.SetDeviceClass(db, "sw", devclass.C1, devclass.ResourceFacts{}, time.Now(), queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	cfg := pollingOffConfig()

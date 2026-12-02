@@ -41,7 +41,7 @@ func TestAuditCriticalRule(t *testing.T) {
 	auditFinding(t, db, "ap", "device_mode_permissive", "info", "Device-mode", "allows fetch") // nothing critical
 	auditFinding(t, db, "rt", "snmp_open", "warn", "SNMP open", "1 community")                 // a warning is not an alert
 	// A critical finding that is not the audit's has its own rule.
-	if err := queries.UpsertDeviceFinding(db, &queries.DeviceFinding{DeviceID: "rt", Kind: "tls_pin_mismatch", Severity: "critical", Detail: "ab12"}); err != nil {
+	if err := queries.UpsertDeviceFinding(db, &queries.DeviceFinding{DeviceID: "rt", Kind: "tls_pin_mismatch", Severity: "critical", Detail: "ab12"}, queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 

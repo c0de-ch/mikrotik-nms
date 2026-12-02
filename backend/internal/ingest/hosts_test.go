@@ -79,7 +79,7 @@ func TestApplyBridgePresenceSeenMarksTheClientsOfTheDump(t *testing.T) {
 	db := dbtest.Open(t)
 	addDevices(t, db, "sw", "sw2")
 	for _, mac := range []string{"02:00:5E:10:00:01", "02:00:5E:10:00:02", "02:00:5E:10:00:03", "02:00:5E:10:00:04"} {
-		if err := queries.UpsertMACLookup(db, &queries.MACLookup{MACAddress: mac, IPAddress: "192.0.2.101", Source: "arp"}); err != nil {
+		if err := queries.UpsertMACLookup(db, &queries.MACLookup{MACAddress: mac, IPAddress: "192.0.2.101", Source: "arp"}, queries.Stamp{}); err != nil {
 			t.Fatal(err)
 		}
 	}

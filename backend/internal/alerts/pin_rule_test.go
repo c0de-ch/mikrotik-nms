@@ -36,7 +36,7 @@ func TestTLSPinMismatchRule(t *testing.T) {
 		{DeviceID: "d4", Kind: queries.FindingTLSPinMismatch, Severity: "critical", Detail: older},
 		{DeviceID: "d5", Kind: RuleParallelAPIPoller, Severity: "warn", Detail: "user other from 192.0.2.50 via api"},
 	} {
-		if err := queries.UpsertDeviceFinding(db, &f); err != nil {
+		if err := queries.UpsertDeviceFinding(db, &f, queries.Stamp{}); err != nil {
 			t.Fatal(err)
 		}
 	}

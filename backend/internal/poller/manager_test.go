@@ -103,7 +103,7 @@ func TestGatewayAttachmentFromPortHosts(t *testing.T) {
 	if err := queries.ReplaceDeviceUplinks(db, "r1", []queries.DeviceUplink{{DeviceID: "r1", Kind: "default-route", Interface: "ether1", GatewayIP: gwIP}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := queries.UpsertMACLookup(db, &queries.MACLookup{MACAddress: gwMAC, IPAddress: gwIP, Source: "arp"}); err != nil {
+	if err := queries.UpsertMACLookup(db, &queries.MACLookup{MACAddress: gwMAC, IPAddress: gwIP, Source: "arp"}, queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC().Truncate(time.Second)

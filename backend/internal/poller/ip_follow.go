@@ -322,7 +322,7 @@ func (m *Manager) proposeMove(mv AddressMove, identity string, now time.Time) {
 		Severity:   "warn",
 		MACAddress: mv.MAC,
 		Message:    msg,
-	}); err != nil {
+	}, queries.Stamp{}); err != nil {
 		log.Printf("poller: record the address proposal of %s: %v", mv.DeviceID, err)
 	}
 	m.hub.Publish("network.health.event", map[string]any{
@@ -479,7 +479,7 @@ func VerifyAndCommitAddressMove(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, mv
 		Severity:   "warn",
 		MACAddress: mv.MAC,
 		Message:    summary,
-	}); err != nil {
+	}, queries.Stamp{}); err != nil {
 		log.Printf("poller: record the address move of %s: %v", dev.ID, err)
 	}
 	hub.Publish("network.health.event", map[string]any{
@@ -502,7 +502,7 @@ func recordMoveRejection(db *sql.DB, mv AddressMove, reason string) {
 		Severity:   "warn",
 		MACAddress: mv.MAC,
 		Message:    fmt.Sprintf("rejected move %s → %s: %s", mv.OldAddr, mv.NewAddr, reason),
-	}); err != nil {
+	}, queries.Stamp{}); err != nil {
 		log.Printf("poller: auto-follow: record rejection for %s: %v", mv.DeviceID, err)
 	}
 }

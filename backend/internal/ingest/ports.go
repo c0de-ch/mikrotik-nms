@@ -11,9 +11,9 @@ import (
 
 // ApplyInterfacesSeen applies a device's interface inventory changes
 // (edgeproto.KindInterfacesSeen; queries.SyncInterfaces): every row in
-// Upserts is inserted or updated (last_updated CURRENT_TIMESTAMP), then, when
+// Upserts is inserted or updated (last_updated stamped at), then, when
 // Keep is not empty, the device's rows of any other name are deleted.
-func ApplyInterfacesSeen(tx queries.DBTX, o edgeproto.Observation) error {
+func ApplyInterfacesSeen(tx queries.DBTX, o edgeproto.Observation, at queries.Stamp) error {
 	s, ok := o.Body.(edgeproto.InterfacesSeen)
 	if !ok {
 		return fmt.Errorf("ingest: %s %q: body is %T, want edgeproto.InterfacesSeen", o.Kind, o.Subject, o.Body)
@@ -29,7 +29,7 @@ func ApplyInterfacesSeen(tx queries.DBTX, o edgeproto.Observation) error {
 			MACAddress: i.MAC, MTU: &mtu, Running: i.Running, Disabled: i.Disabled, Comment: i.Comment,
 		})
 	}
-	pruned, err := queries.SyncInterfaces(tx, o.Subject, upserts, s.Keep)
+	pruned, err := queries.SyncInterfaces(tx, o.Subject, upserts, s.Keep, at)
 	if err != nil {
 		return fmt.Errorf("ingest: interfaces of %s: %w", o.Subject, err)
 	}

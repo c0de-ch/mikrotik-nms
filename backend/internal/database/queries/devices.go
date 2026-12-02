@@ -227,7 +227,7 @@ func ListDevices(db *sql.DB) ([]Device, error) {
 // SetDeviceClass caches the class a /system/resource probe derived, with the
 // facts behind it. cpu_mhz_max only ever grows: cpu-frequency is the current
 // (possibly scaled-down) frequency, and the class wants the nominal one.
-func SetDeviceClass(db DBTX, id string, class devclass.Class, facts devclass.ResourceFacts, probedAt time.Time) error {
+func SetDeviceClass(db DBTX, id string, class devclass.Class, facts devclass.ResourceFacts, probedAt time.Time, at Stamp) error {
 	var cpuCount, mhz any
 	if facts.CPUCount > 0 {
 		cpuCount = facts.CPUCount
@@ -239,9 +239,9 @@ func SetDeviceClass(db DBTX, id string, class devclass.Class, facts devclass.Res
 		`UPDATE devices SET device_class=?, class_probed_at=?,
 		        cpu_count=COALESCE(?, cpu_count),
 		        cpu_mhz_max=MAX(COALESCE(?, 0), COALESCE(cpu_mhz_max, 0)),
-		        updated_at=CURRENT_TIMESTAMP
+		        updated_at=COALESCE(?, CURRENT_TIMESTAMP)
 		 WHERE id=?`,
-		string(class), probedAt.UTC(), cpuCount, mhz, id,
+		string(class), probedAt.UTC(), cpuCount, mhz, at.arg(), id,
 	)
 	return err
 }
@@ -336,12 +336,12 @@ func UpdateDeviceAddressIfUnchanged(db *sql.DB, id, oldAddr, newAddr string) (bo
 	return n == 1, nil
 }
 
-func UpdateDeviceHealth(db DBTX, id string, status string, cpuLoad *int, memUsed, memTotal *int64, uptime *string, lastError *string) error {
+func UpdateDeviceHealth(db DBTX, id string, status string, cpuLoad *int, memUsed, memTotal *int64, uptime *string, lastError *string, at Stamp) error {
 	_, err := db.Exec(
 		`UPDATE devices SET status=?, cpu_load=?, memory_used=?, memory_total=?, uptime=?,
-		        last_seen=CURRENT_TIMESTAMP, last_error=?, updated_at=CURRENT_TIMESTAMP
+		        last_seen=COALESCE(?, CURRENT_TIMESTAMP), last_error=?, updated_at=COALESCE(?, CURRENT_TIMESTAMP)
 		 WHERE id=?`,
-		status, cpuLoad, memUsed, memTotal, uptime, lastError, id,
+		status, cpuLoad, memUsed, memTotal, uptime, at.arg(), lastError, at.arg(), id,
 	)
 	return err
 }
@@ -351,12 +351,12 @@ func UpdateDeviceHealth(db DBTX, id string, status string, cpuLoad *int, memUsed
 // liveness poll only proves the device is up; the heavier info poll refreshes
 // the stats on its own (longer) cycle, so this keeps the last-known values
 // intact instead of blanking them every health tick.
-func MarkDeviceOnline(db DBTX, id string) error {
+func MarkDeviceOnline(db DBTX, id string, at Stamp) error {
 	_, err := db.Exec(
-		`UPDATE devices SET status='online', last_seen=CURRENT_TIMESTAMP,
-		        last_error=NULL, updated_at=CURRENT_TIMESTAMP
+		`UPDATE devices SET status='online', last_seen=COALESCE(?, CURRENT_TIMESTAMP),
+		        last_error=NULL, updated_at=COALESCE(?, CURRENT_TIMESTAMP)
 		 WHERE id=?`,
-		id,
+		at.arg(), at.arg(), id,
 	)
 	return err
 }
@@ -381,17 +381,17 @@ func MarkDeviceUnreachable(db *sql.DB, id, status string, lastError *string) err
 // written with (CURRENT_TIMESTAMP), in the statement that stores it. It
 // returns the status stored and last_seen; sql.ErrNoRows when the device is
 // gone.
-func MarkDeviceUnreachableAfter(db DBTX, id string, grace time.Duration, lastError *string) (status string, lastSeen *time.Time, err error) {
+func MarkDeviceUnreachableAfter(db DBTX, id string, grace time.Duration, lastError *string, at Stamp) (status string, lastSeen *time.Time, err error) {
 	var seen sql.NullTime
 	err = db.QueryRow(
 		`UPDATE devices SET
 		    status = CASE WHEN last_seen IS NOT NULL
-		                   AND replace(substr(last_seen, 1, 19), 'T', ' ') > datetime('now', ?)
+		                   AND replace(substr(last_seen, 1, 19), 'T', ' ') > datetime(COALESCE(?, 'now'), ?)
 		              THEN 'unknown' ELSE 'offline' END,
-		    last_error=?, updated_at=CURRENT_TIMESTAMP
+		    last_error=?, updated_at=COALESCE(?, CURRENT_TIMESTAMP)
 		 WHERE id=?
 		 RETURNING status, last_seen`,
-		fmt.Sprintf("-%d seconds", int64(grace/time.Second)), lastError, id,
+		at.arg(), fmt.Sprintf("-%d seconds", int64(grace/time.Second)), lastError, at.arg(), id,
 	).Scan(&status, &seen)
 	if err != nil {
 		return "", nil, err
@@ -403,12 +403,12 @@ func MarkDeviceUnreachableAfter(db DBTX, id string, grace time.Duration, lastErr
 	return status, lastSeen, nil
 }
 
-func UpdateDeviceInfo(db DBTX, id, platform, board, rosVersion, fwVersion, arch string) error {
+func UpdateDeviceInfo(db DBTX, id, platform, board, rosVersion, fwVersion, arch string, at Stamp) error {
 	_, err := db.Exec(
 		`UPDATE devices SET platform=?, board=?, ros_version=?, firmware_version=?, architecture=?,
-		        updated_at=CURRENT_TIMESTAMP
+		        updated_at=COALESCE(?, CURRENT_TIMESTAMP)
 		 WHERE id=?`,
-		platform, board, rosVersion, fwVersion, arch, id,
+		platform, board, rosVersion, fwVersion, arch, at.arg(), id,
 	)
 	return err
 }
