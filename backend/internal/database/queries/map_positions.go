@@ -43,24 +43,21 @@ func ListMapPositions(db *sql.DB) (map[string]MapPosition, time.Time, error) {
 
 // ReplaceMapPositions makes positions the saved layout: every node in it is
 // stored, every other row removed, in one transaction.
-func ReplaceMapPositions(db *sql.DB, positions map[string]MapPosition, by string, now time.Time) error {
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec(`DELETE FROM map_positions`); err != nil {
-		return err
-	}
-	for id, p := range positions {
-		if _, err := tx.Exec(
-			`INSERT INTO map_positions (node_id, x, y, updated_at, updated_by) VALUES (?, ?, ?, ?, ?)`,
-			id, p.X, p.Y, now.Unix(), by,
-		); err != nil {
+func ReplaceMapPositions(db DBTX, positions map[string]MapPosition, by string, now time.Time) error {
+	return inOwnTx(db, func(tx DBTX) error {
+		if _, err := tx.Exec(`DELETE FROM map_positions`); err != nil {
 			return err
 		}
-	}
-	return tx.Commit()
+		for id, p := range positions {
+			if _, err := tx.Exec(
+				`INSERT INTO map_positions (node_id, x, y, updated_at, updated_by) VALUES (?, ?, ?, ?, ?)`,
+				id, p.X, p.Y, now.Unix(), by,
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // ClearMapPositions removes the saved layout.

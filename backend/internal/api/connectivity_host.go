@@ -88,7 +88,9 @@ func (s *Server) runHostPing(w http.ResponseWriter, r *http.Request, t *queries.
 	if t.Kind == "client" {
 		addr, _, reason := queries.ResolveClientAddress(s.db, t)
 		if addr != "" && addr != t.Address {
-			_ = queries.UpdatePingTargetAddress(s.db, t.ID, addr)
+			if err := queries.UpdatePingTargetAddress(s.db, t.ID, addr); err != nil {
+				log.Printf("api: cache the address of watch %s: %v", t.ID, err)
+			}
 		}
 		if reason != "" {
 			writeError(w, http.StatusConflict, "cannot probe client: "+reason)

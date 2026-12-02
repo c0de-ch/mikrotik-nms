@@ -136,75 +136,74 @@ func AddFlowSenderDrops(db *sql.DB, address string, datagrams int64, lastSeen ti
 // watch that began when it was accepted ends) and leaves a tombstone for its
 // address in the same transaction: the sender stays blocked until an admin
 // unblocks or re-adds it. ErrFlowNotFound.
-func DeleteFlowExporterBlocking(db *sql.DB, id int64, reason, by string, now time.Time) (*FlowSenderPolicy, error) {
-	tx, err := db.Begin()
+func DeleteFlowExporterBlocking(db DBTX, id int64, reason, by string, now time.Time) (*FlowSenderPolicy, error) {
+	var p *FlowSenderPolicy
+	err := inOwnTx(db, func(tx DBTX) error {
+		e, err := scanFlowExporter(tx.QueryRow(`SELECT `+flowExporterCols+` FROM flow_exporters WHERE id = ?`, id))
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrFlowNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM flow_exporters WHERE id = ?`, id); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(deleteWatchOfExporter, id); err != nil {
+			return err
+		}
+		// A stale row for this address (it could not be seen while the exporter
+		// existed) must not keep its old reason.
+		if _, err := tx.Exec(`DELETE FROM flow_sender_policy WHERE address = ?`, e.Address); err != nil {
+			return err
+		}
+		p = &FlowSenderPolicy{Address: e.Address, Policy: FlowPolicyBlocked, Reason: reason, Source: FlowBlockDeleted,
+			Name: e.Name, Kind: e.Kind, DeviceID: e.DeviceID, CreatedBy: by, CreatedAt: now}
+		_, err = insertFlowSenderPolicy(tx, p)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = tx.Rollback() }()
-	e, err := scanFlowExporter(tx.QueryRow(`SELECT `+flowExporterCols+` FROM flow_exporters WHERE id = ?`, id))
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrFlowNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	if _, err := tx.Exec(`DELETE FROM flow_exporters WHERE id = ?`, id); err != nil {
-		return nil, err
-	}
-	if _, err := tx.Exec(deleteWatchOfExporter, id); err != nil {
-		return nil, err
-	}
-	// A stale row for this address (it could not be seen while the exporter
-	// existed) must not keep its old reason.
-	if _, err := tx.Exec(`DELETE FROM flow_sender_policy WHERE address = ?`, e.Address); err != nil {
-		return nil, err
-	}
-	p := &FlowSenderPolicy{Address: e.Address, Policy: FlowPolicyBlocked, Reason: reason, Source: FlowBlockDeleted,
-		Name: e.Name, Kind: e.Kind, DeviceID: e.DeviceID, CreatedBy: by, CreatedAt: now}
-	if _, err := insertFlowSenderPolicy(tx, p); err != nil {
-		return nil, err
-	}
-	return p, tx.Commit()
+	return p, nil
 }
 
 // CreateFlowExporterChecked is CreateFlowExporter for an admin's request: it
 // refuses a blocked address with ErrFlowSenderBlocked unless unblock is set,
 // in which case the block is removed in the same transaction.
-func CreateFlowExporterChecked(db *sql.DB, e *FlowExporter, unblock bool) (int64, error) {
-	tx, err := db.Begin()
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	var blocked int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM flow_sender_policy WHERE address = ?`, e.Address).Scan(&blocked); err != nil {
-		return 0, err
-	}
-	if blocked > 0 {
-		if !unblock {
-			return 0, ErrFlowSenderBlocked
+func CreateFlowExporterChecked(db DBTX, e *FlowExporter, unblock bool) (int64, error) {
+	var id int64
+	err := inOwnTx(db, func(tx DBTX) error {
+		var blocked int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM flow_sender_policy WHERE address = ?`, e.Address).Scan(&blocked); err != nil {
+			return err
 		}
-		if _, err := tx.Exec(`DELETE FROM flow_sender_policy WHERE address = ?`, e.Address); err != nil {
-			return 0, err
+		if blocked > 0 {
+			if !unblock {
+				return ErrFlowSenderBlocked
+			}
+			if _, err := tx.Exec(`DELETE FROM flow_sender_policy WHERE address = ?`, e.Address); err != nil {
+				return err
+			}
 		}
-	}
-	res, err := tx.Exec(
-		`INSERT INTO flow_exporters (name, address, kind, device_id, enabled, auto, sampling_override, nat_addresses)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		e.Name, e.Address, e.Kind, nullString(e.DeviceID), boolInt(e.Enabled), boolInt(e.Auto),
-		e.SamplingOverride, formatAddrCSV(e.NATAddresses))
-	if isUniqueViolation(err) {
-		return 0, ErrFlowExporterExists
-	}
+		res, err := tx.Exec(
+			`INSERT INTO flow_exporters (name, address, kind, device_id, enabled, auto, sampling_override, nat_addresses)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			e.Name, e.Address, e.Kind, nullString(e.DeviceID), boolInt(e.Enabled), boolInt(e.Auto),
+			e.SamplingOverride, formatAddrCSV(e.NATAddresses))
+		if isUniqueViolation(err) {
+			return ErrFlowExporterExists
+		}
+		if err != nil {
+			return err
+		}
+		id, err = res.LastInsertId()
+		return err
+	})
 	if err != nil {
 		return 0, err
 	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return 0, err
-	}
-	return id, tx.Commit()
+	return id, nil
 }
 
 // ---- export checks ----

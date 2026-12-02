@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -156,6 +157,57 @@ func TestApproveAddressProposal_StaleAddress(t *testing.T) {
 	p, _ := queries.GetAddressProposal(f.s.db, f.id)
 	if p.Status != queries.ProposalSuperseded {
 		t.Fatalf("status = %s, want superseded", p.Status)
+	}
+}
+
+// failProposalWrites makes every later change of a proposal fail, as a full
+// disk would.
+func (f *proposalFixture) failProposalWrites() {
+	f.t.Helper()
+	if _, err := f.s.db.Exec(`CREATE TRIGGER proposals_fail BEFORE UPDATE ON device_address_proposals
+		BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END`); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// A committed move the proposal cannot record is not answered as done, nor
+// undone: 500 naming the move, the device re-pointed, the audit log has it,
+// and the proposal stays pending (the next topology pass supersedes it).
+func TestApproveAddressProposal_OutcomeNotStored(t *testing.T) {
+	f := newProposalFixture(t)
+	f.fake.Reply("/system/resource/print", map[string]string{"board-name": "cAP ax", "version": "7.16"})
+	f.fake.Reply("/interface/print", map[string]string{"name": "ether1", "type": "ether", "mac-address": "04:F4:1C:00:00:56"})
+	f.failProposalWrites()
+
+	rec, _ := f.post("approve")
+	if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "the device was moved") {
+		t.Fatalf("approve = %d %s, want 500 naming the move", rec.Code, rec.Body.String())
+	}
+	if got := f.address(); got != f.fake.Host {
+		t.Fatalf("address = %s, want the committed %s", got, f.fake.Host)
+	}
+	if a := f.auditActions(); len(a) != 1 || a[0] != "address_move_approved" {
+		t.Fatalf("audit = %v", a)
+	}
+	if p, _ := queries.GetAddressProposal(f.s.db, f.id); p.Status != queries.ProposalPending {
+		t.Fatalf("status = %s, want pending", p.Status)
+	}
+}
+
+// A stale proposal that cannot be superseded is a 500, not a 409 that says
+// it was.
+func TestApproveAddressProposal_SupersedeNotStored(t *testing.T) {
+	f := newProposalFixture(t)
+	if _, err := f.s.db.Exec(`UPDATE devices SET address = '192.0.2.99' WHERE id = 'd1'`); err != nil {
+		t.Fatal(err)
+	}
+	f.failProposalWrites()
+	rec, _ := f.post("approve")
+	if rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "proposal superseded") {
+		t.Fatalf("approve = %d %s, want 500 that does not claim the supersede", rec.Code, rec.Body.String())
+	}
+	if f.fake.Conns() != 0 {
+		t.Fatal("a stale proposal reached the device")
 	}
 }
 

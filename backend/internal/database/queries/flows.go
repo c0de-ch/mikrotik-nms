@@ -361,35 +361,32 @@ func ListFlowIfaces(db *sql.DB, exporterID int64) ([]FlowIface, error) {
 // parent) in one transaction. Rows an admin named (source=manual) keep their
 // name and role and only get type, vlan_id and parent updated. last_seen and
 // hint are never touched. ifIndex 0 ("local") is skipped.
-func UpsertDeviceFlowIfaces(db *sql.DB, exporterID int64, ifs []FlowIface) error {
+func UpsertDeviceFlowIfaces(db DBTX, exporterID int64, ifs []FlowIface) error {
 	if len(ifs) == 0 {
 		return nil
 	}
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	stmt, err := tx.Prepare(
-		`INSERT INTO flow_exporter_ifaces (exporter_id, if_index, name, type, vlan_id, parent, source)
-		 VALUES (?, ?, ?, ?, ?, ?, 'device')
-		 ON CONFLICT(exporter_id, if_index) DO UPDATE SET
-		    type = excluded.type, vlan_id = excluded.vlan_id, parent = excluded.parent,
-		    name = CASE WHEN flow_exporter_ifaces.source = 'manual' THEN flow_exporter_ifaces.name ELSE excluded.name END,
-		    source = CASE WHEN flow_exporter_ifaces.source = 'manual' THEN 'manual' ELSE 'device' END`)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-	for _, f := range ifs {
-		if f.IfIndex == 0 {
-			continue
-		}
-		if _, err := stmt.Exec(exporterID, int64(f.IfIndex), f.Name, f.Type, f.VLANID, f.Parent); err != nil {
+	return inOwnTx(db, func(tx DBTX) error {
+		stmt, err := tx.Prepare(
+			`INSERT INTO flow_exporter_ifaces (exporter_id, if_index, name, type, vlan_id, parent, source)
+			 VALUES (?, ?, ?, ?, ?, ?, 'device')
+			 ON CONFLICT(exporter_id, if_index) DO UPDATE SET
+			    type = excluded.type, vlan_id = excluded.vlan_id, parent = excluded.parent,
+			    name = CASE WHEN flow_exporter_ifaces.source = 'manual' THEN flow_exporter_ifaces.name ELSE excluded.name END,
+			    source = CASE WHEN flow_exporter_ifaces.source = 'manual' THEN 'manual' ELSE 'device' END`)
+		if err != nil {
 			return err
 		}
-	}
-	return tx.Commit()
+		defer stmt.Close()
+		for _, f := range ifs {
+			if f.IfIndex == 0 {
+				continue
+			}
+			if _, err := stmt.Exec(exporterID, int64(f.IfIndex), f.Name, f.Type, f.VLANID, f.Parent); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // FlowIfaceSeen is one ifIndex the collector saw bytes on.
@@ -402,37 +399,34 @@ type FlowIfaceSeen struct {
 // first_seen=at) and, for every entry, raises last_seen to at, sets
 // first_seen=at when it is still 0 (device-synced rows) and replaces the hint
 // when the given hint is non-empty. ifIndex 0 is skipped.
-func TouchFlowIfaces(db *sql.DB, exporterID int64, seen []FlowIfaceSeen, at time.Time) error {
+func TouchFlowIfaces(db DBTX, exporterID int64, seen []FlowIfaceSeen, at time.Time) error {
 	if len(seen) == 0 {
 		return nil
 	}
 	ts := unixOf(at)
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	stmt, err := tx.Prepare(
-		`INSERT INTO flow_exporter_ifaces (exporter_id, if_index, source, hint, first_seen, last_seen)
-		 VALUES (?, ?, 'learned', ?, ?, ?)
-		 ON CONFLICT(exporter_id, if_index) DO UPDATE SET
-		    last_seen = MAX(flow_exporter_ifaces.last_seen, excluded.last_seen),
-		    first_seen = CASE WHEN flow_exporter_ifaces.first_seen = 0 THEN excluded.first_seen
-		                      ELSE flow_exporter_ifaces.first_seen END,
-		    hint = CASE WHEN excluded.hint != '' THEN excluded.hint ELSE flow_exporter_ifaces.hint END`)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-	for _, s := range seen {
-		if s.IfIndex == 0 {
-			continue
-		}
-		if _, err := stmt.Exec(exporterID, int64(s.IfIndex), s.Hint, ts, ts); err != nil {
+	return inOwnTx(db, func(tx DBTX) error {
+		stmt, err := tx.Prepare(
+			`INSERT INTO flow_exporter_ifaces (exporter_id, if_index, source, hint, first_seen, last_seen)
+			 VALUES (?, ?, 'learned', ?, ?, ?)
+			 ON CONFLICT(exporter_id, if_index) DO UPDATE SET
+			    last_seen = MAX(flow_exporter_ifaces.last_seen, excluded.last_seen),
+			    first_seen = CASE WHEN flow_exporter_ifaces.first_seen = 0 THEN excluded.first_seen
+			                      ELSE flow_exporter_ifaces.first_seen END,
+			    hint = CASE WHEN excluded.hint != '' THEN excluded.hint ELSE flow_exporter_ifaces.hint END`)
+		if err != nil {
 			return err
 		}
-	}
-	return tx.Commit()
+		defer stmt.Close()
+		for _, s := range seen {
+			if s.IfIndex == 0 {
+				continue
+			}
+			if _, err := stmt.Exec(exporterID, int64(s.IfIndex), s.Hint, ts, ts); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // SetFlowIfaceManual upserts name and role with source=manual. name == "" and
@@ -665,45 +659,46 @@ func EnsureNativeFlowPoint(db *sql.DB, p *FlowPoint) (created bool, err error) {
 // EnsureNativeFlowPoints is EnsureNativeFlowPoint for several points in one
 // transaction; created[i] reports whether ps[i] was inserted. A point
 // without a usable ifIndex fails the whole batch.
-func EnsureNativeFlowPoints(db *sql.DB, ps []FlowPoint) (created []bool, err error) {
+func EnsureNativeFlowPoints(db DBTX, ps []FlowPoint) (created []bool, err error) {
 	created = make([]bool, len(ps))
 	if len(ps) == 0 {
 		return created, nil
 	}
-	tx, err := db.Begin()
+	err = inOwnTx(db, func(tx DBTX) error {
+		stmt, err := tx.Prepare(
+			`INSERT OR IGNORE INTO flow_points (exporter_id, name, kind, if_indexes, facing, port_side, device_id, iface,
+			    local_internal, exclude_attach, note, auto, enabled)
+			 VALUES (?, ?, 'native', ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for i, p := range ps {
+			ifs := canonicalIfIndexes(p.IfIndexes)
+			if len(ifs) == 0 {
+				return errNoIfIndexes
+			}
+			excl, err := formatExcludeAttach(p.ExcludeAttach)
+			if err != nil {
+				return err
+			}
+			res, err := stmt.Exec(p.ExporterID, p.Name, formatIfIndexes(ifs), p.Facing, p.PortSide, nullString(p.DeviceID),
+				p.Iface, boolInt(p.LocalInternal), excl, p.Note, boolInt(p.Enabled))
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			created[i] = n > 0
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = tx.Rollback() }()
-	stmt, err := tx.Prepare(
-		`INSERT OR IGNORE INTO flow_points (exporter_id, name, kind, if_indexes, facing, port_side, device_id, iface,
-		    local_internal, exclude_attach, note, auto, enabled)
-		 VALUES (?, ?, 'native', ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	for i, p := range ps {
-		ifs := canonicalIfIndexes(p.IfIndexes)
-		if len(ifs) == 0 {
-			return nil, errNoIfIndexes
-		}
-		excl, err := formatExcludeAttach(p.ExcludeAttach)
-		if err != nil {
-			return nil, err
-		}
-		res, err := stmt.Exec(p.ExporterID, p.Name, formatIfIndexes(ifs), p.Facing, p.PortSide, nullString(p.DeviceID),
-			p.Iface, boolInt(p.LocalInternal), excl, p.Note, boolInt(p.Enabled))
-		if err != nil {
-			return nil, err
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return nil, err
-		}
-		created[i] = n > 0
-	}
-	return created, tx.Commit()
+	return created, nil
 }
 
 // UpdateAutoFlowPoint rewrites name, facing, port_side, device_id and iface
@@ -790,54 +785,50 @@ type FlowMeta struct {
 // are summed (sampling = MAX), so a minute flushed twice (shutdown, then
 // restart) accumulates instead of being overwritten. Buckets are truncated
 // to the minute.
-func InsertFlows1m(db *sql.DB, rows []FlowRow, meta []FlowMeta) error {
+func InsertFlows1m(db DBTX, rows []FlowRow, meta []FlowMeta) error {
 	if len(rows) == 0 && len(meta) == 0 {
 		return nil
 	}
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	if len(rows) > 0 {
-		stmt, err := tx.Prepare(
-			`INSERT INTO flow_1m (exporter_id, bucket, in_if, out_if, src, dst, proto, port, bytes, packets, flows)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			 ON CONFLICT(exporter_id, bucket, in_if, out_if, src, dst, proto, port) DO UPDATE SET
-			    bytes = bytes + excluded.bytes, packets = packets + excluded.packets, flows = flows + excluded.flows`)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
-		for _, r := range rows {
-			if _, err := stmt.Exec(r.ExporterID, r.Bucket.UTC().Truncate(time.Minute).Unix(), int64(r.InIf),
-				int64(r.OutIf), FlowIPBlob(r.Src), FlowIPBlob(r.Dst), int64(r.Proto), int64(r.Port),
-				r.Bytes, r.Packets, r.Flows); err != nil {
+	return inOwnTx(db, func(tx DBTX) error {
+		if len(rows) > 0 {
+			stmt, err := tx.Prepare(
+				`INSERT INTO flow_1m (exporter_id, bucket, in_if, out_if, src, dst, proto, port, bytes, packets, flows)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				 ON CONFLICT(exporter_id, bucket, in_if, out_if, src, dst, proto, port) DO UPDATE SET
+				    bytes = bytes + excluded.bytes, packets = packets + excluded.packets, flows = flows + excluded.flows`)
+			if err != nil {
 				return err
 			}
-		}
-	}
-	if len(meta) > 0 {
-		stmt, err := tx.Prepare(
-			`INSERT INTO flow_1m_meta (exporter_id, bucket, datagrams, records, bytes, sampling, overflow, late)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-			 ON CONFLICT(exporter_id, bucket) DO UPDATE SET
-			    datagrams = datagrams + excluded.datagrams, records = records + excluded.records,
-			    bytes = bytes + excluded.bytes, sampling = MAX(sampling, excluded.sampling),
-			    overflow = overflow + excluded.overflow, late = late + excluded.late`)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
-		for _, m := range meta {
-			if _, err := stmt.Exec(m.ExporterID, m.Bucket.UTC().Truncate(time.Minute).Unix(), m.Datagrams,
-				m.Records, m.Bytes, m.Sampling, m.Overflow, m.Late); err != nil {
-				return err
+			defer stmt.Close()
+			for _, r := range rows {
+				if _, err := stmt.Exec(r.ExporterID, r.Bucket.UTC().Truncate(time.Minute).Unix(), int64(r.InIf),
+					int64(r.OutIf), FlowIPBlob(r.Src), FlowIPBlob(r.Dst), int64(r.Proto), int64(r.Port),
+					r.Bytes, r.Packets, r.Flows); err != nil {
+					return err
+				}
 			}
 		}
-	}
-	return tx.Commit()
+		if len(meta) > 0 {
+			stmt, err := tx.Prepare(
+				`INSERT INTO flow_1m_meta (exporter_id, bucket, datagrams, records, bytes, sampling, overflow, late)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+				 ON CONFLICT(exporter_id, bucket) DO UPDATE SET
+				    datagrams = datagrams + excluded.datagrams, records = records + excluded.records,
+				    bytes = bytes + excluded.bytes, sampling = MAX(sampling, excluded.sampling),
+				    overflow = overflow + excluded.overflow, late = late + excluded.late`)
+			if err != nil {
+				return err
+			}
+			defer stmt.Close()
+			for _, m := range meta {
+				if _, err := stmt.Exec(m.ExporterID, m.Bucket.UTC().Truncate(time.Minute).Unix(), m.Datagrams,
+					m.Records, m.Bytes, m.Sampling, m.Overflow, m.Late); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
 }
 
 // flowAggKey identifies a conversation inside one bucket (addresses in their
@@ -890,101 +881,43 @@ func keyAddr(b [16]byte, ok bool) netip.Addr {
 // bytes (ties: key bytes ascending) kept plus one exact "other" row holding
 // the rest (existing 1m other rows fold into it). Meta is summed (sampling =
 // MAX) with minutes = the count of 1m meta rows. Idempotent.
-func RollupFlows1h(db *sql.DB, exporterID int64, hour time.Time, topN int) error {
+func RollupFlows1h(db DBTX, exporterID int64, hour time.Time, topN int) error {
 	hour = hour.UTC().Truncate(time.Hour)
 	from, to := hour.Unix(), hour.Add(time.Hour).Unix()
 	topN = max(topN, 1)
 
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	// Delete first: it takes the write lock before the reads, so the
-	// transaction never has to upgrade a stale read snapshot (SQLITE_BUSY).
-	if _, err := tx.Exec(`DELETE FROM flow_1h WHERE exporter_id = ? AND bucket = ?`, exporterID, from); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`DELETE FROM flow_1h_meta WHERE exporter_id = ? AND bucket = ?`, exporterID, from); err != nil {
-		return err
-	}
-
-	sums := make(map[flowAggKey]*flowSums)
-	others := make(map[flowPair]*flowSums)
-	rows, err := tx.Query(
-		`SELECT in_if, out_if, src, dst, proto, port, bytes, packets, flows FROM flow_1m
-		 WHERE exporter_id = ? AND bucket >= ? AND bucket < ?`, exporterID, from, to)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var (
-			inIf, outIf, proto, port int64
-			src, dst                 []byte
-			s                        flowSums
-		)
-		if err := rows.Scan(&inIf, &outIf, &src, &dst, &proto, &port, &s.bytes, &s.packets, &s.flows); err != nil {
-			rows.Close()
+	return inOwnTx(db, func(tx DBTX) error {
+		// Delete first: it takes the write lock before the reads, so the
+		// transaction never has to upgrade a stale read snapshot (SQLITE_BUSY).
+		if _, err := tx.Exec(`DELETE FROM flow_1h WHERE exporter_id = ? AND bucket = ?`, exporterID, from); err != nil {
 			return err
 		}
-		pair := flowPair{uint32(inIf), uint32(outIf)}
-		sa, sok := addr16(FlowBlobIP(src))
-		da, dok := addr16(FlowBlobIP(dst))
-		if !sok && !dok {
-			acc := others[pair]
-			if acc == nil {
-				acc = &flowSums{}
-				others[pair] = acc
-			}
-			acc.bytes, acc.packets, acc.flows = acc.bytes+s.bytes, acc.packets+s.packets, acc.flows+s.flows
-			continue
+		if _, err := tx.Exec(`DELETE FROM flow_1h_meta WHERE exporter_id = ? AND bucket = ?`, exporterID, from); err != nil {
+			return err
 		}
-		k := flowAggKey{inIf: pair.inIf, outIf: pair.outIf, src: sa, srcOK: sok, dst: da, dstOK: dok,
-			proto: uint8(proto), port: uint16(port)}
-		acc := sums[k]
-		if acc == nil {
-			acc = &flowSums{}
-			sums[k] = acc
+
+		sums := make(map[flowAggKey]*flowSums)
+		others := make(map[flowPair]*flowSums)
+		rows, err := tx.Query(
+			`SELECT in_if, out_if, src, dst, proto, port, bytes, packets, flows FROM flow_1m
+			 WHERE exporter_id = ? AND bucket >= ? AND bucket < ?`, exporterID, from, to)
+		if err != nil {
+			return err
 		}
-		acc.bytes, acc.packets, acc.flows = acc.bytes+s.bytes, acc.packets+s.packets, acc.flows+s.flows
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-
-	var meta FlowMeta
-	if err := tx.QueryRow(
-		`SELECT COUNT(*), COALESCE(SUM(datagrams), 0), COALESCE(SUM(records), 0), COALESCE(SUM(bytes), 0),
-		        COALESCE(MAX(sampling), 0), COALESCE(SUM(overflow), 0), COALESCE(SUM(late), 0)
-		 FROM flow_1m_meta WHERE exporter_id = ? AND bucket >= ? AND bucket < ?`, exporterID, from, to,
-	).Scan(&meta.Minutes, &meta.Datagrams, &meta.Records, &meta.Bytes, &meta.Sampling, &meta.Overflow, &meta.Late); err != nil {
-		return err
-	}
-
-	// Per pair: top topN by bytes, the rest into the pair's other row.
-	byPair := make(map[flowPair][]flowAggKey)
-	for k := range sums {
-		p := flowPair{k.inIf, k.outIf}
-		byPair[p] = append(byPair[p], k)
-	}
-	ins, err := tx.Prepare(
-		`INSERT INTO flow_1h (exporter_id, bucket, in_if, out_if, src, dst, proto, port, bytes, packets, flows)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-	if err != nil {
-		return err
-	}
-	defer ins.Close()
-	for pair, keys := range byPair {
-		slices.SortFunc(keys, func(a, b flowAggKey) int {
-			if c := cmp.Compare(sums[b].bytes, sums[a].bytes); c != 0 {
-				return c
+		for rows.Next() {
+			var (
+				inIf, outIf, proto, port int64
+				src, dst                 []byte
+				s                        flowSums
+			)
+			if err := rows.Scan(&inIf, &outIf, &src, &dst, &proto, &port, &s.bytes, &s.packets, &s.flows); err != nil {
+				rows.Close()
+				return err
 			}
-			return compareFlowKeys(a, b)
-		})
-		for i, k := range keys {
-			s := sums[k]
-			if i >= topN {
+			pair := flowPair{uint32(inIf), uint32(outIf)}
+			sa, sok := addr16(FlowBlobIP(src))
+			da, dok := addr16(FlowBlobIP(dst))
+			if !sok && !dok {
 				acc := others[pair]
 				if acc == nil {
 					acc = &flowSums{}
@@ -993,29 +926,83 @@ func RollupFlows1h(db *sql.DB, exporterID int64, hour time.Time, topN int) error
 				acc.bytes, acc.packets, acc.flows = acc.bytes+s.bytes, acc.packets+s.packets, acc.flows+s.flows
 				continue
 			}
-			if _, err := ins.Exec(exporterID, from, int64(k.inIf), int64(k.outIf),
-				FlowIPBlob(keyAddr(k.src, k.srcOK)), FlowIPBlob(keyAddr(k.dst, k.dstOK)),
-				int64(k.proto), int64(k.port), s.bytes, s.packets, s.flows); err != nil {
+			k := flowAggKey{inIf: pair.inIf, outIf: pair.outIf, src: sa, srcOK: sok, dst: da, dstOK: dok,
+				proto: uint8(proto), port: uint16(port)}
+			acc := sums[k]
+			if acc == nil {
+				acc = &flowSums{}
+				sums[k] = acc
+			}
+			acc.bytes, acc.packets, acc.flows = acc.bytes+s.bytes, acc.packets+s.packets, acc.flows+s.flows
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+
+		var meta FlowMeta
+		if err := tx.QueryRow(
+			`SELECT COUNT(*), COALESCE(SUM(datagrams), 0), COALESCE(SUM(records), 0), COALESCE(SUM(bytes), 0),
+			        COALESCE(MAX(sampling), 0), COALESCE(SUM(overflow), 0), COALESCE(SUM(late), 0)
+			 FROM flow_1m_meta WHERE exporter_id = ? AND bucket >= ? AND bucket < ?`, exporterID, from, to,
+		).Scan(&meta.Minutes, &meta.Datagrams, &meta.Records, &meta.Bytes, &meta.Sampling, &meta.Overflow, &meta.Late); err != nil {
+			return err
+		}
+
+		// Per pair: top topN by bytes, the rest into the pair's other row.
+		byPair := make(map[flowPair][]flowAggKey)
+		for k := range sums {
+			p := flowPair{k.inIf, k.outIf}
+			byPair[p] = append(byPair[p], k)
+		}
+		ins, err := tx.Prepare(
+			`INSERT INTO flow_1h (exporter_id, bucket, in_if, out_if, src, dst, proto, port, bytes, packets, flows)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer ins.Close()
+		for pair, keys := range byPair {
+			slices.SortFunc(keys, func(a, b flowAggKey) int {
+				if c := cmp.Compare(sums[b].bytes, sums[a].bytes); c != 0 {
+					return c
+				}
+				return compareFlowKeys(a, b)
+			})
+			for i, k := range keys {
+				s := sums[k]
+				if i >= topN {
+					acc := others[pair]
+					if acc == nil {
+						acc = &flowSums{}
+						others[pair] = acc
+					}
+					acc.bytes, acc.packets, acc.flows = acc.bytes+s.bytes, acc.packets+s.packets, acc.flows+s.flows
+					continue
+				}
+				if _, err := ins.Exec(exporterID, from, int64(k.inIf), int64(k.outIf),
+					FlowIPBlob(keyAddr(k.src, k.srcOK)), FlowIPBlob(keyAddr(k.dst, k.dstOK)),
+					int64(k.proto), int64(k.port), s.bytes, s.packets, s.flows); err != nil {
+					return err
+				}
+			}
+		}
+		for pair, s := range others {
+			if _, err := ins.Exec(exporterID, from, int64(pair.inIf), int64(pair.outIf), []byte{}, []byte{}, 0, 0,
+				s.bytes, s.packets, s.flows); err != nil {
 				return err
 			}
 		}
-	}
-	for pair, s := range others {
-		if _, err := ins.Exec(exporterID, from, int64(pair.inIf), int64(pair.outIf), []byte{}, []byte{}, 0, 0,
-			s.bytes, s.packets, s.flows); err != nil {
-			return err
+		if meta.Minutes > 0 {
+			if _, err := tx.Exec(
+				`INSERT INTO flow_1h_meta (exporter_id, bucket, datagrams, records, bytes, sampling, overflow, late, minutes)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				exporterID, from, meta.Datagrams, meta.Records, meta.Bytes, meta.Sampling, meta.Overflow, meta.Late,
+				meta.Minutes); err != nil {
+				return err
+			}
 		}
-	}
-	if meta.Minutes > 0 {
-		if _, err := tx.Exec(
-			`INSERT INTO flow_1h_meta (exporter_id, bucket, datagrams, records, bytes, sampling, overflow, late, minutes)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			exporterID, from, meta.Datagrams, meta.Records, meta.Bytes, meta.Sampling, meta.Overflow, meta.Late,
-			meta.Minutes); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
+		return nil
+	})
 }
 
 // ExporterHour is one (exporter, hour start) pair.
@@ -1499,22 +1486,19 @@ type FlowTemplateKey struct {
 
 // DeleteFlowTemplateKeys deletes the given templates of one exporter (the
 // exporter withdrew them).
-func DeleteFlowTemplateKeys(db *sql.DB, exporterID int64, keys []FlowTemplateKey) error {
+func DeleteFlowTemplateKeys(db DBTX, exporterID int64, keys []FlowTemplateKey) error {
 	if len(keys) == 0 {
 		return nil
 	}
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	for _, k := range keys {
-		if _, err := tx.Exec(`DELETE FROM flow_templates WHERE exporter_id = ? AND version = ? AND obs_domain = ? AND template_id = ?`,
-			exporterID, int64(k.Version), int64(k.ObsDomain), int64(k.TemplateID)); err != nil {
-			return err
+	return inOwnTx(db, func(tx DBTX) error {
+		for _, k := range keys {
+			if _, err := tx.Exec(`DELETE FROM flow_templates WHERE exporter_id = ? AND version = ? AND obs_domain = ? AND template_id = ?`,
+				exporterID, int64(k.Version), int64(k.ObsDomain), int64(k.TemplateID)); err != nil {
+				return err
+			}
 		}
-	}
-	return tx.Commit()
+		return nil
+	})
 }
 
 // TrimFlowTemplates keeps the exporter's keep most recently updated
@@ -1554,30 +1538,27 @@ type FlowPrefix struct {
 }
 
 // ReplaceFlowPrefixes swaps the whole table for ps in one transaction.
-func ReplaceFlowPrefixes(db *sql.DB, ps []FlowPrefix) error {
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec(`DELETE FROM flow_prefixes`); err != nil {
-		return err
-	}
-	stmt, err := tx.Prepare(
-		`INSERT OR REPLACE INTO flow_prefixes (prefix, class, device_id, iface, updated_at) VALUES (?, ?, ?, ?, ?)`)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-	for _, p := range ps {
-		if !p.Prefix.IsValid() {
-			continue
-		}
-		if _, err := stmt.Exec(p.Prefix.Masked().String(), p.Class, p.DeviceID, p.Iface, unixOf(p.UpdatedAt)); err != nil {
+func ReplaceFlowPrefixes(db DBTX, ps []FlowPrefix) error {
+	return inOwnTx(db, func(tx DBTX) error {
+		if _, err := tx.Exec(`DELETE FROM flow_prefixes`); err != nil {
 			return err
 		}
-	}
-	return tx.Commit()
+		stmt, err := tx.Prepare(
+			`INSERT OR REPLACE INTO flow_prefixes (prefix, class, device_id, iface, updated_at) VALUES (?, ?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for _, p := range ps {
+			if !p.Prefix.IsValid() {
+				continue
+			}
+			if _, err := stmt.Exec(p.Prefix.Masked().String(), p.Class, p.DeviceID, p.Iface, unixOf(p.UpdatedAt)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // ListFlowPrefixes returns the address plan ordered by prefix; unparseable
