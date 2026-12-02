@@ -182,14 +182,20 @@ func CreateDevice(db *sql.DB, d *Device) error {
 	if err != nil {
 		return err
 	}
-	_, err = db.Exec(
-		`INSERT INTO devices (id, address, identity, username, password_enc, use_tls, api_port,
-		    platform, board, ros_version, architecture, status, tags, notes, pin_cert_sha256)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		d.ID, d.Address, d.Identity, d.Username, secret, d.UseTLS, d.APIPort,
-		d.Platform, d.Board, d.ROSVersion, d.Architecture, d.Status, d.Tags, d.Notes, pinColumn(d.PinCertSHA256),
-	)
-	return err
+	// The device and its first tenure land together: a device the NMS has is
+	// always owned by its own pollers until it is handed to an edge.
+	return inOwnTx(db, func(tx DBTX) error {
+		if _, err := tx.Exec(
+			`INSERT INTO devices (id, address, identity, username, password_enc, use_tls, api_port,
+			    platform, board, ros_version, architecture, status, tags, notes, pin_cert_sha256)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			d.ID, d.Address, d.Identity, d.Username, secret, d.UseTLS, d.APIPort,
+			d.Platform, d.Board, d.ROSVersion, d.Architecture, d.Status, d.Tags, d.Notes, pinColumn(d.PinCertSHA256),
+		); err != nil {
+			return err
+		}
+		return grantLocalTenure(tx, d.ID, "device created", time.Now())
+	})
 }
 
 func GetDevice(db *sql.DB, id string) (*Device, error) {
@@ -408,13 +414,16 @@ func UpdateDeviceInfo(db DBTX, id, platform, board, rosVersion, fwVersion, arch 
 }
 
 func DeleteDevice(db *sql.DB, id string) error {
-	res, err := db.Exec(`DELETE FROM devices WHERE id = ?`, id)
-	if err != nil {
-		return err
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return sql.ErrNoRows
-	}
-	return nil
+	return inOwnTx(db, func(tx DBTX) error {
+		res, err := tx.Exec(`DELETE FROM devices WHERE id = ?`, id)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return sql.ErrNoRows
+		}
+		// Its tenure goes with it: what is still read of it is fenced.
+		return deleteDeviceTenures(tx, id)
+	})
 }

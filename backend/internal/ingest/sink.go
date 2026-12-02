@@ -15,6 +15,17 @@ import (
 type Sink struct {
 	db  *sql.DB
 	pub Publisher // nil: notices are published nowhere
+	// fence screens every observation by its sender's ownership
+	// (MIKROTIK_NMS_TENURE=enforce); nil = nothing is fenced.
+	fence *Tenures
+}
+
+// UseFence makes the sink accept a record only as its sender's ownership
+// allows (fence.go): a fenced record, or a minute row of a device the
+// sender does not own, is quarantined instead of applied, and the rest of
+// the Emit goes on. Call before the sink is used.
+func (s *Sink) UseFence(t *Tenures) {
+	s.fence = t
 }
 
 // NewSink returns the in-process sink writing to db and publishing on pub
@@ -49,7 +60,7 @@ func (s *Sink) Emit(ctx context.Context, tx edgeproto.StateTx, obs ...edgeproto.
 		return nil
 	}
 	if tx != nil {
-		return applyInCallersTx(tx, obs)
+		return applyInCallersTx(tx, obs, s.fence)
 	}
 	own, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -57,7 +68,7 @@ func (s *Sink) Emit(ctx context.Context, tx edgeproto.StateTx, obs ...edgeproto.
 	}
 	// After a Commit this returns sql.ErrTxDone and does nothing.
 	defer func() { _ = own.Rollback() }()
-	notices, err := applyAll(own, obs)
+	notices, err := applyAll(own, obs, s.fence)
 	if err != nil {
 		return err
 	}
@@ -68,10 +79,18 @@ func (s *Sink) Emit(ctx context.Context, tx edgeproto.StateTx, obs ...edgeproto.
 	return nil
 }
 
-// applyAll applies obs in order and returns their notices, in that order.
-func applyAll(tx queries.DBTX, obs []edgeproto.Observation) ([]Notice, error) {
+// applyAll applies obs in order and returns their notices, in that order;
+// fence (nil: none) screens each first.
+func applyAll(tx queries.DBTX, obs []edgeproto.Observation, fence *Tenures) ([]Notice, error) {
 	var notices []Notice
 	for _, o := range obs {
+		o, fenced, err := screened(tx, o, fence)
+		if err != nil {
+			return nil, err
+		}
+		if fenced {
+			continue
+		}
 		n, err := Apply(tx, o)
 		if err != nil {
 			return nil, err
@@ -85,8 +104,15 @@ func applyAll(tx queries.DBTX, obs []edgeproto.Observation) ([]Notice, error) {
 // when the caller commits it, so it refuses an observation with a notice:
 // published now, the notice could tell of a write that is then rolled back;
 // held, it would be lost without a word.
-func applyInCallersTx(tx queries.DBTX, obs []edgeproto.Observation) error {
+func applyInCallersTx(tx queries.DBTX, obs []edgeproto.Observation, fence *Tenures) error {
 	for _, o := range obs {
+		o, fenced, err := screened(tx, o, fence)
+		if err != nil {
+			return err
+		}
+		if fenced {
+			continue
+		}
 		notices, err := Apply(tx, o)
 		if err != nil {
 			return err
@@ -97,6 +123,15 @@ func applyInCallersTx(tx queries.DBTX, obs []edgeproto.Observation) error {
 		}
 	}
 	return nil
+}
+
+// screened is o as fence accepts it (fence nil: as it is), and whether it
+// was fenced whole.
+func screened(tx queries.DBTX, o edgeproto.Observation, fence *Tenures) (edgeproto.Observation, bool, error) {
+	if fence == nil {
+		return o, false, nil
+	}
+	return fence.screen(tx, o)
 }
 
 // publish sends the notices of a committed Emit on, in order.

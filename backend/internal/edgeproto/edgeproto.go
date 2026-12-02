@@ -203,6 +203,10 @@ type DeviceSpec struct {
 	// MemoryTotal is the device's total memory as the info pass stored it,
 	// in bytes (0 = unknown): protect mode judges free memory against it.
 	MemoryTotal int64
+	// OwnerGen is the generation of the device's ownership tenure the reader
+	// holds (design 5.5): with MIKROTIK_NMS_TENURE=enforce only owned devices
+	// are listed, each with its generation; 0 otherwise.
+	OwnerGen int64
 	// HasDetails: the info pass has stored the device's board and RouterOS
 	// version. A device without them is new to the NMS, and the liveness
 	// check that first reaches it starts its info pass at once.

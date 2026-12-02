@@ -19,6 +19,12 @@ const (
 	PollersOff   = "off"
 )
 
+// Values of MIKROTIK_NMS_TENURE.
+const (
+	TenureOff     = "off"
+	TenureEnforce = "enforce"
+)
+
 // Values of MIKROTIK_NMS_DEVSCHED.
 const (
 	DevschedOff = "off"
@@ -43,6 +49,12 @@ type Config struct {
 	// (the code default) reads through the pooled sessions as before.
 	// Restart to change.
 	Devsched string
+	// Tenure is MIKROTIK_NMS_TENURE: "enforce" writes a device's records only
+	// under its ownership tenure — the pollers list only the devices this
+	// process owns, and ingest quarantines what was read of a device it no
+	// longer owns; "off" (the code default) writes what the pollers read, as
+	// before. Restart to change.
+	Tenure string
 	// AllowedTargetCIDRs is MIKROTIK_NMS_ALLOWED_TARGET_CIDRS: the prefixes a
 	// device dial may resolve into. Required with Pollers=local (the process
 	// refuses to start otherwise); ignored while polling is off.
@@ -144,6 +156,7 @@ func Load() (*Config, error) {
 		JWTSecret:             os.Getenv("MIKROTIK_NMS_JWT_SECRET"),
 		Pollers:               strings.ToLower(strings.TrimSpace(envOr("MIKROTIK_NMS_POLLERS", PollersOff))),
 		Devsched:              strings.ToLower(strings.TrimSpace(envOr("MIKROTIK_NMS_DEVSCHED", DevschedOff))),
+		Tenure:                strings.ToLower(strings.TrimSpace(envOr("MIKROTIK_NMS_TENURE", TenureOff))),
 		HealthInterval:        envDurationOr("MIKROTIK_NMS_HEALTH_INTERVAL", 30*time.Second),
 		TopologyInterval:      envDurationOr("MIKROTIK_NMS_TOPOLOGY_INTERVAL", 60*time.Second),
 		FirmwareInterval:      envDurationOr("MIKROTIK_NMS_FIRMWARE_INTERVAL", 24*time.Hour),
@@ -192,6 +205,11 @@ func Load() (*Config, error) {
 	case DevschedOff, DevschedOn:
 	default:
 		return nil, fmt.Errorf("MIKROTIK_NMS_DEVSCHED must be %q or %q (got %q)", DevschedOff, DevschedOn, cfg.Devsched)
+	}
+	switch cfg.Tenure {
+	case TenureOff, TenureEnforce:
+	default:
+		return nil, fmt.Errorf("MIKROTIK_NMS_TENURE must be %q or %q (got %q)", TenureOff, TenureEnforce, cfg.Tenure)
 	}
 	proxies, err := parseTargetCIDRs(envOr("MIKROTIK_NMS_TRUSTED_PROXIES", DefaultTrustedProxies))
 	if err != nil {
@@ -257,6 +275,11 @@ func Load() (*Config, error) {
 
 // PollersEnabled reports whether this process polls devices (Pollers=local).
 // A zero Config (tests) polls nothing.
+// TenureEnforced reports MIKROTIK_NMS_TENURE=enforce.
+func (c *Config) TenureEnforced() bool {
+	return c.Tenure == TenureEnforce
+}
+
 // DevschedEnabled reports MIKROTIK_NMS_DEVSCHED=on.
 func (c *Config) DevschedEnabled() bool {
 	return c.Devsched == DevschedOn

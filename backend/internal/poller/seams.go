@@ -75,6 +75,10 @@ type dbConfig struct {
 	db      *sql.DB
 	cadence CadenceSource
 	now     func() time.Time
+	// owned is the generation of each device's tenure this process holds
+	// (MIKROTIK_NMS_TENURE=enforce): only the devices it owns are listed,
+	// each with its generation. nil = every device, generation 0.
+	owned func(deviceID string) int64
 }
 
 // Devices lists the devices with each one's cadence and pause as of now.
@@ -86,7 +90,13 @@ func (c *dbConfig) Devices() ([]edgeproto.DeviceSpec, error) {
 	now := c.now()
 	specs := make([]edgeproto.DeviceSpec, 0, len(devices))
 	for _, dev := range devices {
-		specs = append(specs, deviceSpec(dev, c.cadence, now))
+		spec := deviceSpec(dev, c.cadence, now)
+		if c.owned != nil {
+			if spec.OwnerGen = c.owned(dev.ID); spec.OwnerGen == 0 {
+				continue // not this process's: another owner reads it, or nobody
+			}
+		}
+		specs = append(specs, spec)
 	}
 	return specs, nil
 }
@@ -225,6 +235,49 @@ func (s storedState) WifiClients() ([]edgeproto.WifiClientPosition, error) {
 	}
 	return out, nil
 }
+
+// useTenure puts m's seams under ownership tenure (MIKROTIK_NMS_TENURE=
+// enforce): the device list holds only the devices this process (the
+// pseudo-edge local) owns, each observation is stamped with its device's
+// generation, and the sink quarantines what is not this process's to write.
+// Call before any loop is built.
+func (m *Manager) useTenure() {
+	t := ingest.NewTenures(m.db, queries.EdgeLocal)
+	if c, ok := m.seams.Config.(*dbConfig); ok {
+		c.owned = t.Generation
+	}
+	var publisher ingest.Publisher
+	if m.hub != nil {
+		publisher = m.hub
+	}
+	sink := ingest.NewSink(m.db, publisher)
+	sink.UseFence(t)
+	m.seams.Sink = ownerStamp{inner: sink, gen: t.Generation}
+}
+
+// ownerStamp is a Sink that stamps each observation read from a device with
+// the generation of the device's tenure the sender holds (OwnerGen) when
+// the collect half left it 0 — the generation the fence then checks. It
+// stamps at Emit, as the edges' outbox will: a release stops the reads
+// before it completes, so what is emitted after it carries no generation of
+// the device and is fenced.
+type ownerStamp struct {
+	inner edgeproto.Sink
+	gen   func(deviceID string) int64
+}
+
+func (s ownerStamp) Emit(ctx context.Context, tx edgeproto.StateTx, obs ...edgeproto.Observation) error {
+	stamped := make([]edgeproto.Observation, len(obs))
+	for i, o := range obs {
+		if o.OwnerGen == 0 && edgeproto.ScopeOf(o.Kind) == edgeproto.ScopeDevice {
+			o.OwnerGen = s.gen(o.Subject)
+		}
+		stamped[i] = o
+	}
+	return s.inner.Emit(ctx, tx, stamped...)
+}
+
+func (s ownerStamp) Live(o edgeproto.Observation) { s.inner.Live(o) }
 
 // seamsFor are seamsAt(p) for a loop that also opens sessions of its own
 // (Dedicated) for slow reads of kind: with the scheduler on, each such
