@@ -52,6 +52,10 @@ type Server struct {
 	// or under protect mode is answered 429 (writeSchedRefusal) — else the
 	// pooled session. nil = the pool's (deviceLink).
 	link poller.DeviceLink
+	// slow reserves the slow-lane session of a run-now traceroute or speed
+	// test before it is accepted (the per-device scheduler's limits and
+	// protect mode; 429 when refused). nil = no limits (slowGate).
+	slow poller.SlowGate
 
 	// clients is the on-demand client refresh behind POST /clients/refresh.
 	// nil = not wired (tests): the client list is still served from the
@@ -103,8 +107,10 @@ type flowSource interface {
 
 func NewRouter(db *sql.DB, hub *ws.Hub, cfg *config.Config, pool *routeros.Pool, m mailer.Sender,
 	portStats *poller.PortStatsCollector, flows *flow.Collector, cadence poller.CadenceSource,
-	clients *poller.ClientRefresher, auditor *poller.Auditor, probes poller.HostProber, link poller.DeviceLink) http.Handler {
-	s := &Server{db: db, hub: hub, cfg: cfg, pool: pool, mailer: m, resolver: resolver.New(db), cadence: cadence, link: link}
+	clients *poller.ClientRefresher, auditor *poller.Auditor, probes poller.HostProber, link poller.DeviceLink,
+	slow poller.SlowGate) http.Handler {
+	s := &Server{db: db, hub: hub, cfg: cfg, pool: pool, mailer: m, resolver: resolver.New(db), cadence: cadence, link: link,
+		slow: slow}
 	if portStats != nil {
 		s.portStats = portStats
 	}

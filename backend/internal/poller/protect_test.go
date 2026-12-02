@@ -10,8 +10,11 @@ import (
 	"github.com/mikrotik-nms/backend/internal/alerts"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/devclass"
+	"github.com/mikrotik-nms/backend/internal/devsched"
 	"github.com/mikrotik-nms/backend/internal/edgeproto"
 	"github.com/mikrotik-nms/backend/internal/hygiene/hygienetest"
+	"github.com/mikrotik-nms/backend/internal/routeros"
+	"github.com/mikrotik-nms/backend/internal/routeros/routerostest"
 	"github.com/mikrotik-nms/backend/internal/ws"
 )
 
@@ -461,5 +464,37 @@ func TestProtectEpisodeStartsADiagnosePass(t *testing.T) {
 	if PassProtectMode != alerts.RuleNMSProtectMode {
 		t.Fatalf("PassProtectMode = %q, want the alert rule's name %q: the pass is that alert's likely cause",
 			PassProtectMode, alerts.RuleNMSProtectMode)
+	}
+}
+
+// slowRefusing is a Dedicated whose slow lane refuses every session.
+type slowRefusing struct{ dials int }
+
+func (s *slowRefusing) Dedicated(context.Context, string, time.Duration) (routeros.Runner, func(), error) {
+	s.dials++
+	return nil, nil, &devsched.BusyError{DeviceID: "d1", RetryAfter: time.Minute}
+}
+
+// A speed test or an auto-traceroute the slow lane refuses leaves nothing
+// behind: no sample, no traceroute run — it was not tried; the next cycle
+// asks again.
+func TestSlowLaneRefusalLeavesNoSample(t *testing.T) {
+	r := newSpeedRig(t)
+	fake := routerostest.NewDevice(t)
+	dev := deviceAt("d1", fake, "")
+	mustCreateDevice(t, r.db, &dev)
+	r.addTest(t, queries.SpeedTest{ID: "st", DeviceID: "d1", URL: "http://192.0.2.1/x", Enabled: true})
+	seams := monolithSeams(r.db, nil, ws.NewHub(), NewCadence(r.db, nil), time.Now)
+	refusing := &slowRefusing{}
+	seams.Dedicated = refusing
+	NewSpeedTestPoller(seams, time.Hour, nil).poll(context.Background())
+	if got := r.samples(t, "st"); len(got) != 0 || refusing.dials != 1 || fake.Conns() != 0 {
+		t.Fatalf("refused: samples %+v, %d session asks, %d connections; want one ask and nothing else", got, refusing.dials, fake.Conns())
+	}
+	if run, refused := traceFromDevice(context.Background(), refusing, edgeproto.ProbeSpec{DeviceID: "d1", Address: "198.51.100.7"}); refused == nil || run.Error != "" {
+		t.Fatalf("traceroute refused by the slow lane: run %+v, refused %v; want a refusal and no run error", run, refused)
+	}
+	if _, refused := traceFromDevice(context.Background(), refusingDedicated{}, edgeproto.ProbeSpec{DeviceID: "d1"}); refused != nil {
+		t.Fatalf("an ordinary session failure counted as a slow-lane refusal: %v", refused)
 	}
 }

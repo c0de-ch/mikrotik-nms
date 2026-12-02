@@ -35,6 +35,15 @@ func (s *Server) deviceLink(ctx context.Context, deviceID string) routeros.Runne
 	return routeros.PoolExec{Pool: s.pool}.Device(ctx, deviceID)
 }
 
+// slowGate reserves a slow-lane session of kind on deviceID: s.slow, or one
+// that lets everything through when none was wired.
+func (s *Server) slowGate(deviceID string, kind devsched.SlowKind) (func(), error) {
+	if s.slow != nil {
+		return s.slow(deviceID, kind)
+	}
+	return func() {}, nil
+}
+
 // writeErrorCode is writeError with a machine-readable code next to the
 // message.
 func writeErrorCode(w http.ResponseWriter, status int, code, msg string) {

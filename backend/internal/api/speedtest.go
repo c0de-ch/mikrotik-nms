@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
+	"github.com/mikrotik-nms/backend/internal/devsched"
 	"github.com/mikrotik-nms/backend/internal/poller"
 	"github.com/mikrotik-nms/backend/internal/routeros"
 )
@@ -237,10 +238,22 @@ func (s *Server) handleRunSpeedTest(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "too many runs in flight — try again shortly")
 		return
 	}
+	// The download's own session is the device's slow lane: reserved now,
+	// so a refusal is an answer, not a stored failed sample.
+	release, err := s.slowGate(dev.ID, devsched.SlowSpeedTest)
+	if err != nil {
+		poller.ReleaseAPIRunSlot()
+		poller.EndRun(key)
+		if !writeSchedRefusal(w, err) {
+			writeError(w, http.StatusInternalServerError, "failed to start the speed test")
+		}
+		return
+	}
 
 	go func() {
 		defer poller.EndRun(key)
 		defer poller.ReleaseAPIRunSlot()
+		defer release()
 		defer func() {
 			if r := recover(); r != nil {
 				log.Printf("api: panic in speed test run %s: %v", t.ID, r)

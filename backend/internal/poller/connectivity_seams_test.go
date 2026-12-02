@@ -205,7 +205,7 @@ func TestTracerouteFromADeviceEndsItsSession(t *testing.T) {
 		"refused": {byCmd: map[string]fakeReply{}},
 	} {
 		exec := &countedDedicated{link: link}
-		run := traceFromDevice(context.Background(), exec, p)
+		run, _ := traceFromDevice(context.Background(), exec, p)
 		if exec.ended != 1 || exec.timeout != tracerouteTimeout {
 			t.Errorf("%s: session ended %d times, deadline %v (run %+v)", name, exec.ended, exec.timeout, run)
 		}
@@ -213,7 +213,7 @@ func TestTracerouteFromADeviceEndsItsSession(t *testing.T) {
 			t.Errorf("%s: run = %+v", name, run)
 		}
 	}
-	run := traceFromDevice(context.Background(), refusingDedicated{}, p)
+	run, _ := traceFromDevice(context.Background(), refusingDedicated{}, p)
 	if run.Error != "device no longer exists" || len(run.Hops) != 0 || run.DeviceID != "rtr" || run.Address != "198.51.100.7" {
 		t.Errorf("without a session: run = %+v", run)
 	}

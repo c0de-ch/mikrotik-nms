@@ -56,6 +56,8 @@ var seamWiring = map[string]string{
 	"internal/poller/manager.go": "holds the monolith's Seams and hands them to each converted poller",
 	"internal/devsched/scheduler.go": "the per-device scheduler wraps a DeviceExec / DeviceConnect (execAt, connectAt): " +
 		"the links it hands out run each command through the device's worker; it holds no database",
+	"internal/devsched/slow.go": "the slow lane wraps a DedicatedExec (slowExec): each session it opens is reserved " +
+		"within the lane's limits first; it holds no database",
 }
 
 // collectHalves are the files of the pollers split into a collect half: every

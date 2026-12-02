@@ -247,3 +247,36 @@ func TestManagerLinksGoThroughTheScheduler(t *testing.T) {
 		t.Error("the flow collector reads past the scheduler: no device link handed to it")
 	}
 }
+
+// With the scheduler on, the loops' sessions of their own and the API's
+// run-nows share the device's slow lane: a session reserved through the gate
+// keeps a speed test's from being dialled.
+func TestManagerSlowLaneIsShared(t *testing.T) {
+	db := pollerTestDB(t)
+	mustCreateDevice(t, db, &queries.Device{ID: "r", Identity: "r", Address: "192.0.2.12", Status: "online"})
+	for _, mode := range []string{config.DevschedOff, config.DevschedOn} {
+		cfg := pollingOffConfig()
+		cfg.Devsched, cfg.FlowListen = mode, nil
+		m := NewManager(db, routeros.NewPool(), ws.NewHub(), cfg)
+		release, err := m.Slow()("r", devsched.SlowTraceroute)
+		if err != nil {
+			t.Fatalf("%s: the first reservation: %v", mode, err)
+		}
+		if mode == config.DevschedOff {
+			// No scheduler, no lane: the gate refuses nothing (and the
+			// loops' sessions are dialled as before — not tried here).
+			if again, err := m.Slow()("r", devsched.SlowTraceroute); err != nil {
+				t.Errorf("scheduler off: the gate refused (%v)", err)
+			} else {
+				again()
+			}
+		} else {
+			_, _, err = m.seamsFor(devsched.L2State, devsched.SlowSpeedTest).Dedicated.Dedicated(context.Background(), "r", time.Second)
+			if !devsched.IsBusy(err) {
+				t.Errorf("scheduler on: a second slow session on the device: %v, want refused before dialling", err)
+			}
+		}
+		release()
+	}
+	Schedule().UseProtect(nil)
+}

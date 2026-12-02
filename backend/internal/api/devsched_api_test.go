@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/devclass"
 	"github.com/mikrotik-nms/backend/internal/devsched"
@@ -92,5 +94,57 @@ func TestWriteSchedRefusal(t *testing.T) {
 	writeSchedRefusal(rec, &devsched.BusyError{RetryAfter: 2500 * time.Millisecond})
 	if got := rec.Header().Get("Retry-After"); got != "3" {
 		t.Errorf("Retry-After for 2.5 s = %q, want 3 (rounded up)", got)
+	}
+}
+
+// A run-now traceroute or speed test the slow lane refuses is answered 429
+// before it is accepted: nothing is stored, the device hears nothing, and the
+// run's slots are free for the next try.
+func TestRunNowSlowSessionsAnswer429WhenRefused(t *testing.T) {
+	s, _, _, fake := hostRunFixture(t)
+	h := chi.NewRouter()
+	h.Post("/connectivity/targets/{id}/traceroute", s.handleRunTraceroute)
+	h.Post("/connectivity/speedtests/{id}/run", s.handleRunSpeedTest)
+	if err := queries.CreatePingTarget(s.db, &queries.PingTarget{ID: "isp", Kind: "internet", Address: "203.0.113.53",
+		DeviceID: "rtr", ProbeFrom: queries.ProbeFromDevice, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := queries.CreateSpeedTest(s.db, &queries.SpeedTest{ID: "st", DeviceID: "rtr", URL: "http://198.51.100.9/10MB.bin", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	refused := 0
+	s.slow = func(id string, kind devsched.SlowKind) (func(), error) {
+		refused++
+		return nil, &devsched.BusyError{DeviceID: id, RetryAfter: 20 * time.Minute}
+	}
+	for _, path := range []string{"/connectivity/targets/isp/traceroute", "/connectivity/speedtests/st/run"} {
+		rec := doJSON(t, h, http.MethodPost, path, "")
+		if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") != "1200" {
+			t.Fatalf("%s refused by the slow lane = %d %s (Retry-After %q), want 429 retrying in 20 min",
+				path, rec.Code, rec.Body.String(), rec.Header().Get("Retry-After"))
+		}
+	}
+	if refused != 2 || len(fake.Commands()) != 0 || fake.Logins() != 1 {
+		t.Fatalf("gate asked %d times; the device got %q and %d logins — want nothing past the pooled session's login",
+			refused, fake.Commands(), fake.Logins())
+	}
+	var runs, samples int
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM traceroute_runs`).Scan(&runs)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM speed_samples`).Scan(&samples)
+	if runs != 0 || samples != 0 {
+		t.Fatalf("stored %d traceroute runs and %d speed samples for refused runs", runs, samples)
+	}
+	// The slots were given back: with the lane open the traceroute starts.
+	fake.SetReply("/tool/traceroute", map[string]string{".section": "0", "address": "192.0.2.254", "loss": "0%", "sent": "1",
+		"last": "1.2ms", "avg": "1.2", "best": "1.2", "worst": "1.2"})
+	released := make(chan struct{})
+	s.slow = func(string, devsched.SlowKind) (func(), error) { return func() { close(released) }, nil }
+	if rec := doJSON(t, h, http.MethodPost, "/connectivity/targets/isp/traceroute", ""); rec.Code != http.StatusAccepted {
+		t.Fatalf("traceroute with the lane open = %d %s", rec.Code, rec.Body.String())
+	}
+	select {
+	case <-released:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the traceroute's slow-lane session was never released")
 	}
 }

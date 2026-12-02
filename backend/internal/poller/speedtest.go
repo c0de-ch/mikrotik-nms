@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mikrotik-nms/backend/internal/devsched"
 	"github.com/mikrotik-nms/backend/internal/edgeproto"
 	"github.com/mikrotik-nms/backend/internal/routeros"
 )
@@ -171,7 +172,13 @@ func (sp *SpeedTestPoller) safeRunTest(ctx context.Context, test edgeproto.Speed
 		log.Printf("speedtest: list devices for test %s: %v", test.ID, err)
 		return
 	}
-	run := measureSpeed(ctx, sp.dedicated, test, dev)
+	run, refused := measureSpeed(ctx, sp.dedicated, test, dev)
+	if refused != nil {
+		// The slow lane said no (its limits, protect mode): no download was
+		// tried, so there is no sample — the next cycle asks again.
+		log.Printf("speedtest: %s not run: %v", test.ID, refused)
+		return
+	}
 	// What was measured is stored even while the loop is stopping.
 	if err := sp.sink.Emit(context.WithoutCancel(ctx), nil, edgeproto.Observation{
 		Kind: edgeproto.KindSpeedTestRun, Subject: test.ID, ObservedAt: sp.now().UTC(), Body: run,
@@ -185,33 +192,45 @@ func (sp *SpeedTestPoller) safeRunTest(ctx context.Context, test edgeproto.Speed
 // offline device, no session, a fetch trap, timeout or unfinished download —
 // come back as a run without a figure (Mbps nil, Error set), so the time
 // series shows why it has a hole. The scheduled loop and the API's run-now
-// (RunSpeedTest) measure through it alike.
+// (RunSpeedTest) measure through it alike. refused is non-nil when the
+// per-device scheduler's slow lane did not let the session open (its limits,
+// protect mode): no measurement was attempted, and no run should be kept.
 func measureSpeed(ctx context.Context, exec routeros.DedicatedExec, test edgeproto.SpeedTestSpec,
-	dev *edgeproto.DeviceSpec) edgeproto.SpeedTestRun {
-	run := edgeproto.SpeedTestRun{DeviceID: test.DeviceID}
+	dev *edgeproto.DeviceSpec) (run edgeproto.SpeedTestRun, refused error) {
+	run = edgeproto.SpeedTestRun{DeviceID: test.DeviceID}
 	if dev == nil {
 		run.Error = "device no longer exists"
-		return run
+		return run, nil
 	}
 	if !dev.Online {
 		run.Error = "device is " + dev.Status
-		return run
+		return run, nil
 	}
 
 	link, end, err := exec.Dedicated(ctx, test.DeviceID, speedTestFetchTimeout)
+	if slowRefusal(err) {
+		return run, err
+	}
 	if err != nil {
 		run.Error = err.Error()
-		return run
+		return run, nil
 	}
 	defer end()
 
 	res, err := routeros.FetchSpeedTest(link, test.URL, test.SrcAddress)
 	if err != nil {
 		run.Error = err.Error()
-		return run
+		return run, nil
 	}
 	run.Mbps = res.Mbps
 	run.Bytes = res.Bytes
 	run.DurationMs = res.DurationMs
-	return run
+	return run, nil
+}
+
+// slowRefusal reports the per-device scheduler refusing a slow-lane session
+// (its limits, protect mode): nothing was sent, and nothing is to be
+// recorded.
+func slowRefusal(err error) bool {
+	return devsched.IsBusy(err) || devsched.IsProtected(err)
 }

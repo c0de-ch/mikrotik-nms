@@ -345,7 +345,7 @@ func TestSpeedTestEndsItsSession(t *testing.T) {
 		"refused":  {byCmd: map[string]fakeReply{}},
 	} {
 		exec := &countedDedicated{link: link}
-		run := measureSpeed(context.Background(), exec, test, online)
+		run, _ := measureSpeed(context.Background(), exec, test, online)
 		if exec.ended != 1 || exec.timeout != 120*time.Second {
 			t.Errorf("%s: session ended %d times, deadline %v (run %+v)", name, exec.ended, exec.timeout, run)
 		}

@@ -128,6 +128,7 @@ type Scheduler struct {
 	devs         map[string]*device
 	onTransition Transition
 	pending      []transition // level changes not yet told to the hook
+	slow         slowState    // the slow lane's sessions and limits
 
 	// deliverMu serialises the hook's calls, so that they come in order.
 	deliverMu sync.Mutex
@@ -197,6 +198,8 @@ type Stats struct {
 	Stale     int
 	Busy      int
 	Protected int
+	// Slow counts the slow-lane sessions reserved.
+	Slow int
 }
 
 // Snapshot is a device's state.

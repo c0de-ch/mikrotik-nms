@@ -354,14 +354,14 @@ func (m *Manager) Start() {
 	go netHealth.Run(ctx)
 
 	// Built on the seams: the targets come from Config already resolved.
-	connectivity := NewConnectivityPoller(m.seamsAt(devsched.L2State), defaultConnectivityInterval, closePooledSession(m.pool), m.clock)
+	connectivity := NewConnectivityPoller(m.seamsFor(devsched.L2State, devsched.SlowTraceroute), defaultConnectivityInterval, closePooledSession(m.pool), m.clock)
 	// A watched client's signal is what the wifi tracker last read of it.
 	connectivity.UseWifiReadings(wifiTracker)
 	// Plain internet targets and client watches ping from this host.
 	connectivity.UseHostProber(m.hostProbe)
 	go connectivity.Run(ctx)
 
-	speedTests := NewSpeedTestPoller(m.seams, defaultSpeedTestInterval, m.clock)
+	speedTests := NewSpeedTestPoller(m.seamsFor(devsched.L2State, devsched.SlowSpeedTest), defaultSpeedTestInterval, m.clock)
 	go speedTests.Run(ctx)
 
 	// The hygiene audit (every 6 h per device) and the diagnose pass.
