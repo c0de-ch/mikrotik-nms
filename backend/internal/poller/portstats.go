@@ -506,7 +506,11 @@ func (c *PortStatsCollector) ethernetSlotLocked(st *deviceState, deviceID string
 func (c *PortStatsCollector) notePause(dev edgeproto.DeviceSpec) {
 	c.mu.Lock()
 	if st := c.devs[dev.ID]; st != nil {
-		st.paused, st.pausedUntil = dev.Paused, dev.PausedUntil
+		// A pause has an end; protect mode lasts until a cycle sees it over.
+		st.frozen, st.frozenUntil = dev.Frozen(), time.Time{}
+		if dev.Paused && !dev.Protect.Protected() {
+			st.frozenUntil = dev.PausedUntil
+		}
 	}
 	c.mu.Unlock()
 }
@@ -903,15 +907,15 @@ func (c *PortStatsCollector) minuteAccFor(minute time.Time, key portStatsKey) *m
 // finishCycle ends a cycle at now: it drops rates and interface snapshots not
 // refreshed for more than 3× their device's Tier 0 interval (offline device
 // or removed interface; interval stands in for a device the collector has
-// not read yet) — except a paused device's, which do not age while nobody
-// reads it — stamps the snapshot, flushes finished minutes and publishes
+// not read yet) — except a paused or protected device's, which do not age
+// while nobody reads it as its cadence says — stamps the snapshot, flushes finished minutes and publishes
 // when the rates changed since the last publication (c.changed).
 func (c *PortStatsCollector) finishCycle(now time.Time, interval time.Duration) {
 	c.mu.Lock()
 	for key, s := range c.samples {
 		iv := interval
 		st := c.devs[key.device]
-		if st != nil && st.pausedAt(now) {
+		if st != nil && st.frozenAt(now) {
 			continue
 		}
 		if st != nil && st.interval > 0 {

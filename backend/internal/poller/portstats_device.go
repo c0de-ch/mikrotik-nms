@@ -63,15 +63,17 @@ type deviceState struct {
 	// cmdPrev in the minute before it.
 	cmdMinute         int64
 	cmdCount, cmdPrev int
-	// An admin pause seen by the last cycle, and its end (zero = until a
-	// cycle sees it lifted): nothing of the device expires meanwhile.
-	paused      bool
-	pausedUntil time.Time
+	// An admin pause or protect mode seen by the last cycle, and the end of
+	// the pause (zero = until a cycle sees it lifted; protect mode has no
+	// end time): nothing of the device expires meanwhile.
+	frozen      bool
+	frozenUntil time.Time
 }
 
-// pausedAt reports whether the device's polling is paused at now.
-func (st *deviceState) pausedAt(now time.Time) bool {
-	return st.paused && (st.pausedUntil.IsZero() || now.Before(st.pausedUntil))
+// frozenAt reports whether the device's rows do not age at now: it is paused
+// or protected.
+func (st *deviceState) frozenAt(now time.Time) bool {
+	return st.frozen && (st.frozenUntil.IsZero() || now.Before(st.frozenUntil))
 }
 
 // current reports whether the Tier 0 rows are within 3× the device's
@@ -90,10 +92,11 @@ func (st *deviceState) openFor() time.Duration {
 }
 
 // fresh reports whether the Tier 0 rows may still be served at now: current,
-// or the device is paused — its last read stays the device's state while
-// nobody reads it, it does not age into "gone".
+// or the device is paused or protected — its last read stays the device's
+// state while nobody reads it as its cadence says, it does not age into
+// "gone".
 func (st *deviceState) fresh(now time.Time) bool {
-	return st.current(now) || (!st.at.IsZero() && st.pausedAt(now))
+	return st.current(now) || (!st.at.IsZero() && st.frozenAt(now))
 }
 
 // ethernetFresh is fresh for the Tier 4a rows.
@@ -101,7 +104,7 @@ func (st *deviceState) ethernetFresh(now time.Time) bool {
 	if st.ethAt.IsZero() {
 		return false
 	}
-	return now.Sub(st.ethAt) <= 3*st.ethInterval || st.pausedAt(now)
+	return now.Sub(st.ethAt) <= 3*st.ethInterval || st.frozenAt(now)
 }
 
 // commandsLastMinute is the command count of the last complete minute

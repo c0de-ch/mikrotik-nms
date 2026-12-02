@@ -51,6 +51,9 @@ type Manager struct {
 	// sched is the per-device scheduler (nil unless MIKROTIK_NMS_DEVSCHED=on)
 	// every loop's reads go through, each at its priority (seamsAt).
 	sched *devsched.Scheduler
+	// schedDevs is what the scheduler knows of each device (its budget
+	// class, total memory and name); nil without it.
+	schedDevs *schedDevices
 	// caps is the one capability probe per device the pollers share, and
 	// clients the on-demand client refresh; both are built in NewManager
 	// because main hands the refresh to the API right after it.
@@ -157,8 +160,13 @@ func NewManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cfg *config.Config
 	// per-device scheduler, each loop at its priority (seamsAt), within the
 	// budget of the device's class.
 	if cfg.DevschedEnabled() {
-		classes := &budgetClasses{config: m.seams.Config, now: time.Now}
-		m.sched = devsched.New(classes.Of, nil)
+		m.schedDevs = &schedDevices{config: m.seams.Config, now: time.Now}
+		m.sched = devsched.New(m.schedDevs.Of, nil)
+		// Protect mode: every loop's cadence and every staleness rule
+		// follow the scheduler's protect state, and the device page shows
+		// it.
+		useProtect(m.cadence, m.sched.Protect)
+		Schedule().UseProtect(m.sched.Protect)
 	}
 	// The one interface read, built on the seams: its devices, cadence and
 	// pause from Config, its rows to the Sink, its port snapshot handed to
@@ -199,7 +207,14 @@ func NewManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cfg *config.Config
 	// The CPU samples, built on the seams: they go into the recorder above,
 	// the post-poll one follows the collector's counter reads, and a panic in
 	// a sample closes the device's pooled session.
-	m.cpu = NewCPUSampler(m.seamsAt(devsched.Heartbeat), m.load, m.portStats, closePooledSession(pool), m.clock)
+	samples := SampleRecorder(m.load)
+	if m.sched != nil {
+		// The samples are protect mode's CPU and memory signals, and its
+		// level changes go into the device-minutes.
+		samples = protectSamples{SampleRecorder: m.load, sched: m.sched, devices: m.schedDevs}
+		m.sched.OnTransition(protectTransitions(m.load, m.schedDevs))
+	}
+	m.cpu = NewCPUSampler(m.seamsAt(devsched.Heartbeat), samples, m.portStats, closePooledSession(pool), m.clock)
 	// The liveness check: its results go into the recorder too, a device
 	// that answers again ends the pool's backoff, and one never read is
 	// enriched by the info pass at once.
@@ -477,15 +492,15 @@ const neighborWindowReads = 3
 
 // NeighborAge is the topology builder's staleness rule on cs: a reporting
 // device's neighbor rows stay current for three of its effective neighbor
-// reads, and do not age while the device is paused — a link it reported
-// stays up while nobody reads it.
+// reads, and do not age while the device is paused or protected — a link it
+// reported stays up while nobody reads it.
 func NeighborAge(cs CadenceSource) topology.NeighborAge {
 	return func(dev queries.Device, now time.Time) (time.Duration, bool) {
 		iv := cs.Interval(dev, devclass.TierNeighbors, now)
 		if iv <= 0 {
 			iv = defaultTopologyFloor
 		}
-		return neighborWindowReads * iv, cs.Paused(dev, now)
+		return neighborWindowReads * iv, frozen(cs, dev, now)
 	}
 }
 
@@ -498,11 +513,11 @@ const uplinkWindowReads = 3
 // MIKROTIK_NMS_TOPOLOGY_INTERVAL), at least queries.DefaultUplinkWindow —
 // the fixed window every reader used before, under which a weak device read
 // every 5 min lost its egress after two reads, one failed read and a little
-// jitter — and do not age while the device is paused.
+// jitter — and do not age while the device is paused or protected.
 func UplinkAge(cs CadenceSource) queries.UplinkAge {
 	return func(dev queries.Device, now time.Time) (time.Duration, bool) {
 		window := uplinkWindowReads * cs.Interval(dev, devclass.TierRoutes, now)
-		return max(window, queries.DefaultUplinkWindow), cs.Paused(dev, now)
+		return max(window, queries.DefaultUplinkWindow), frozen(cs, dev, now)
 	}
 }
 
@@ -799,7 +814,7 @@ func (m *Manager) sweepNeighbors(now time.Time) {
 	}
 	var total int64
 	for _, dev := range devices {
-		if m.cadence.Paused(dev, now) {
+		if frozen(m.cadence, dev, now) { // paused or protected: nothing ages
 			continue
 		}
 		keep := max(neighborRetention, neighborWindowReads*m.cadence.Interval(dev, devclass.TierNeighbors, now))

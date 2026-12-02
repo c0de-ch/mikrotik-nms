@@ -144,3 +144,42 @@ func TestManagerWiresTheScheduler(t *testing.T) {
 		})
 	}
 }
+
+// With the scheduler on, the CPU sampler's samples reach it, its protect
+// state drives the manager's cadence, and a level change reaches the
+// device-minutes and the device page's polling view.
+func TestManagerWiresProtectMode(t *testing.T) {
+	db := pollerTestDB(t)
+	mustCreateDevice(t, db, &queries.Device{ID: "sw", Identity: "sw", Address: "192.0.2.9", Status: "online"})
+	if err := queries.SetDeviceClass(db, "sw", devclass.C1, devclass.ResourceFacts{}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	cfg := pollingOffConfig()
+	cfg.Devsched, cfg.FlowListen = config.DevschedOn, nil
+	m := NewManager(db, routeros.NewPool(), ws.NewHub(), cfg)
+	t.Cleanup(func() { Schedule().protect.Store(nil) }) // the registry is process-wide
+	dev, err := queries.GetDevice(db, "sw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := m.cadence.Interval(*dev, devclass.TierCounters, time.Now())
+	now := time.Now()
+	for i := 0; i < 3; i++ {
+		m.cpu.load.AddSample("sw", now.Add(time.Duration(i)*time.Minute), routeros.LoadSample{CPULoad: 95})
+	}
+	if got := m.sched.Protect("sw"); got.Level != devclass.ProtectShed {
+		t.Fatalf("after three samples at 95 %% the scheduler has %+v, want L1", got)
+	}
+	if got := m.cadence.Interval(*dev, devclass.TierCounters, now); got != 4*base {
+		t.Errorf("Tier 0 interval at L1 = %v, want ×4 of %v", got, base)
+	}
+	if p := Schedule().Polling(*dev, now); p.Protect == nil || p.Protect.Level != "L1" {
+		t.Errorf("polling view = %+v, want protect L1", p.Protect)
+	}
+	m.load.mu.Lock()
+	marks := append([]protectMark(nil), m.load.devs["sw"].protect...)
+	m.load.mu.Unlock()
+	if len(marks) != 1 || marks[0].level != devclass.ProtectShed {
+		t.Errorf("recorder's protect marks = %+v, want the change to L1", marks)
+	}
+}

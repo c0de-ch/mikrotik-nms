@@ -209,8 +209,10 @@ func (cr *ClientRefresher) pass(ctx context.Context) clientRefreshResult {
 			continue
 		}
 		now := cr.now()
-		// A paused device gets nothing but liveness pings — this included.
-		if dev.Status != "online" || cr.cadence.Paused(dev, now) {
+		// A paused device gets nothing but liveness pings — this included —
+		// and a protected one is not asked for what can wait (its ARP read
+		// is suspended).
+		if dev.Status != "online" || frozen(cr.cadence, dev, now) {
 			res.skipped++
 			continue
 		}

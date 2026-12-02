@@ -18,18 +18,25 @@ type stubCadence struct {
 	iv     map[devclass.Tier]time.Duration // every device
 	byDev  map[string]map[devclass.Tier]time.Duration
 	paused map[string]bool
+	// protect is each device's protect state, applied as classCadence
+	// applies the scheduler's.
+	protect map[string]devclass.Protect
 }
 
 func (s *stubCadence) Interval(dev queries.Device, tier devclass.Tier, _ time.Time) time.Duration {
 	if m, ok := s.byDev[dev.ID]; ok {
 		if v, ok := m[tier]; ok {
-			return v
+			return s.protect[dev.ID].Interval(tier, v)
 		}
 	}
-	return s.iv[tier]
+	return s.protect[dev.ID].Interval(tier, s.iv[tier])
 }
 
 func (s *stubCadence) Paused(dev queries.Device, _ time.Time) bool { return s.paused[dev.ID] }
+
+func (s *stubCadence) Protect(dev queries.Device, _ time.Time) devclass.Protect {
+	return s.protect[dev.ID]
+}
 
 // noJitter pins a device's phase to the middle of the jitter range, where
 // devclass.NextRun is exactly end + interval.

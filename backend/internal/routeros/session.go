@@ -69,6 +69,14 @@ var slowCommands = map[string]bool{
 	"/ping": true,
 }
 
+// IsHeavyRead reports a read that takes long on a weak device by its nature:
+// the Tier 0 counter print (≈1–2 s on a CRS354) and the big table reads of
+// slowCommands. The per-device scheduler judges their latency against the
+// counter print's floor, not a cheap read's.
+func IsHeavyRead(command string) bool {
+	return command == "/interface/print" || slowCommands[command]
+}
+
 // commandTimeout is the deadline RunCommand gives command on client.
 func commandTimeout(client *ros.Client, command string) time.Duration {
 	d := CommandTimeout

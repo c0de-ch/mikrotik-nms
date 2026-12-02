@@ -93,6 +93,9 @@ type DeviceMinute struct {
 	// liveness results cover.
 	PolledSeconds, Tier0OK, ReachableSeconds int64
 	Paused                                   bool
+	// ProtectLevel is the highest protect level in force during the minute
+	// (devclass.ProtectLevel: 0 L0, 1 L1, 2 L2).
+	ProtectLevel int64
 	// GapReason says why the minute is not covered ("" when it is).
 	GapReason string
 	// The quiet-window CPU samples: their sum, count and highest; the

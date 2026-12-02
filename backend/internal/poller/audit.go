@@ -693,11 +693,12 @@ func (a *Auditor) advance(p *pass, dev edgeproto.DeviceSpec, now time.Time) time
 		a.mu.Unlock()
 		return at
 	}
-	// A scheduled audit steps aside while the CPU is high: the reads it has
-	// made stand, the rest waits. (An admin's audit and every diagnose pass
-	// go on — that is what they are for.)
+	// A scheduled audit steps aside while the CPU is high, and while protect
+	// mode backs off from the device: the reads it has made stand, the rest
+	// waits. (An admin's audit and every diagnose pass go on — that is what
+	// they are for.)
 	if p.req.reason == PassScheduled {
-		if s, ok := a.cpu(dev.ID); ok && now.Sub(s.At) <= auditCPUFresh && s.CPU >= auditCPULimit {
+		if s, ok := a.cpu(dev.ID); dev.Protect.Protected() || (ok && now.Sub(s.At) <= auditCPUFresh && s.CPU >= auditCPULimit) {
 			p.waiting, p.nextAt = true, now.Add(auditHoldRetry)
 			at := p.nextAt
 			a.mu.Unlock()

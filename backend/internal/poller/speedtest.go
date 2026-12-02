@@ -116,9 +116,13 @@ func (sp *SpeedTestPoller) poll(ctx context.Context) {
 		}
 		// A scheduled download from a paused device is skipped without a
 		// sample (paused time is a gap, not an error); the API refuses a
-		// run-now with 409 meanwhile.
+		// run-now with 409 meanwhile. So is one from a device in protect
+		// mode: it runs no slow-lane session (design 4.5).
 		if dev, err := sp.device(test.DeviceID); err == nil && dev != nil && dev.Paused {
 			pauseLog.skipUntil("speed tests", dev.ID, dev.Name, dev.PausedUntil)
+			continue
+		} else if err == nil && dev != nil && dev.Protect.Protected() {
+			pauseLog.skipProtected("speed tests", dev.ID, dev.Name, dev.Protect)
 			continue
 		}
 		if ran > 0 {
