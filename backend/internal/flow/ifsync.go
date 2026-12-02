@@ -8,7 +8,6 @@ import (
 	"runtime/debug"
 	"time"
 
-	ros "github.com/go-routeros/routeros/v3"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/routeros"
 )
@@ -52,22 +51,22 @@ func (c *Collector) UseUplinkAge(age queries.UplinkAge) {
 	}
 }
 
-// poolRunner runs on deviceID's pooled client, looked up at the first
-// command: a sync the collector's reads fully serve never touches the pool.
-type poolRunner struct {
-	pool     *routeros.Pool
+// linkRunner runs on deviceID's link, looked up at the first command: a sync
+// the collector's reads fully serve never touches the device.
+type linkRunner struct {
+	link     func(ctx context.Context, deviceID string) routeros.Runner
 	deviceID string
 }
 
-func (r poolRunner) Run(command string, args ...string) (*ros.Reply, error) {
-	if r.pool == nil {
+func (r linkRunner) Run(command string, args ...string) (*routeros.Reply, error) {
+	if r.link == nil {
 		return nil, errNoClient
 	}
-	client := r.pool.GetLive(r.deviceID)
-	if client == nil {
+	run := r.link(context.Background(), r.deviceID)
+	if run == nil {
 		return nil, errNoClient
 	}
-	return routeros.ClientRunner{Client: client}.Run(command, args...)
+	return run.Run(command, args...)
 }
 
 // exporterIfaces returns deviceID's interface rows: src's snapshot when it
@@ -99,19 +98,19 @@ func exporterVLANs(src IfaceSource, run routeros.Runner, deviceID string) ([]rou
 // syncExporterIfaces maps a RouterOS exporter's ifIndexes to names: the hex
 // .id of /interface/print is the flow-export ifIndex, and /interface/vlan adds
 // vlan-id and parent — both taken from src's reads when it has them, printed
-// on the device's pooled client only before (the device is then not touched
+// on the device's link only before (the device is then not touched
 // at all once src has read it). Manual names survive. A failed VLAN read
 // fails the sync rather than storing the names without their VLAN ids. A
 // device whose polling is paused is not synced (its datagrams are still
 // decoded with the names it had).
-func syncExporterIfaces(db *sql.DB, pool *routeros.Pool, src IfaceSource, exp queries.FlowExporter) error {
+func syncExporterIfaces(db *sql.DB, link func(ctx context.Context, deviceID string) routeros.Runner, src IfaceSource, exp queries.FlowExporter) error {
 	if exp.DeviceID == "" {
 		return errNoClient
 	}
 	if dev, err := queries.GetDevice(db, exp.DeviceID); err == nil && dev.PollingPaused(time.Now()) {
 		return errNoClient
 	}
-	run := poolRunner{pool: pool, deviceID: exp.DeviceID}
+	run := linkRunner{link: link, deviceID: exp.DeviceID}
 	stats, err := exporterIfaces(src, run, exp.DeviceID)
 	if err != nil {
 		return err
@@ -156,7 +155,7 @@ func (c *Collector) ifsyncAll() {
 		if e.DeviceID == "" || !e.Enabled {
 			continue
 		}
-		if err := syncExporterIfaces(c.db, c.pool, c.ifaceSrc, e); err != nil && !errors.Is(err, errNoClient) {
+		if err := syncExporterIfaces(c.db, c.deviceLink(), c.ifaceSrc, e); err != nil && !errors.Is(err, errNoClient) {
 			log.Printf("flow ifsync: %s: %v", e.Name, err)
 		}
 	}
@@ -168,7 +167,7 @@ func (c *Collector) ifsyncOne(id int64) {
 	if err != nil || e == nil || e.DeviceID == "" {
 		return
 	}
-	if err := syncExporterIfaces(c.db, c.pool, c.ifaceSrc, *e); err != nil && !errors.Is(err, errNoClient) {
+	if err := syncExporterIfaces(c.db, c.deviceLink(), c.ifaceSrc, *e); err != nil && !errors.Is(err, errNoClient) {
 		log.Printf("flow ifsync: %s: %v", e.Name, err)
 	}
 }
@@ -218,7 +217,7 @@ func (c *Collector) maintLoop(ctx context.Context) {
 			})
 		case <-planT.C:
 			retry := false
-			safeMaint("plan", func() { retry = refreshPlan(c.db, c.pool, c.uplinkAge, c.now()) })
+			safeMaint("plan", func() { retry = refreshPlan(c.db, c.deviceLink(), c.uplinkAge, c.now()) })
 			if retry && planRetries < planMaxRetries {
 				planRetries++
 				planT.Reset(planRetry)

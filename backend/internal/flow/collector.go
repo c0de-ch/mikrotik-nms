@@ -35,6 +35,10 @@ type Collector struct {
 	pool *routeros.Pool
 	hub  *ws.Hub
 	cfg  Config
+	// link is the device link of the collector's reads (the export
+	// confirmation, the ifIndex sync, the address plan): the per-device
+	// scheduler's with it on (UseDeviceLink); nil = the pooled session.
+	link func(ctx context.Context, deviceID string) routeros.Runner
 
 	listenPorts map[uint16]bool // configured listen ports (self-export drop)
 	now         func() time.Time
@@ -98,6 +102,30 @@ type Collector struct {
 
 	started atomic.Bool   // Run began (enabled)
 	done    chan struct{} // closed when Run has finished its shutdown
+}
+
+// UseDeviceLink makes the collector's device reads go through link (the
+// per-device scheduler's, at the priority the wiring picked). Call before
+// Run.
+func (c *Collector) UseDeviceLink(link func(ctx context.Context, deviceID string) routeros.Runner) {
+	if c != nil {
+		c.link = link
+	}
+}
+
+// deviceLink is the collector's device link: link, else the pooled
+// session; nil without either (the collector then reads no device).
+func (c *Collector) deviceLink() func(ctx context.Context, deviceID string) routeros.Runner {
+	if c.link != nil {
+		return c.link
+	}
+	if c.pool == nil {
+		return nil
+	}
+	pool := c.pool
+	return func(ctx context.Context, deviceID string) routeros.Runner {
+		return routeros.PoolExec{Pool: pool}.Device(ctx, deviceID)
+	}
 }
 
 // New builds a collector. With an empty cfg.Listen it stays disabled: Run

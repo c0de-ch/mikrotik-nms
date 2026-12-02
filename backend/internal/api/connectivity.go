@@ -441,8 +441,8 @@ func (s *Server) handleRunPingTarget(w http.ResponseWriter, r *http.Request) {
 	if writeDialPolicyError(w, routeros.PollingAllowed()) {
 		return
 	}
-	client := s.pool.GetLive(deviceID)
-	if client == nil {
+	run := s.deviceLink(r.Context(), deviceID)
+	if run == nil {
 		writeError(w, http.StatusConflict, "no API connection to probing device yet — try again shortly")
 		return
 	}
@@ -453,12 +453,16 @@ func (s *Server) handleRunPingTarget(w http.ResponseWriter, r *http.Request) {
 		Address:   address,
 		ProbeFrom: queries.ProbeFromDevice,
 	}
-	res, err := routeros.RunPing(routeros.ClientRunner{Client: client}, routeros.PingOptions{
+	res, err := routeros.RunPing(run, routeros.PingOptions{
 		Address:    address,
 		Count:      s.connectivityPingCount(),
 		SrcAddress: t.SrcAddress,
 		Interface:  t.SrcInterface,
 	})
+	// The scheduler refusing the ping is no probe outcome: nothing to record.
+	if writeSchedRefusal(w, err) {
+		return
+	}
 	if err != nil {
 		// A trap (e.g. invalid address) is a real probe outcome: record it.
 		sample.Error = err.Error()

@@ -226,6 +226,21 @@ func (s storedState) WifiClients() ([]edgeproto.WifiClientPosition, error) {
 	return out, nil
 }
 
+// DeviceLink is a device's link for the code that is no collect half — the
+// API's on-demand reads, the live streams, the on-demand client refresh, the
+// flow collector's reads: the per-device scheduler's at a priority when it
+// is on (MIKROTIK_NMS_DEVSCHED=on), the pooled session otherwise. nil = no
+// session now. ctx bounds the reads of the turn.
+type DeviceLink func(ctx context.Context, deviceID string) routeros.Runner
+
+// Link is the device link at priority p (Manager.seamsAt's Exec).
+func (m *Manager) Link(p devsched.Priority) DeviceLink {
+	exec := m.seamsAt(p).Exec
+	return func(ctx context.Context, deviceID string) routeros.Runner {
+		return exec.Device(ctx, deviceID)
+	}
+}
+
 // seamsAt are m's seams for a poller whose reads run at priority p: with the
 // per-device scheduler on (MIKROTIK_NMS_DEVSCHED=on), every command of its
 // Exec and Connect links waits for the device's worker at p; with it off they

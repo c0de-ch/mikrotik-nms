@@ -110,6 +110,15 @@ func NewClientRefresher(db *sql.DB, pool *routeros.Pool, res *resolver.Resolver,
 	return cr
 }
 
+// UseDeviceLink makes the refresh's reads go through link (the per-device
+// scheduler's, at the priority the wiring picked). Call before Start.
+func (cr *ClientRefresher) UseDeviceLink(link DeviceLink) {
+	if link == nil {
+		return
+	}
+	cr.runner = func(deviceID string) routeros.Runner { return link(context.Background(), deviceID) }
+}
+
 // Status reports the refresh state as of now.
 func (cr *ClientRefresher) Status() ClientRefreshStatus {
 	cr.mu.Lock()

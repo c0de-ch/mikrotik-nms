@@ -46,6 +46,13 @@ type Server struct {
 	// do. nil (tests) = a schedule built from the database and config.
 	cadence poller.CadenceSource
 
+	// link is the device link of the on-demand reads (device addresses, a
+	// run-now device ping, the wifi debug read): the per-device scheduler's
+	// at interactive priority with it on — a read beyond the device's budget
+	// or under protect mode is answered 429 (writeSchedRefusal) — else the
+	// pooled session. nil = the pool's (deviceLink).
+	link poller.DeviceLink
+
 	// clients is the on-demand client refresh behind POST /clients/refresh.
 	// nil = not wired (tests): the client list is still served from the
 	// cache.
@@ -96,8 +103,8 @@ type flowSource interface {
 
 func NewRouter(db *sql.DB, hub *ws.Hub, cfg *config.Config, pool *routeros.Pool, m mailer.Sender,
 	portStats *poller.PortStatsCollector, flows *flow.Collector, cadence poller.CadenceSource,
-	clients *poller.ClientRefresher, auditor *poller.Auditor, probes poller.HostProber) http.Handler {
-	s := &Server{db: db, hub: hub, cfg: cfg, pool: pool, mailer: m, resolver: resolver.New(db), cadence: cadence}
+	clients *poller.ClientRefresher, auditor *poller.Auditor, probes poller.HostProber, link poller.DeviceLink) http.Handler {
+	s := &Server{db: db, hub: hub, cfg: cfg, pool: pool, mailer: m, resolver: resolver.New(db), cadence: cadence, link: link}
 	if portStats != nil {
 		s.portStats = portStats
 	}

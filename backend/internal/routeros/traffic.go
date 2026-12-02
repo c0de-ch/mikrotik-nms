@@ -3,8 +3,6 @@ package routeros
 import (
 	"strconv"
 	"strings"
-
-	ros "github.com/go-routeros/routeros/v3"
 )
 
 type TrafficData struct {
@@ -15,8 +13,8 @@ type TrafficData struct {
 }
 
 // GetTrafficSnapshot gets a one-shot traffic sample for an interface.
-func GetTrafficSnapshot(client *ros.Client, ifaceName string) (*TrafficData, error) {
-	reply, err := RunCommand(client, "/interface/monitor-traffic",
+func GetTrafficSnapshot(run Runner, ifaceName string) (*TrafficData, error) {
+	reply, err := run.Run("/interface/monitor-traffic",
 		"=interface="+ifaceName,
 		"=once=",
 	)
@@ -51,12 +49,12 @@ func GetTrafficSnapshot(client *ros.Client, ifaceName string) (*TrafficData, err
 // /interface/monitor-traffic call (comma-separated), returning a map keyed by
 // interface name. This keeps the switch port-grid to a single API round-trip
 // instead of one call per port.
-func GetPortTraffic(client *ros.Client, names []string) (map[string]TrafficData, error) {
+func GetPortTraffic(run Runner, names []string) (map[string]TrafficData, error) {
 	out := make(map[string]TrafficData, len(names))
 	if len(names) == 0 {
 		return out, nil
 	}
-	reply, err := RunCommand(client, "/interface/monitor-traffic",
+	reply, err := run.Run("/interface/monitor-traffic",
 		"=interface="+strings.Join(names, ","),
 		"=once=",
 	)

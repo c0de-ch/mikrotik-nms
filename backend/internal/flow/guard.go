@@ -2,6 +2,7 @@ package flow
 
 import (
 	"cmp"
+	"context"
 	"log"
 	"net/netip"
 	"slices"
@@ -173,11 +174,12 @@ func (c *Collector) checkExport(deviceID string, now time.Time) bool {
 	if !chk.CheckedAt.IsZero() && now.Sub(chk.CheckedAt) < exportCheckEvery {
 		return false
 	}
-	if c.pool == nil {
+	link := c.deviceLink()
+	if link == nil {
 		return false
 	}
-	client := c.pool.GetLive(deviceID)
-	if client == nil {
+	run := link(context.Background(), deviceID)
+	if run == nil {
 		return false // no session: the next sighting asks again
 	}
 	c.exportChecked[deviceID] = now
@@ -188,7 +190,7 @@ func (c *Collector) checkExport(deviceID string, now time.Time) bool {
 	}
 	result, detail := queries.FlowExportNotExporting, ""
 	var targets []netip.AddrPort
-	st, err := routeros.ReadTrafficFlow(routeros.ClientRunner{Client: client})
+	st, err := routeros.ReadTrafficFlow(run)
 	switch {
 	case err != nil:
 		result, detail = queries.FlowExportCheckFailed, "the read of /ip/traffic-flow failed: "+err.Error()

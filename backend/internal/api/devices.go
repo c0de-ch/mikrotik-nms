@@ -355,12 +355,15 @@ func (s *Server) handleDeviceAddresses(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "device is "+status)
 		return
 	}
-	client := s.pool.GetLive(id)
-	if client == nil {
+	run := s.deviceLink(r.Context(), id)
+	if run == nil {
 		writeError(w, http.StatusConflict, "no API connection to device yet — try again shortly")
 		return
 	}
-	addrs, err := rosutil.ListAddresses(client)
+	addrs, err := rosutil.ListAddresses(run)
+	if writeSchedRefusal(w, err) {
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "failed to read addresses from device: "+err.Error())
 		return

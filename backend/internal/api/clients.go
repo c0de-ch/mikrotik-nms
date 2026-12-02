@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/mikrotik-nms/backend/internal/database/queries"
+	"github.com/mikrotik-nms/backend/internal/devsched"
 	"github.com/mikrotik-nms/backend/internal/macvendor"
 	"github.com/mikrotik-nms/backend/internal/poller"
 	"github.com/mikrotik-nms/backend/internal/routeros"
@@ -55,8 +56,8 @@ func (s *Server) handleDebugWifiRaw(w http.ResponseWriter, r *http.Request) {
 	if s.writePollingPaused(w, deviceID) {
 		return
 	}
-	client := s.pool.GetLive(deviceID)
-	if client == nil {
+	run := s.deviceLink(r.Context(), deviceID)
+	if run == nil {
 		writeError(w, http.StatusNotFound, "device not connected")
 		return
 	}
@@ -64,6 +65,7 @@ func (s *Server) handleDebugWifiRaw(w http.ResponseWriter, r *http.Request) {
 	results := make(map[string]interface{})
 
 	// Try all three sources
+	var refused error
 	for _, cmd := range []string{
 		"/interface/wifi/registration-table/print",
 		"/caps-man/registration-table/print",
@@ -71,13 +73,22 @@ func (s *Server) handleDebugWifiRaw(w http.ResponseWriter, r *http.Request) {
 	} {
 		func() {
 			defer func() { recover() }()
-			raw, err := routeros.RawCommand(client, cmd)
+			raw, err := routeros.RawCommand(run, cmd)
 			if err != nil {
+				if devsched.IsBusy(err) || devsched.IsProtected(err) || errors.Is(err, devsched.ErrStale) {
+					refused = err
+				}
 				results[cmd] = map[string]string{"error": err.Error()}
 				return
 			}
 			results[cmd] = raw
 		}()
+		if refused != nil {
+			break // the device's budget or protect mode refused: the rest would be too
+		}
+	}
+	if writeSchedRefusal(w, refused) {
+		return
 	}
 
 	writeJSON(w, http.StatusOK, results)

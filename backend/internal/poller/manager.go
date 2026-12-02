@@ -185,12 +185,18 @@ func NewManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cfg *config.Config
 	// read closes the device's pooled session.
 	m.hostReads = NewHostsPoller(hostsSeams(m.seamsAt(devsched.L2State), m.portStats), m.portStats, m.portStats, closePooledSession(pool), m.clock)
 	m.clients = NewClientRefresher(db, pool, resolver.New(db), m.caps, m.cadence)
+	// The refresh pulls the scheduled client reads forward: with the
+	// scheduler on, at their priority and within the device's budget.
+	m.clients.UseDeviceLink(m.Link(devsched.L2State))
 	m.firmware = NewFirmwareChecker(db, hub)
 	// The port-stats collector's Tier 0 read is the one interface print:
 	// the flow ifIndex sync (here), the port monitor and the uplink pass
 	// (Start, topology) read its snapshot instead of printing again; its
 	// stacking read (Tier 3c) also serves the sync's VLAN rows.
 	m.flows.UseIfaceSource(m.portStats)
+	// The collector's device reads (the export confirmation, the ifIndex
+	// sync, the address plan) go through the scheduler with it on.
+	m.flows.UseDeviceLink(m.Link(devsched.L2State))
 	// The flow plan and point facing judge egress rows as the map does.
 	m.flows.UseUplinkAge(UplinkAge(m.cadence))
 	// Device load: the recorder turns the collector's Tier 0 coverage of
@@ -306,6 +312,7 @@ func (m *Manager) Start() {
 	trafficMgr := NewTrafficManager(m.db, m.pool, m.hub)
 	if m.sched != nil {
 		trafficMgr.UseProtect(m.sched.Protect)
+		trafficMgr.UseDeviceLink(m.Link(devsched.Live))
 	}
 	go trafficMgr.Run(ctx)
 

@@ -2,8 +2,6 @@ package routeros
 
 import (
 	"strings"
-
-	ros "github.com/go-routeros/routeros/v3"
 )
 
 // DeviceAddress is one address configured on a device, annotated with the
@@ -21,9 +19,9 @@ type DeviceAddress struct {
 // enabled IPv4 plus global IPv6 addresses. Link-local IPv6 is skipped —
 // fetch cannot source from fe80:: without a zone. VLAN annotation is
 // best-effort: a device with no /interface/vlan rows simply gets none.
-func ListAddresses(client *ros.Client) ([]DeviceAddress, error) {
+func ListAddresses(run Runner) ([]DeviceAddress, error) {
 	vlanIDs := map[string]string{}
-	if reply, err := RunCommand(client, "/interface/vlan/print", "=.proplist=name,vlan-id"); err == nil {
+	if reply, err := run.Run("/interface/vlan/print", "=.proplist=name,vlan-id"); err == nil {
 		for _, re := range reply.Re {
 			m := GetSentenceMap(re)
 			if m["name"] != "" {
@@ -37,7 +35,7 @@ func ListAddresses(client *ros.Client) ([]DeviceAddress, error) {
 		{"/ip/address/print", "ip"},
 		{"/ipv6/address/print", "ipv6"},
 	} {
-		reply, err := RunCommand(client, src.path, "=.proplist=address,interface,disabled")
+		reply, err := run.Run(src.path, "=.proplist=address,interface,disabled")
 		if err != nil {
 			if src.family == "ipv6" {
 				continue // IPv6 package may be disabled on the device
