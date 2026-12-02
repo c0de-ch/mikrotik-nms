@@ -47,7 +47,9 @@ type PortMinutesSeen struct {
 	Rows []PortMinute
 }
 
-// PortMinute is one interface's counters over one minute.
+// PortMinute is one interface's counters over one minute, as one sender
+// counted them: the whole minute, or a part of it — how two parts of the
+// same minute combine, field by field, is PortMinuteMerges (merge.go).
 type PortMinute struct {
 	DeviceID  string
 	Interface string
@@ -59,6 +61,9 @@ type PortMinute struct {
 	RxBpsMax, TxBpsMax int64
 	RxPpsAvg, TxPpsAvg int64
 	RxBytes, TxBytes   int64
+	// RxPackets and TxPackets are the packets counted in the minute: what a
+	// merged minute's packet rates are worked out from (Merge).
+	RxPackets, TxPackets int64
 	// Samples counts the intervals with usable byte counters that ended in
 	// the minute.
 	Samples int64
@@ -83,7 +88,9 @@ type DeviceMinutesSeen struct {
 	Rows []DeviceMinute
 }
 
-// DeviceMinute is one device's minute.
+// DeviceMinute is one device's minute as one sender saw it: the whole
+// minute, or a part of it — how two parts combine is DeviceMinuteMerges
+// (merge.go).
 type DeviceMinute struct {
 	DeviceID string
 	// Minute is the minute's start (UTC).
@@ -104,7 +111,10 @@ type DeviceMinute struct {
 	CPUSum, CPUSamples, CPUMax int64
 	CPUPost, FreeMemoryMin     *int64
 	UptimeSeconds              *int64
-	Rebooted                   bool
+	// UptimeAt is when UptimeSeconds was read: of two parts of a minute the
+	// uptime read later stands (Merge). Zero: the observation's ObservedAt.
+	UptimeAt time.Time
+	Rebooted bool
 	// What the NMS sent the device, counted in the minute a command ended.
 	NMSCmds, NMSWallMs, NMSRows, NMSTimeouts, NMSReconnects int64
 }

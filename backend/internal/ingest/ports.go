@@ -40,12 +40,23 @@ func ApplyInterfacesSeen(tx queries.DBTX, o edgeproto.Observation, at queries.St
 }
 
 // ApplyPortMinutesSeen stores the port counters of the minutes a flush made
-// final (edgeproto.KindPortMinutesSeen; queries.InsertPortStats1m: INSERT OR
-// REPLACE, the rows of a device that is gone skipped).
-func ApplyPortMinutesSeen(tx queries.DBTX, o edgeproto.Observation) error {
+// final (edgeproto.KindPortMinutesSeen), the rows of a device that is gone
+// skipped. Under ingest semantics v1 (at is the database's clock) a minute
+// already stored is replaced (queries.InsertPortStats1m: INSERT OR REPLACE).
+// Under v2 the rows are parts of their minutes: one that finds its minute
+// stored is merged into it, field by field as edgeproto.PortMinuteMerges
+// declares (queries.MergePortMinutes) — so a part must reach this function
+// once: applied twice, it counts twice.
+func ApplyPortMinutesSeen(tx queries.DBTX, o edgeproto.Observation, at queries.Stamp) error {
 	s, ok := o.Body.(edgeproto.PortMinutesSeen)
 	if !ok {
 		return fmt.Errorf("ingest: %s %q: body is %T, want edgeproto.PortMinutesSeen", o.Kind, o.Subject, o.Body)
+	}
+	if at.Observed() {
+		if err := queries.MergePortMinutes(tx, s.Rows); err != nil {
+			return fmt.Errorf("ingest: %d port minutes: %w", len(s.Rows), err)
+		}
+		return nil
 	}
 	rows := make([]queries.PortStatRow, 0, len(s.Rows))
 	for _, m := range s.Rows {
@@ -71,12 +82,22 @@ func PortStatRow(m edgeproto.PortMinute) queries.PortStatRow {
 }
 
 // ApplyDeviceMinutesSeen stores the device-minutes a flush made final
-// (edgeproto.KindDeviceMinutesSeen; queries.UpsertDeviceMinutes: a minute
-// already stored is replaced, the rows of a device that is gone skipped).
-func ApplyDeviceMinutesSeen(tx queries.DBTX, o edgeproto.Observation) error {
+// (edgeproto.KindDeviceMinutesSeen), the rows of a device that is gone
+// skipped. Under ingest semantics v1 a minute already stored is replaced
+// (queries.UpsertDeviceMinutes); under v2 the rows are parts of their
+// minutes, merged into what is stored as edgeproto.DeviceMinuteMerges
+// declares (queries.MergeDeviceMinutes) — an uptime whose row does not say
+// when it was read counts as read at the observation's time.
+func ApplyDeviceMinutesSeen(tx queries.DBTX, o edgeproto.Observation, at queries.Stamp) error {
 	s, ok := o.Body.(edgeproto.DeviceMinutesSeen)
 	if !ok {
 		return fmt.Errorf("ingest: %s %q: body is %T, want edgeproto.DeviceMinutesSeen", o.Kind, o.Subject, o.Body)
+	}
+	if at.Observed() {
+		if err := queries.MergeDeviceMinutes(tx, s.Rows, at.Time()); err != nil {
+			return fmt.Errorf("ingest: %d device-minutes: %w", len(s.Rows), err)
+		}
+		return nil
 	}
 	rows := make([]queries.DeviceMinute, 0, len(s.Rows))
 	for _, m := range s.Rows {

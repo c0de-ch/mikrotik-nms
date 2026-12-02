@@ -1061,9 +1061,10 @@ func (a *minuteAcc) idle() bool {
 }
 
 // row converts an accumulated minute: avg = Σbytes*8/Σdt (not the mean of the
-// interval rates), max = highest interval rate, pps = Σpackets/Σdt; the drop,
-// error and link-down deltas as accumulated (NULL for a counter the
-// interface does not carry), and the seconds the port was observed for.
+// interval rates), max = highest interval rate, pps = Σpackets/Σdt; the bytes
+// and packets themselves; the drop, error and link-down deltas as
+// accumulated (NULL for a counter the interface does not carry), and the
+// seconds the port was observed for.
 func (a *minuteAcc) row(key portStatsKey, minute time.Time) edgeproto.PortMinute {
 	extra := func(i int) *int64 {
 		if a.extra.has&(1<<i) == 0 {
@@ -1080,6 +1081,8 @@ func (a *minuteAcc) row(key portStatsKey, minute time.Time) edgeproto.PortMinute
 		TxBpsMax:       a.txMax,
 		RxBytes:        a.rxBytes,
 		TxBytes:        a.txBytes,
+		RxPackets:      a.rxPackets,
+		TxPackets:      a.txPackets,
 		Samples:        a.samples,
 		RxDrop:         extra(extraRxDrop),
 		TxDrop:         extra(extraTxDrop),

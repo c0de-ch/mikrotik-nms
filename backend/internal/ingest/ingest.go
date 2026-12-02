@@ -58,7 +58,12 @@ const (
 	// V2 stamps every row an observation writes with the observation's time
 	// (observed_at): when the device was read, however long after the read
 	// the row is applied — as an edge's backlog will be (design 5.4). An
-	// observation without that time is refused.
+	// observation without that time is refused. And its minutes are additive:
+	// a port- or device-minute row is a part of its minute, merged into what
+	// is stored field by field (edgeproto.PortMinuteMerges,
+	// DeviceMinuteMerges) where V1 replaces the row — what was read before a
+	// restart and the rest after it, or two owners' shares around a transfer,
+	// make one minute.
 	V2
 )
 
@@ -80,9 +85,9 @@ func (sem Semantics) stamp(o edgeproto.Observation) (queries.Stamp, error) {
 type applyFunc func(tx queries.DBTX, o edgeproto.Observation, at queries.Stamp) ([]Notice, error)
 
 // applyFuncs holds every kind's one apply function. Those that stamp a time
-// of the write take at (silentAt, or an applyFunc as it is); the others
-// (silent, unstamped) write only times the observation carries — the same
-// under either semantics.
+// of the write — or, the minute kinds, write differently under v2 — take at
+// (silentAt, or an applyFunc as it is); the others (silent, unstamped) write
+// only times the observation carries — the same under either semantics.
 var applyFuncs = map[edgeproto.Kind]applyFunc{
 	edgeproto.KindClientSeen:            silentAt(ApplyClientSeen),
 	edgeproto.KindNeighborSeen:          silentAt(ApplyNeighborSeen),
@@ -108,8 +113,8 @@ var applyFuncs = map[edgeproto.Kind]applyFunc{
 	edgeproto.KindWifiClientSeen:        silentAt(ApplyWifiClientSeen),
 	edgeproto.KindWifiRegistrationsSeen: silent(ApplyWifiRegistrationsSeen),
 	edgeproto.KindInterfacesSeen:        silentAt(ApplyInterfacesSeen),
-	edgeproto.KindPortMinutesSeen:       silent(ApplyPortMinutesSeen),
-	edgeproto.KindDeviceMinutesSeen:     silent(ApplyDeviceMinutesSeen),
+	edgeproto.KindPortMinutesSeen:       silentAt(ApplyPortMinutesSeen),
+	edgeproto.KindDeviceMinutesSeen:     silentAt(ApplyDeviceMinutesSeen),
 	edgeproto.KindAuditPassStarted:      silent(ApplyAuditPassStarted),
 	edgeproto.KindAuditPassFinished:     silent(ApplyAuditPassFinished),
 	edgeproto.KindAuditPassesCutOff:     silent(ApplyAuditPassesCutOff),
