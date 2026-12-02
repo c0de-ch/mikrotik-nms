@@ -24,7 +24,7 @@ import (
 // a reachable device last_seen, the time of the check; for an unreachable
 // one the error, and last_seen when there was a contact. A device whose row
 // is gone is neither stored nor told of.
-func ApplyLivenessChecked(tx queries.DBTX, o edgeproto.Observation) ([]Notice, error) {
+func ApplyLivenessChecked(tx queries.DBTX, o edgeproto.Observation, at queries.Stamp) ([]Notice, error) {
 	l, ok := o.Body.(edgeproto.LivenessChecked)
 	if !ok {
 		return nil, fmt.Errorf("ingest: %s %q: body is %T, want edgeproto.LivenessChecked", o.Kind, o.Subject, o.Body)
@@ -34,7 +34,7 @@ func ApplyLivenessChecked(tx queries.DBTX, o edgeproto.Observation) ([]Notice, e
 		return nil, fmt.Errorf("ingest: %s without a device", o.Kind)
 	}
 	if l.Reachable {
-		if err := queries.MarkDeviceOnline(tx, id); err != nil {
+		if err := queries.MarkDeviceOnline(tx, id, at); err != nil {
 			return nil, fmt.Errorf("ingest: %s online: %w", id, err)
 		}
 		return []Notice{{Topic: "device.health", Data: map[string]any{
@@ -44,7 +44,7 @@ func ApplyLivenessChecked(tx queries.DBTX, o edgeproto.Observation) ([]Notice, e
 		}}}, nil
 	}
 	errStr := l.Error
-	status, lastSeen, err := queries.MarkDeviceUnreachableAfter(tx, id, l.OfflineAfter, &errStr)
+	status, lastSeen, err := queries.MarkDeviceUnreachableAfter(tx, id, l.OfflineAfter, &errStr, at)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

@@ -131,7 +131,7 @@ func TestDeviceCoverageQueries(t *testing.T) {
 func TestRollupDeviceHours(t *testing.T) {
 	db := testDB(t)
 	seedPortStatsDevice(t, db, "1")
-	if err := UpdateDeviceInfo(db, "1", "MikroTik", "board", "7.20", "", "arm"); err != nil {
+	if err := UpdateDeviceInfo(db, "1", "MikroTik", "board", "7.20", "", "arm", Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -181,7 +181,7 @@ func TestRollupDeviceHours(t *testing.T) {
 
 	// Idempotent; a re-roll after an upgrade keeps the version the hour was
 	// first rolled with.
-	if err := UpdateDeviceInfo(db, "1", "MikroTik", "board", "7.21", "", "arm"); err != nil {
+	if err := UpdateDeviceInfo(db, "1", "MikroTik", "board", "7.21", "", "arm", Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	roll()
@@ -270,7 +270,7 @@ func TestUpdateDeviceLoadLeavesStatusAlone(t *testing.T) {
 	}
 	free := int64(24 << 20)
 	used := total - free
-	got, gotTotal, err := UpdateDeviceLoad(db, "1", 37, &free, "1d2h")
+	got, gotTotal, err := UpdateDeviceLoad(db, "1", 37, &free, "1d2h", Stamp{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -288,7 +288,7 @@ func TestUpdateDeviceLoadLeavesStatusAlone(t *testing.T) {
 		t.Errorf("a load sample must not touch status, last_seen, last_error or memory_total: %+v", d)
 	}
 	// A sample without free memory or uptime: cpu only.
-	if got, _, err = UpdateDeviceLoad(db, "1", 12, nil, ""); err != nil || got != nil {
+	if got, _, err = UpdateDeviceLoad(db, "1", 12, nil, "", Stamp{}); err != nil || got != nil {
 		t.Fatalf("without free memory: wrote %v, %v", got, err)
 	}
 	d, _ = GetDevice(db, "1")
@@ -297,7 +297,7 @@ func TestUpdateDeviceLoadLeavesStatusAlone(t *testing.T) {
 	}
 	// More free than the total there is: nothing in use, never below 0.
 	free = total + 4096
-	if got, _, err = UpdateDeviceLoad(db, "1", 12, &free, ""); err != nil || got == nil || *got != 0 {
+	if got, _, err = UpdateDeviceLoad(db, "1", 12, &free, "", Stamp{}); err != nil || got == nil || *got != 0 {
 		t.Errorf("free above the total: wrote %v, %v; want 0", got, err)
 	}
 	// The total not read yet, or 0: the memory in use stays.
@@ -305,14 +305,14 @@ func TestUpdateDeviceLoadLeavesStatusAlone(t *testing.T) {
 		if _, err := db.Exec(`UPDATE devices SET memory_total = ?, memory_used = 7 WHERE id = '1'`, none); err != nil {
 			t.Fatal(err)
 		}
-		if got, _, err = UpdateDeviceLoad(db, "1", 13, &free, ""); err != nil || got != nil {
+		if got, _, err = UpdateDeviceLoad(db, "1", 13, &free, "", Stamp{}); err != nil || got != nil {
 			t.Errorf("total %v: wrote memory %v, %v; want none", none, got, err)
 		}
 		if d, _ = GetDevice(db, "1"); *d.MemoryUsed != 7 || *d.CPULoad != 13 {
 			t.Errorf("total %v: mem %v cpu %v, want 7 kept and 13", none, *d.MemoryUsed, *d.CPULoad)
 		}
 	}
-	if _, _, err := UpdateDeviceLoad(db, "gone", 1, &free, "1s"); !errors.Is(err, sql.ErrNoRows) {
+	if _, _, err := UpdateDeviceLoad(db, "gone", 1, &free, "1s", Stamp{}); !errors.Is(err, sql.ErrNoRows) {
 		t.Errorf("a device that is not there: %v, want sql.ErrNoRows", err)
 	}
 }

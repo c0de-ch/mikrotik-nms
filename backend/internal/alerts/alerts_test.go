@@ -318,7 +318,7 @@ func TestParallelAPIPollerRule(t *testing.T) {
 		{DeviceID: "d1", Kind: RuleParallelAPIPoller, Severity: "warn", Detail: "user old from 192.0.2.52 via api"},
 		{DeviceID: "d1", Kind: "login_failure", Severity: "warn", Detail: "user admin from 192.0.2.70 via ssh"},
 	} {
-		if err := queries.UpsertDeviceFinding(db, &f); err != nil {
+		if err := queries.UpsertDeviceFinding(db, &f, queries.Stamp{}); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -33,7 +33,7 @@ func TestAuditFindingsUpsertAndReplace(t *testing.T) {
 		}
 	}
 	// A finding the login watch owns sits next to them.
-	if err := UpsertDeviceFinding(db, &DeviceFinding{DeviceID: "d1", Kind: "parallel_api_poller", Severity: "warn", Detail: "user x from 198.51.100.2 via api"}); err != nil {
+	if err := UpsertDeviceFinding(db, &DeviceFinding{DeviceID: "d1", Kind: "parallel_api_poller", Severity: "warn", Detail: "user x from 198.51.100.2 via api"}, Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -107,7 +107,7 @@ func TestAuditHoldsAndReleasesSharedFindings(t *testing.T) {
 	t1 := time.Date(2026, 3, 2, 12, 0, 0, 0, time.UTC)
 	const kind = "parallel_api_poller"
 	// The login watch recorded one; the audit then saw it, and two more.
-	if err := UpsertDeviceFinding(db, &DeviceFinding{DeviceID: "d1", Kind: kind, Severity: "warn", Detail: "user a from 198.51.100.1 via api"}); err != nil {
+	if err := UpsertDeviceFinding(db, &DeviceFinding{DeviceID: "d1", Kind: kind, Severity: "warn", Detail: "user a from 198.51.100.1 via api"}, Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	for _, f := range []*DeviceFinding{
@@ -362,7 +362,7 @@ func TestBridgePortStatusKeepsHWAndHorizon(t *testing.T) {
 		{ID: "s1:bridge:ether1", DeviceID: "s1", BridgeName: "bridge", PortInterface: "ether1", HW: &yes, HWOffload: &no, Horizon: "none"},
 		{ID: "s1:bridge:ether2", DeviceID: "s1", BridgeName: "bridge", PortInterface: "ether2", Horizon: "3"},
 	} {
-		if err := UpsertBridgePortStatus(db, p); err != nil {
+		if err := UpsertBridgePortStatus(db, p, Stamp{}); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -39,6 +39,15 @@ func (b *Builder) UseNeighborAge(age NeighborAge) *Builder {
 	return b
 }
 
+// UseClock judges the neighbor and egress rows' age at now() instead of the
+// wall clock: the loops' clock, which stamps those rows' read times
+// (MIKROTIK_NMS_INGEST_SEMANTICS=v2) — the links' own last_seen stays the
+// database's.
+func (b *Builder) UseClock(now func() time.Time) *Builder {
+	b.now = now
+	return b
+}
+
 // UseUplinkAge judges the egress rows the graph's Internet / gateway / VPN
 // elements come from by age (per device; see queries.ListFreshDeviceUplinks).
 // Without one every device gets queries.DefaultUplinkWindow.

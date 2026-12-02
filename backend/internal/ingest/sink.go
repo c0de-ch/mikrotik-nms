@@ -18,6 +18,14 @@ type Sink struct {
 	// fence screens every observation by its sender's ownership
 	// (MIKROTIK_NMS_TENURE=enforce); nil = nothing is fenced.
 	fence *Tenures
+	// sem is how the applied rows are stamped (MIKROTIK_NMS_INGEST_SEMANTICS).
+	sem Semantics
+}
+
+// UseSemantics makes the sink stamp the rows it applies as sem says (V1
+// until then). Call before the sink is used.
+func (s *Sink) UseSemantics(sem Semantics) {
+	s.sem = sem
 }
 
 // UseFence makes the sink accept a record only as its sender's ownership
@@ -60,7 +68,7 @@ func (s *Sink) Emit(ctx context.Context, tx edgeproto.StateTx, obs ...edgeproto.
 		return nil
 	}
 	if tx != nil {
-		return applyInCallersTx(tx, obs, s.fence)
+		return applyInCallersTx(tx, obs, s.fence, s.sem)
 	}
 	own, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -68,7 +76,7 @@ func (s *Sink) Emit(ctx context.Context, tx edgeproto.StateTx, obs ...edgeproto.
 	}
 	// After a Commit this returns sql.ErrTxDone and does nothing.
 	defer func() { _ = own.Rollback() }()
-	notices, err := applyAll(own, obs, s.fence)
+	notices, err := applyAll(own, obs, s.fence, s.sem)
 	if err != nil {
 		return err
 	}
@@ -81,7 +89,7 @@ func (s *Sink) Emit(ctx context.Context, tx edgeproto.StateTx, obs ...edgeproto.
 
 // applyAll applies obs in order and returns their notices, in that order;
 // fence (nil: none) screens each first.
-func applyAll(tx queries.DBTX, obs []edgeproto.Observation, fence *Tenures) ([]Notice, error) {
+func applyAll(tx queries.DBTX, obs []edgeproto.Observation, fence *Tenures, sem Semantics) ([]Notice, error) {
 	var notices []Notice
 	for _, o := range obs {
 		o, fenced, err := screened(tx, o, fence)
@@ -91,7 +99,7 @@ func applyAll(tx queries.DBTX, obs []edgeproto.Observation, fence *Tenures) ([]N
 		if fenced {
 			continue
 		}
-		n, err := Apply(tx, o)
+		n, err := sem.Apply(tx, o)
 		if err != nil {
 			return nil, err
 		}
@@ -104,7 +112,7 @@ func applyAll(tx queries.DBTX, obs []edgeproto.Observation, fence *Tenures) ([]N
 // when the caller commits it, so it refuses an observation with a notice:
 // published now, the notice could tell of a write that is then rolled back;
 // held, it would be lost without a word.
-func applyInCallersTx(tx queries.DBTX, obs []edgeproto.Observation, fence *Tenures) error {
+func applyInCallersTx(tx queries.DBTX, obs []edgeproto.Observation, fence *Tenures, sem Semantics) error {
 	for _, o := range obs {
 		o, fenced, err := screened(tx, o, fence)
 		if err != nil {
@@ -113,7 +121,7 @@ func applyInCallersTx(tx queries.DBTX, obs []edgeproto.Observation, fence *Tenur
 		if fenced {
 			continue
 		}
-		notices, err := Apply(tx, o)
+		notices, err := sem.Apply(tx, o)
 		if err != nil {
 			return err
 		}

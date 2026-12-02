@@ -23,11 +23,11 @@ type FirmwareStatus struct {
 // stored ones, so a failed read never blanks them) together with the newest
 // version of its channel and whether that is an update. LatestVersion nil =
 // the channel's newest is not known yet. last_checked is the device read.
-func UpsertDeviceFirmware(db DBTX, f *FirmwareStatus) error {
+func UpsertDeviceFirmware(db DBTX, f *FirmwareStatus, at Stamp) error {
 	_, err := db.Exec(
 		`INSERT INTO firmware_status (id, device_id, channel, installed_version, latest_version,
 		    update_available, routerboard_current, routerboard_upgrade, last_checked, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), COALESCE(?, CURRENT_TIMESTAMP))
 		 ON CONFLICT(device_id) DO UPDATE SET
 		    channel=excluded.channel,
 		    installed_version=COALESCE(NULLIF(excluded.installed_version, ''), firmware_status.installed_version),
@@ -35,9 +35,9 @@ func UpsertDeviceFirmware(db DBTX, f *FirmwareStatus) error {
 		    update_available=excluded.update_available,
 		    routerboard_current=COALESCE(excluded.routerboard_current, firmware_status.routerboard_current),
 		    routerboard_upgrade=COALESCE(excluded.routerboard_upgrade, firmware_status.routerboard_upgrade),
-		    last_checked=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP`,
+		    last_checked=excluded.last_checked, updated_at=excluded.updated_at`,
 		f.DeviceID+":fw", f.DeviceID, f.Channel, f.InstalledVersion, f.LatestVersion,
-		f.UpdateAvailable, f.RouterboardCurrent, f.RouterboardUpgrade,
+		f.UpdateAvailable, f.RouterboardCurrent, f.RouterboardUpgrade, at.arg(), at.arg(),
 	)
 	return err
 }

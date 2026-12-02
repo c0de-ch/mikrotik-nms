@@ -249,7 +249,7 @@ func (ue *UpgradeExecutor) upgradeDevice(jobID string, jd queries.UpgradeJobDevi
 		publish("failed", fmt.Sprintf("post-reboot check failed: %v", err))
 		return false
 	}
-	if err := queries.UpdateDeviceInfo(ue.db, dev.ID, res.Platform, res.Board, res.Version, "", res.Architecture); err != nil {
+	if err := queries.UpdateDeviceInfo(ue.db, dev.ID, res.Platform, res.Board, res.Version, "", res.Architecture, queries.Stamp{}); err != nil {
 		log.Printf("firmware: store the details of %s after the upgrade: %v", dev.ID, err)
 	}
 	if ue.firmware != nil {

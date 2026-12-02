@@ -249,7 +249,7 @@ func TestRunNowFromTheHost(t *testing.T) {
 		!strings.Contains(rec.Body.String(), "cannot probe client") {
 		t.Errorf("a watch without an address = %d %s, want 409", rec.Code, rec.Body.String())
 	}
-	if err := queries.UpsertMACLookup(s.db, &queries.MACLookup{MACAddress: "02:00:5E:10:00:01", IPAddress: "192.0.2.101", Source: "arp"}); err != nil {
+	if err := queries.UpsertMACLookup(s.db, &queries.MACLookup{MACAddress: "02:00:5E:10:00:01", IPAddress: "192.0.2.101", Source: "arp"}, queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	if rec := doJSON(t, h, http.MethodPost, "/connectivity/targets/watch/run", ""); rec.Code != http.StatusOK {

@@ -10,7 +10,7 @@ func TestBridgePortStatusOptionalFieldsRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := UpsertBridgeStatus(db, &BridgeStatus{ID: "d1:bridge", DeviceID: "d1", BridgeName: "bridge", Protocol: "rstp",
-		STPEnabled: true, TopologyChanges: 9, PortCount: 2, STPSource: "print"}); err != nil {
+		STPEnabled: true, TopologyChanges: 9, PortCount: 2, STPSource: "print"}, Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	tcn, fwd, pvid := 3, true, 28
@@ -20,7 +20,7 @@ func TestBridgePortStatusOptionalFieldsRoundTrip(t *testing.T) {
 		HWOffloadGroup: "switch1", PVID: &pvid, PortState: "in-bridge", EdgeConfig: "auto"}
 	unknown := &BridgePortStatus{ID: "d1:bridge:ether2", DeviceID: "d1", BridgeName: "bridge", PortInterface: "ether2", Edge: true}
 	for _, p := range []*BridgePortStatus{known, unknown} {
-		if err := UpsertBridgePortStatus(db, p); err != nil {
+		if err := UpsertBridgePortStatus(db, p, Stamp{}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -47,7 +47,7 @@ func TestBridgePortStatusOptionalFieldsRoundTrip(t *testing.T) {
 
 	// An update that no longer knows a field clears it to NULL again.
 	known.TopologyChanges = nil
-	if err := UpsertBridgePortStatus(db, known); err != nil {
+	if err := UpsertBridgePortStatus(db, known, Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	ports, _ = ListBridgePortStatus(db)

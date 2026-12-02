@@ -321,7 +321,7 @@ func TestNetworkHealthPruneOnlyWithPolling(t *testing.T) {
 		// The loop's trigger runs it: a row its device stopped reporting
 		// an hour ago goes.
 		classFleet(t, db, map[string]devclass.Class{"sw": devclass.C3})
-		if err := queries.UpsertBridgeVLAN(db, &queries.BridgeVLAN{ID: "sw:bridge:10", DeviceID: "sw", BridgeName: "bridge", VLANIDs: "10"}); err != nil {
+		if err := queries.UpsertBridgeVLAN(db, &queries.BridgeVLAN{ID: "sw:bridge:10", DeviceID: "sw", BridgeName: "bridge", VLANIDs: "10"}, queries.Stamp{}); err != nil {
 			t.Fatal(err)
 		}
 		now := time.Now().UTC().Truncate(time.Second)

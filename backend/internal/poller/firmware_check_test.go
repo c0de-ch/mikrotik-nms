@@ -361,3 +361,22 @@ func TestUpgradeRecordsTheFirmwareItVerified(t *testing.T) {
 		t.Error("the job used the pool")
 	}
 }
+
+// An admin's firmware action re-reads the device on its own session; with
+// ingest semantics v2 that read is stamped with its own time, as the info
+// pass's are — the API builds its checker from the config the same way.
+func TestRecordDeviceUnderIngestV2StampsTheRead(t *testing.T) {
+	db := pollerTestDB(t)
+	mustCreateDevice(t, db, &queries.Device{ID: "r1", Identity: "r1", Address: "192.0.2.31", Status: "online"})
+	read := time.Date(2025, 6, 1, 10, 0, 0, 0, time.UTC)
+	c := NewFirmwareChecker(db, nil).UseIngestV2(true)
+	c.now = func() time.Time { return read }
+	c.RecordDevice("r1", &routeros.FirmwareInfo{Channel: "stable", InstalledVersion: "7.16.2"}, nil)
+	var checked string
+	if err := db.QueryRow(`SELECT CAST(last_checked AS TEXT) FROM firmware_status WHERE device_id = 'r1'`).Scan(&checked); err != nil {
+		t.Fatal(err)
+	}
+	if checked != "2025-06-01 10:00:00" {
+		t.Fatalf("last_checked = %q, want the read's time under v2", checked)
+	}
+}

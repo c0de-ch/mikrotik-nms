@@ -67,7 +67,7 @@ type LoopEvent struct {
 	AcknowledgedAt *time.Time `json:"acknowledged_at"`
 }
 
-func UpsertBridgeStatus(db DBTX, b *BridgeStatus) error {
+func UpsertBridgeStatus(db DBTX, b *BridgeStatus, at Stamp) error {
 	stp := 0
 	if b.STPEnabled {
 		stp = 1
@@ -76,7 +76,7 @@ func UpsertBridgeStatus(db DBTX, b *BridgeStatus) error {
 		`INSERT INTO bridge_status (id, device_id, bridge_name, protocol, stp_enabled, bridge_id,
 		   root_bridge_id, root_path_cost, root_port, topology_changes, last_topology_change,
 		   port_count, stp_source, last_polled)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))
 		 ON CONFLICT(device_id, bridge_name) DO UPDATE SET
 		   protocol=excluded.protocol,
 		   stp_enabled=excluded.stp_enabled,
@@ -88,15 +88,15 @@ func UpsertBridgeStatus(db DBTX, b *BridgeStatus) error {
 		   last_topology_change=excluded.last_topology_change,
 		   port_count=excluded.port_count,
 		   stp_source=excluded.stp_source,
-		   last_polled=CURRENT_TIMESTAMP`,
+		   last_polled=excluded.last_polled`,
 		b.ID, b.DeviceID, b.BridgeName, b.Protocol, stp, b.BridgeID,
 		b.RootBridgeID, b.RootPathCost, b.RootPort, b.TopologyChanges, b.LastTopologyChange,
-		b.PortCount, b.STPSource,
+		b.PortCount, b.STPSource, at.arg(),
 	)
 	return err
 }
 
-func UpsertBridgePortStatus(db DBTX, p *BridgePortStatus) error {
+func UpsertBridgePortStatus(db DBTX, p *BridgePortStatus, at Stamp) error {
 	edge := 0
 	if p.Edge {
 		edge = 1
@@ -110,7 +110,7 @@ func UpsertBridgePortStatus(db DBTX, p *BridgePortStatus) error {
 		   edge, point_to_point, path_cost, designated_bridge,
 		   topology_changes, forwarding, learning, inactive, disabled, hw_offload, hw_offload_group,
 		   pvid, port_state, edge_config, hw, horizon, last_polled)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))
 		 ON CONFLICT(device_id, bridge_name, port_interface) DO UPDATE SET
 		   role=excluded.role,
 		   status=excluded.status,
@@ -130,12 +130,12 @@ func UpsertBridgePortStatus(db DBTX, p *BridgePortStatus) error {
 		   edge_config=excluded.edge_config,
 		   hw=excluded.hw,
 		   horizon=excluded.horizon,
-		   last_polled=CURRENT_TIMESTAMP`,
+		   last_polled=excluded.last_polled`,
 		p.ID, p.DeviceID, p.BridgeName, p.PortInterface, p.Role, p.Status,
 		edge, p2p, p.PathCost, p.DesignatedBridge,
 		nullInt(p.TopologyChanges), nullBool(p.Forwarding), nullBool(p.Learning), nullBool(p.Inactive),
 		nullBool(p.Disabled), nullBool(p.HWOffload), p.HWOffloadGroup,
-		nullInt(p.PVID), p.PortState, p.EdgeConfig, nullBool(p.HW), p.Horizon,
+		nullInt(p.PVID), p.PortState, p.EdgeConfig, nullBool(p.HW), p.Horizon, at.arg(),
 	)
 	return err
 }
@@ -266,11 +266,11 @@ func DeleteStaleBridgeRows(db *sql.DB, deviceID string, cutoff time.Time) error 
 	return err
 }
 
-func InsertLoopEvent(db DBTX, e *LoopEvent) (int64, error) {
+func InsertLoopEvent(db DBTX, e *LoopEvent, at Stamp) (int64, error) {
 	res, err := db.Exec(
-		`INSERT INTO loop_events (device_id, event_type, severity, bridge_name, port_interface, mac_address, message)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		e.DeviceID, e.EventType, e.Severity, e.BridgeName, e.PortInterface, e.MACAddress, e.Message,
+		`INSERT INTO loop_events (device_id, event_type, severity, bridge_name, port_interface, mac_address, message, recorded_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))`,
+		e.DeviceID, e.EventType, e.Severity, e.BridgeName, e.PortInterface, e.MACAddress, e.Message, at.arg(),
 	)
 	if err != nil {
 		return 0, err

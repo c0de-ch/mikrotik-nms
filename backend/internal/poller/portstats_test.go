@@ -963,7 +963,7 @@ func TestPortStatsHostsPerClassCadenceAndPause(t *testing.T) {
 	mustCreateDevice(t, db, &queries.Device{ID: "sw", Identity: "sw", Address: "192.0.2.20"})
 	mustCreateDevice(t, db, &queries.Device{ID: "held", Identity: "held", Address: "192.0.2.21"})
 	t0 := time.Now().UTC().Truncate(time.Second)
-	if err := queries.SetDeviceClass(db, "sw", devclass.C2, devclass.ResourceFacts{Architecture: "arm", CPUCount: 1}, t0); err != nil {
+	if err := queries.SetDeviceClass(db, "sw", devclass.C2, devclass.ResourceFacts{Architecture: "arm", CPUCount: 1}, t0, queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := queries.PauseDevicePolling(db, "held", t0.Add(24*time.Hour)); err != nil {

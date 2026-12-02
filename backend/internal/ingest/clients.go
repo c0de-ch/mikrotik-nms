@@ -11,9 +11,9 @@ import (
 // (edgeproto.KindClientSeen): its row in the MAC lookup cache
 // (queries.UpsertMACLookup — a field left empty keeps the stored value, an
 // IPv6 address never replaces an IPv4 one) and one client_history row, both
-// stamped CURRENT_TIMESTAMP. The name both rows show is the DHCP host name,
+// stamped at. The name both rows show is the DHCP host name,
 // else the reverse-DNS name.
-func ApplyClientSeen(tx queries.DBTX, o edgeproto.Observation) error {
+func ApplyClientSeen(tx queries.DBTX, o edgeproto.Observation, at queries.Stamp) error {
 	c, ok := o.Body.(edgeproto.ClientSeen)
 	if !ok {
 		return fmt.Errorf("ingest: %s %q: body is %T, want edgeproto.ClientSeen", o.Kind, o.Subject, o.Body)
@@ -32,7 +32,7 @@ func ApplyClientSeen(tx queries.DBTX, o edgeproto.Observation) error {
 		DNSName:    c.DNSName,
 		Source:     c.Source,
 		DeviceName: c.DeviceName,
-	}); err != nil {
+	}, at); err != nil {
 		return fmt.Errorf("ingest: mac_lookup %s: %w", o.Subject, err)
 	}
 	if err := queries.InsertClientHistory(tx, &queries.ClientHistoryEntry{
@@ -41,7 +41,7 @@ func ApplyClientSeen(tx queries.DBTX, o edgeproto.Observation) error {
 		HostName:   hostName,
 		Source:     c.Source,
 		DeviceName: c.DeviceName,
-	}); err != nil {
+	}, at); err != nil {
 		return fmt.Errorf("ingest: client_history %s: %w", o.Subject, err)
 	}
 	return nil

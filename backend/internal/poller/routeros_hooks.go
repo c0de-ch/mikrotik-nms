@@ -111,7 +111,7 @@ func recordPinMismatch(db *sql.DB, m routeros.PinMismatch) {
 		Kind:     queries.FindingTLSPinMismatch,
 		Severity: "critical",
 		Detail:   seen,
-	}); err != nil {
+	}, queries.Stamp{}); err != nil {
 		log.Printf("routeros: record the TLS pin mismatch of device %s: %v", m.DeviceID, err)
 	}
 }

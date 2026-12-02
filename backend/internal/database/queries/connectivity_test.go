@@ -405,7 +405,7 @@ func TestResolveClientProbe(t *testing.T) {
 	}
 
 	// Known MAC but no IP.
-	if err := UpsertMACLookup(db, &MACLookup{MACAddress: mac, HostName: "laptop01", Source: "arp"}); err != nil {
+	if err := UpsertMACLookup(db, &MACLookup{MACAddress: mac, HostName: "laptop01", Source: "arp"}, Stamp{}); err != nil {
 		t.Fatalf("UpsertMACLookup: %v", err)
 	}
 	if _, _, host, reason := ResolveClientProbe(db, target); reason == "" || host != "laptop01" {
@@ -413,7 +413,7 @@ func TestResolveClientProbe(t *testing.T) {
 	}
 
 	// IP known, but no online device.
-	if err := UpsertMACLookup(db, &MACLookup{MACAddress: mac, IPAddress: "192.168.1.50", Source: "arp"}); err != nil {
+	if err := UpsertMACLookup(db, &MACLookup{MACAddress: mac, IPAddress: "192.168.1.50", Source: "arp"}, Stamp{}); err != nil {
 		t.Fatalf("UpsertMACLookup: %v", err)
 	}
 	if _, addr, _, reason := ResolveClientProbe(db, target); reason == "" || addr != "192.168.1.50" {
@@ -431,7 +431,7 @@ func TestResolveClientProbe(t *testing.T) {
 	mkDevice("dev-lookup", "online")
 	mkDevice("dev-target", "offline")
 
-	if err := UpsertMACLookup(db, &MACLookup{MACAddress: mac, IPAddress: "192.168.1.50", Source: "arp", DeviceID: "dev-lookup"}); err != nil {
+	if err := UpsertMACLookup(db, &MACLookup{MACAddress: mac, IPAddress: "192.168.1.50", Source: "arp", DeviceID: "dev-lookup"}, Stamp{}); err != nil {
 		t.Fatalf("UpsertMACLookup: %v", err)
 	}
 
@@ -462,7 +462,7 @@ func TestResolveClientProbePrefersAStrongDeviceOnTheClientsNetwork(t *testing.T)
 			t.Fatalf("CreateDevice(%s): %v", id, err)
 		}
 		if class != "" {
-			if err := SetDeviceClass(db, id, class, devclass.ResourceFacts{}, time.Now()); err != nil {
+			if err := SetDeviceClass(db, id, class, devclass.ResourceFacts{}, time.Now(), Stamp{}); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -479,7 +479,7 @@ func TestResolveClientProbePrefersAStrongDeviceOnTheClientsNetwork(t *testing.T)
 		if _, err := db.Exec(`DELETE FROM mac_lookup WHERE mac_address = ?`, mac); err != nil {
 			t.Fatal(err)
 		}
-		if err := UpsertMACLookup(db, &MACLookup{MACAddress: mac, IPAddress: ip, Source: "arp", DeviceID: deviceID}); err != nil {
+		if err := UpsertMACLookup(db, &MACLookup{MACAddress: mac, IPAddress: ip, Source: "arp", DeviceID: deviceID}, Stamp{}); err != nil {
 			t.Fatal(err)
 		}
 	}

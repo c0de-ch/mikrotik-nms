@@ -285,7 +285,7 @@ func TestReconcileAddresses_DisabledByDefault(t *testing.T) {
 	if err := queries.UpsertNeighbor(db, &queries.Neighbor{
 		ID: "d1:ether1:04:F4:1C:00:00:56", DeviceID: "d1", LocalInterface: "ether1",
 		NeighborAddress: "192.168.60.232", NeighborMAC: "04:F4:1C:00:00:56",
-	}); err != nil {
+	}, queries.Stamp{}); err != nil {
 		t.Fatalf("upsert neighbor: %v", err)
 	}
 
@@ -444,7 +444,7 @@ func followFixture(t *testing.T, oldAddr, newAddr string) (*sql.DB, *routerostes
 	if err := queries.UpsertNeighbor(db, &queries.Neighbor{
 		ID: "d1:ether1:x", DeviceID: "d1", LocalInterface: "ether1",
 		NeighborAddress: newAddr, NeighborMAC: "04:F4:1C:00:00:56",
-	}); err != nil {
+	}, queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := queries.SetSetting(db, "auto_follow_ip", "true"); err != nil {

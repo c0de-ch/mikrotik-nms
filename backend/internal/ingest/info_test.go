@@ -38,7 +38,7 @@ func TestApplyDeviceInfoSeenStoresTheReadAndTheClass(t *testing.T) {
 		Platform: "MikroTik", Board: "CRS326", Version: "7.20", Architecture: "arm64",
 		Class: &edgeproto.ClassProbe{Class: devclass.C3, Previous: devclass.C0Unknown, Facts: facts, ProbedAt: probed}}
 
-	notices, err := ApplyDeviceInfoSeen(db, infoSeen("sw", body))
+	notices, err := ApplyDeviceInfoSeen(db, infoSeen("sw", body), queries.Stamp{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,11 +67,11 @@ func TestApplyDeviceInfoSeenStoresTheReadAndTheClass(t *testing.T) {
 	// A confirming probe and a read without a class: no audit row; no total
 	// gives memory_pct 0.
 	body.Class = &edgeproto.ClassProbe{Class: devclass.C3, Previous: devclass.C3, Facts: facts, ProbedAt: probed.Add(time.Hour)}
-	if _, err := ApplyDeviceInfoSeen(db, infoSeen("sw", body)); err != nil {
+	if _, err := ApplyDeviceInfoSeen(db, infoSeen("sw", body), queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	body.Class, body.MemoryTotal, body.MemoryFree = nil, 0, 0
-	notices, err = ApplyDeviceInfoSeen(db, infoSeen("sw", body))
+	notices, err = ApplyDeviceInfoSeen(db, infoSeen("sw", body), queries.Stamp{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +98,7 @@ func TestApplyFirmwareSeenComparesAndTellsANewUpdateOnce(t *testing.T) {
 	}
 	read := edgeproto.FirmwareSeen{Channel: "stable", InstalledVersion: "7.16.2",
 		Routerboard: true, RouterboardCurrent: "7.16.2", RouterboardUpgrade: "7.16.2"}
-	notices, err := ApplyFirmwareSeen(db, firmwareSeen("r", read))
+	notices, err := ApplyFirmwareSeen(db, firmwareSeen("r", read), queries.Stamp{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +118,7 @@ func TestApplyFirmwareSeenComparesAndTellsANewUpdateOnce(t *testing.T) {
 	// Still available: stored, not told again. No RouterBOARD read (CHR, or
 	// the read failed): the stored values kept.
 	read.Routerboard, read.RouterboardCurrent, read.RouterboardUpgrade = false, "", ""
-	if notices, err = ApplyFirmwareSeen(db, firmwareSeen("r", read)); err != nil || notices != nil {
+	if notices, err = ApplyFirmwareSeen(db, firmwareSeen("r", read), queries.Stamp{}); err != nil || notices != nil {
 		t.Errorf("second read: notices %v, %v; want none", notices, err)
 	}
 	if got := rows(); !reflect.DeepEqual(got, []string{"stable|7.16.2|7.17|1|7.16.2|7.16.2"}) {
@@ -126,14 +126,14 @@ func TestApplyFirmwareSeenComparesAndTellsANewUpdateOnce(t *testing.T) {
 	}
 	// Upgraded: no update, nothing told.
 	read.InstalledVersion = "7.17"
-	if notices, err = ApplyFirmwareSeen(db, firmwareSeen("r", read)); err != nil || notices != nil {
+	if notices, err = ApplyFirmwareSeen(db, firmwareSeen("r", read), queries.Stamp{}); err != nil || notices != nil {
 		t.Errorf("up to date: notices %v, %v; want none", notices, err)
 	}
 	if got := rows(); !reflect.DeepEqual(got, []string{"stable|7.17|7.17|0|7.16.2|7.16.2"}) {
 		t.Errorf("stored %v", got)
 	}
 	// No installed version: nothing stored.
-	if notices, err = ApplyFirmwareSeen(db, firmwareSeen("r", edgeproto.FirmwareSeen{Channel: "testing"})); err != nil || notices != nil {
+	if notices, err = ApplyFirmwareSeen(db, firmwareSeen("r", edgeproto.FirmwareSeen{Channel: "testing"}), queries.Stamp{}); err != nil || notices != nil {
 		t.Errorf("empty read: notices %v, %v", notices, err)
 	}
 	if got := rows(); !reflect.DeepEqual(got, []string{"stable|7.17|7.17|0|7.16.2|7.16.2"}) {

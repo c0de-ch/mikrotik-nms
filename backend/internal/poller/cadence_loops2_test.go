@@ -114,13 +114,13 @@ func TestNetworkHealthPrunesPerDeviceAndNeverPaused(t *testing.T) {
 	classFleet(t, db, map[string]devclass.Class{"r3": devclass.C3, "s1": devclass.C1, "held": devclass.C3}, "held")
 	now := time.Now().UTC().Truncate(time.Second)
 	for _, id := range []string{"r3", "s1", "held"} {
-		if err := queries.UpsertBridgeStatus(db, &queries.BridgeStatus{ID: id + ":bridge", DeviceID: id, BridgeName: "bridge"}); err != nil {
+		if err := queries.UpsertBridgeStatus(db, &queries.BridgeStatus{ID: id + ":bridge", DeviceID: id, BridgeName: "bridge"}, queries.Stamp{}); err != nil {
 			t.Fatal(err)
 		}
-		if err := queries.UpsertBridgeVLAN(db, &queries.BridgeVLAN{ID: id + ":bridge:10", DeviceID: id, BridgeName: "bridge", VLANIDs: "10"}); err != nil {
+		if err := queries.UpsertBridgeVLAN(db, &queries.BridgeVLAN{ID: id + ":bridge:10", DeviceID: id, BridgeName: "bridge", VLANIDs: "10"}, queries.Stamp{}); err != nil {
 			t.Fatal(err)
 		}
-		if err := queries.UpsertInterfaceState(db, &queries.InterfaceState{ID: id + ":ether1", DeviceID: id, InterfaceName: "ether1"}); err != nil {
+		if err := queries.UpsertInterfaceState(db, &queries.InterfaceState{ID: id + ":ether1", DeviceID: id, InterfaceName: "ether1"}, queries.Stamp{}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -171,13 +171,13 @@ func TestNetworkHealthKeepsRowsAfterAPause(t *testing.T) {
 	db := pollerTestDB(t)
 	classFleet(t, db, map[string]devclass.Class{"held": devclass.C3}, "held")
 	start := time.Now().UTC().Truncate(time.Second)
-	if err := queries.UpsertBridgeStatus(db, &queries.BridgeStatus{ID: "held:bridge", DeviceID: "held", BridgeName: "bridge"}); err != nil {
+	if err := queries.UpsertBridgeStatus(db, &queries.BridgeStatus{ID: "held:bridge", DeviceID: "held", BridgeName: "bridge"}, queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := queries.UpsertBridgeVLAN(db, &queries.BridgeVLAN{ID: "held:bridge:10", DeviceID: "held", BridgeName: "bridge", VLANIDs: "10"}); err != nil {
+	if err := queries.UpsertBridgeVLAN(db, &queries.BridgeVLAN{ID: "held:bridge:10", DeviceID: "held", BridgeName: "bridge", VLANIDs: "10"}, queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := queries.UpsertInterfaceState(db, &queries.InterfaceState{ID: "held:ether1", DeviceID: "held", InterfaceName: "ether1"}); err != nil {
+	if err := queries.UpsertInterfaceState(db, &queries.InterfaceState{ID: "held:ether1", DeviceID: "held", InterfaceName: "ether1"}, queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	for _, tb := range []string{"bridge_status", "bridge_vlans", "interface_state"} {

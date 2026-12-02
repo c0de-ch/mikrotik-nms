@@ -463,3 +463,25 @@ func TestTenure(t *testing.T) {
 		t.Fatal("MIKROTIK_NMS_TENURE=on was accepted")
 	}
 }
+
+func TestIngestSemantics(t *testing.T) {
+	t.Setenv("MIKROTIK_NMS_JWT_SECRET", "test-secret")
+	t.Setenv("MIKROTIK_NMS_POLLERS", "")
+	for value, want := range map[string]bool{"": false, "v1": false, " V2 ": true} {
+		t.Setenv("MIKROTIK_NMS_INGEST_SEMANTICS", value)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("MIKROTIK_NMS_INGEST_SEMANTICS=%q: %v", value, err)
+		}
+		if cfg.IngestV2() != want {
+			t.Errorf("MIKROTIK_NMS_INGEST_SEMANTICS=%q: v2 %v, want %v", value, cfg.IngestV2(), want)
+		}
+	}
+	t.Setenv("MIKROTIK_NMS_INGEST_SEMANTICS", "v3")
+	if _, err := Load(); err == nil {
+		t.Fatal("MIKROTIK_NMS_INGEST_SEMANTICS=v3 was accepted")
+	}
+	if (&Config{}).IngestV2() {
+		t.Fatal("a zero Config is v2")
+	}
+}

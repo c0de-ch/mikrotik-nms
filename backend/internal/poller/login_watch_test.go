@@ -46,7 +46,7 @@ func findingsByKind(t *testing.T, db *sql.DB) map[string]queries.DeviceFinding {
 func process(t *testing.T, db *sql.DB, w *LoginWatch, dev *queries.Device, run routeros.Runner, entries []routeros.LogEntry, now time.Time) {
 	t.Helper()
 	findings, _ := w.Process(deviceSpec(*dev, NewCadence(db, nil), now), run, entries, now)
-	if err := applyNow(db, nil, findings...); err != nil {
+	if err := applyNow(db, nil, false, findings...); err != nil {
 		t.Fatal(err)
 	}
 }

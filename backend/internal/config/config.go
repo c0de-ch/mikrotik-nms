@@ -25,6 +25,12 @@ const (
 	TenureEnforce = "enforce"
 )
 
+// Values of MIKROTIK_NMS_INGEST_SEMANTICS.
+const (
+	IngestV1 = "v1"
+	IngestV2 = "v2"
+)
+
 // Values of MIKROTIK_NMS_DEVSCHED.
 const (
 	DevschedOff = "off"
@@ -55,6 +61,13 @@ type Config struct {
 	// longer owns; "off" (the code default) writes what the pollers read, as
 	// before. Restart to change.
 	Tenure string
+	// IngestSemantics is MIKROTIK_NMS_INGEST_SEMANTICS: how ingest stamps the
+	// rows it writes. "v1" (the code default) keeps today's rows — the
+	// database's clock (CURRENT_TIMESTAMP) where a statement stamps a time;
+	// "v2" stamps the observation's time (observed_at: when the device was
+	// read), as edges will report it (design 12.2; switched on with M2).
+	// Restart to change.
+	IngestSemantics string
 	// AllowedTargetCIDRs is MIKROTIK_NMS_ALLOWED_TARGET_CIDRS: the prefixes a
 	// device dial may resolve into. Required with Pollers=local (the process
 	// refuses to start otherwise); ignored while polling is off.
@@ -157,6 +170,7 @@ func Load() (*Config, error) {
 		Pollers:               strings.ToLower(strings.TrimSpace(envOr("MIKROTIK_NMS_POLLERS", PollersOff))),
 		Devsched:              strings.ToLower(strings.TrimSpace(envOr("MIKROTIK_NMS_DEVSCHED", DevschedOff))),
 		Tenure:                strings.ToLower(strings.TrimSpace(envOr("MIKROTIK_NMS_TENURE", TenureOff))),
+		IngestSemantics:       strings.ToLower(strings.TrimSpace(envOr("MIKROTIK_NMS_INGEST_SEMANTICS", IngestV1))),
 		HealthInterval:        envDurationOr("MIKROTIK_NMS_HEALTH_INTERVAL", 30*time.Second),
 		TopologyInterval:      envDurationOr("MIKROTIK_NMS_TOPOLOGY_INTERVAL", 60*time.Second),
 		FirmwareInterval:      envDurationOr("MIKROTIK_NMS_FIRMWARE_INTERVAL", 24*time.Hour),
@@ -210,6 +224,11 @@ func Load() (*Config, error) {
 	case TenureOff, TenureEnforce:
 	default:
 		return nil, fmt.Errorf("MIKROTIK_NMS_TENURE must be %q or %q (got %q)", TenureOff, TenureEnforce, cfg.Tenure)
+	}
+	switch cfg.IngestSemantics {
+	case IngestV1, IngestV2:
+	default:
+		return nil, fmt.Errorf("MIKROTIK_NMS_INGEST_SEMANTICS must be %q or %q (got %q)", IngestV1, IngestV2, cfg.IngestSemantics)
 	}
 	proxies, err := parseTargetCIDRs(envOr("MIKROTIK_NMS_TRUSTED_PROXIES", DefaultTrustedProxies))
 	if err != nil {
@@ -278,6 +297,12 @@ func Load() (*Config, error) {
 // TenureEnforced reports MIKROTIK_NMS_TENURE=enforce.
 func (c *Config) TenureEnforced() bool {
 	return c.Tenure == TenureEnforce
+}
+
+// IngestV2 reports MIKROTIK_NMS_INGEST_SEMANTICS=v2. A zero Config (tests)
+// keeps v1.
+func (c *Config) IngestV2() bool {
+	return c.IngestSemantics == IngestV2
 }
 
 // DevschedEnabled reports MIKROTIK_NMS_DEVSCHED=on.

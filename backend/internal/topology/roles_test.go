@@ -108,7 +108,7 @@ func TestLoadDeviceRoles(t *testing.T) {
 		if err := queries.CreateDevice(db, &d); err != nil {
 			t.Fatal(err)
 		}
-		if err := queries.SetDeviceClass(db, d.ID, devclass.C3, devclass.ResourceFacts{}, time.Now()); err != nil {
+		if err := queries.SetDeviceClass(db, d.ID, devclass.C3, devclass.ResourceFacts{}, time.Now(), queries.Stamp{}); err != nil {
 			t.Fatal(err)
 		}
 	}

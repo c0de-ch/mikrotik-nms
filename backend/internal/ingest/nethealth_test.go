@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/mikrotik-nms/backend/internal/database/dbtest"
+	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/edgeproto"
 )
 
@@ -41,7 +42,7 @@ func TestApplyBridgesSeenUpsertsBridgesAndPorts(t *testing.T) {
 			{Bridge: "bridge", Interface: "wifi1", Inactive: ptrTo(false), Disabled: ptrTo(false)},
 		},
 	}
-	if err := ApplyBridgesSeen(db, healthObs(edgeproto.KindBridgesSeen, "sw", read)); err != nil {
+	if err := ApplyBridgesSeen(db, healthObs(edgeproto.KindBridgesSeen, "sw", read), queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	got := tableRows(t, db, `SELECT id, device_id, bridge_name, protocol, stp_enabled, bridge_id, root_bridge_id,
@@ -63,7 +64,7 @@ func TestApplyBridgesSeenUpsertsBridgesAndPorts(t *testing.T) {
 	}
 
 	read.Bridges[0].TopologyChanges = 9
-	if err := ApplyBridgesSeen(db, healthObs(edgeproto.KindBridgesSeen, "sw", read)); err != nil {
+	if err := ApplyBridgesSeen(db, healthObs(edgeproto.KindBridgesSeen, "sw", read), queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := tableRows(t, db, `SELECT COUNT(*), max(topology_changes) FROM bridge_status`); !reflect.DeepEqual(got, []string{"1|9"}) {
@@ -74,7 +75,7 @@ func TestApplyBridgesSeenUpsertsBridgesAndPorts(t *testing.T) {
 		healthObs(edgeproto.KindBridgesSeen, "", read),
 		healthObs(edgeproto.KindBridgesSeen, "sw", edgeproto.BridgeVLANsSeen{}),
 	} {
-		if err := ApplyBridgesSeen(db, bad); err == nil {
+		if err := ApplyBridgesSeen(db, bad, queries.Stamp{}); err == nil {
 			t.Errorf("%+v applied", bad)
 		}
 	}
@@ -87,7 +88,7 @@ func TestApplyBridgeVLANsAndPortStates(t *testing.T) {
 	if err := ApplyBridgeVLANsSeen(db, healthObs(edgeproto.KindBridgeVLANsSeen, "sw", edgeproto.BridgeVLANsSeen{
 		VLANs: []edgeproto.BridgeVLANRow{{Bridge: "bridge", VLANIDs: "10,20", Tagged: "ether1", Untagged: "ether2",
 			CurrentTagged: "ether1", CurrentUntagged: "ether2", Comment: "lab"}},
-	})); err != nil {
+	}), queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	got := tableRows(t, db, `SELECT id, bridge_name, vlan_ids, tagged, untagged, current_tagged, current_untagged, comment FROM bridge_vlans`)
@@ -97,7 +98,7 @@ func TestApplyBridgeVLANsAndPortStates(t *testing.T) {
 	if err := ApplyPortStatesSeen(db, healthObs(edgeproto.KindPortStatesSeen, "sw", edgeproto.PortStatesSeen{
 		Ports: []edgeproto.PortStateRow{{Interface: "ether1", Type: "ether", Running: true, Disabled: false, Slave: true,
 			LastLinkUp: "up", LastLinkDown: "down", FlapCountWindow: 3, LoopProtectStatus: "on", Comment: "uplink"}},
-	})); err != nil {
+	}), queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	got = tableRows(t, db, `SELECT id, interface_name, interface_type, running, disabled, slave, last_link_up, last_link_down,
@@ -105,10 +106,10 @@ func TestApplyBridgeVLANsAndPortStates(t *testing.T) {
 	if want := []string{"sw:ether1|ether1|ether|1|0|1|up|down|3|on|uplink"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("interface_state = %v\nwant %v", got, want)
 	}
-	if err := ApplyPortStatesSeen(db, healthObs(edgeproto.KindPortStatesSeen, "", edgeproto.PortStatesSeen{})); err == nil {
+	if err := ApplyPortStatesSeen(db, healthObs(edgeproto.KindPortStatesSeen, "", edgeproto.PortStatesSeen{}), queries.Stamp{}); err == nil {
 		t.Error("a scan without a device applied")
 	}
-	if err := ApplyBridgeVLANsSeen(db, healthObs(edgeproto.KindBridgeVLANsSeen, "sw", edgeproto.PortStatesSeen{})); err == nil {
+	if err := ApplyBridgeVLANsSeen(db, healthObs(edgeproto.KindBridgeVLANsSeen, "sw", edgeproto.PortStatesSeen{}), queries.Stamp{}); err == nil {
 		t.Error("a VLAN read with another body applied")
 	}
 }
@@ -120,7 +121,8 @@ func TestApplyLoopEventStoresAndTells(t *testing.T) {
 	addDevices(t, db, "sw")
 	notices, err := ApplyLoopEvent(db, healthObs(edgeproto.KindLoopEvent, "sw", edgeproto.LoopEvent{
 		Type: "mac_flap", Severity: "critical", Bridge: "bridge", Interface: "ether1 ↔ ether2",
-		MAC: "02:aa:bb:cc:dd:ee", Message: "flapping"}))
+		MAC: "02:aa:bb:cc:dd:ee", Message: "flapping"}), queries.Stamp{})
+
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +145,7 @@ func TestApplyLoopEventStoresAndTells(t *testing.T) {
 		t.Errorf("notice = %#v\nwant %#v", data, want)
 	}
 	// A device that is gone: no row, no notice.
-	if notices, err := ApplyLoopEvent(db, healthObs(edgeproto.KindLoopEvent, "gone", edgeproto.LoopEvent{Type: "x"})); err == nil || notices != nil {
+	if notices, err := ApplyLoopEvent(db, healthObs(edgeproto.KindLoopEvent, "gone", edgeproto.LoopEvent{Type: "x"}), queries.Stamp{}); err == nil || notices != nil {
 		t.Errorf("an event of a gone device: %v, %v", notices, err)
 	}
 }
@@ -154,7 +156,7 @@ func TestApplyDeviceFindingSeenRepeats(t *testing.T) {
 	addDevices(t, db, "sw")
 	for _, sev := range []string{"info", "warn"} {
 		if err := ApplyDeviceFindingSeen(db, healthObs(edgeproto.KindDeviceFindingSeen, "sw", edgeproto.DeviceFindingSeen{
-			Kind: "parallel_api_poller", Severity: sev, Detail: "user x from 192.0.2.9 via api"})); err != nil {
+			Kind: "parallel_api_poller", Severity: sev, Detail: "user x from 192.0.2.9 via api"}), queries.Stamp{}); err != nil {
 			t.Fatal(err)
 		}
 	}

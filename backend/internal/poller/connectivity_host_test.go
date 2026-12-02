@@ -122,7 +122,7 @@ func TestHostSourcedTargetsPingFromTheHost(t *testing.T) {
 	if err := queries.SetSetting(db, "connectivity_ping_count", "3"); err != nil {
 		t.Fatal(err)
 	}
-	if err := queries.UpsertMACLookup(db, &queries.MACLookup{MACAddress: "02:00:5E:10:00:01", IPAddress: "192.0.2.101", Source: "arp", DeviceID: "sw"}); err != nil {
+	if err := queries.UpsertMACLookup(db, &queries.MACLookup{MACAddress: "02:00:5E:10:00:01", IPAddress: "192.0.2.101", Source: "arp", DeviceID: "sw"}, queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	mustTarget(t, db, queries.PingTarget{ID: "internet", Kind: "internet", Address: "198.51.100.53", DeviceID: "sw"})

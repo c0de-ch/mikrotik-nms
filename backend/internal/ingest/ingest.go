@@ -1,16 +1,19 @@
 // Package ingest is the apply half of the pollers (design 3.5): the database
 // writes moved out of the collect halves, one apply function per
 // edgeproto.Kind, each writing within the transaction it is given (a
-// queries.DBTX). In M1 they keep the pollers' write semantics exactly: the
-// same query functions, the same statements in the same order, and the same
-// timestamps — CURRENT_TIMESTAMP where a statement sets one, and
+// queries.DBTX). Under ingest semantics v1 (the code default; Semantics) they
+// keep the pollers' write semantics exactly: the same query functions, the
+// same statements in the same order, and the same timestamps —
+// CURRENT_TIMESTAMP where a statement sets one, and
 // Observation.ObservedAt only where a poller stamped rows with its own clock
 // (the FDB dumps: ApplyPortHostsSeen, ApplyBridgePresenceSeen; a speed test's
 // recorded_at: ApplySpeedTestRun; a watched client's signal, stamped with its
 // registration read: ApplyProbeSignal; the wifi registration read's presence
 // mark: ApplyWifiRegistrationsSeen; the time the audit closes the passes a
 // restart cut off: ApplyAuditPassesCutOff) — a ping sample and a traceroute
-// keep the time of their insert. What a poller
+// keep the time of their insert. Under v2 every row an observation writes is
+// stamped with its ObservedAt instead (the at an apply function is given:
+// the database's clock under v1, the read's time under v2). What a poller
 // read from the database before writing is read here after the write begins:
 // the interfaces table that stands in for a missing interface list
 // (ApplyUplinksSeen), the device's memory_total that its memory in use is
@@ -40,36 +43,71 @@ import (
 	"github.com/mikrotik-nms/backend/internal/edgeproto"
 )
 
-// applyFunc writes one observation of its kind within tx and returns the
-// notices of that write, in the order they are to be published.
-type applyFunc func(tx queries.DBTX, o edgeproto.Observation) ([]Notice, error)
+// Semantics is how the apply functions stamp the rows they write
+// (MIKROTIK_NMS_INGEST_SEMANTICS, design 12.2; the wiring maps the setting).
+type Semantics int
 
-// applyFuncs holds every kind's one apply function.
+const (
+	// V1 keeps the rows as the pollers wrote them before the split: a time
+	// column a statement stamps gets the database's clock (CURRENT_TIMESTAMP),
+	// a ping sample, a traceroute and an audit-log entry the time of their
+	// insert. Rows a poller stamped with its own clock keep that clock (the
+	// FDB dumps, a speed test, a watched client's signal, the registration
+	// read's presence mark, the audit passes).
+	V1 Semantics = iota
+	// V2 stamps every row an observation writes with the observation's time
+	// (observed_at): when the device was read, however long after the read
+	// the row is applied — as an edge's backlog will be (design 5.4). An
+	// observation without that time is refused.
+	V2
+)
+
+// stamp is what o's rows are stamped with under sem.
+func (sem Semantics) stamp(o edgeproto.Observation) (queries.Stamp, error) {
+	if sem != V2 {
+		return queries.Stamp{}, nil
+	}
+	if o.ObservedAt.IsZero() {
+		return queries.Stamp{}, fmt.Errorf("ingest: %s %q has no observed_at, which ingest semantics v2 stamps its rows with",
+			o.Kind, o.Subject)
+	}
+	return queries.StampAt(o.ObservedAt), nil
+}
+
+// applyFunc writes one observation of its kind within tx, the times it
+// stamps taken from at, and returns the notices of that write, in the order
+// they are to be published.
+type applyFunc func(tx queries.DBTX, o edgeproto.Observation, at queries.Stamp) ([]Notice, error)
+
+// applyFuncs holds every kind's one apply function. Those that stamp a time
+// of the write take at (silentAt, or an applyFunc as it is); the others
+// (silent, unstamped) write only times the observation carries — the same
+// under either semantics.
 var applyFuncs = map[edgeproto.Kind]applyFunc{
-	edgeproto.KindClientSeen:            silent(ApplyClientSeen),
-	edgeproto.KindNeighborSeen:          silent(ApplyNeighborSeen),
-	edgeproto.KindUplinksSeen:           silent(ApplyUplinksSeen),
+	edgeproto.KindClientSeen:            silentAt(ApplyClientSeen),
+	edgeproto.KindNeighborSeen:          silentAt(ApplyNeighborSeen),
+	edgeproto.KindUplinksSeen:           silentAt(ApplyUplinksSeen),
 	edgeproto.KindPortHostsSeen:         silent(ApplyPortHostsSeen),
 	edgeproto.KindBridgePresenceSeen:    silent(ApplyBridgePresenceSeen),
-	edgeproto.KindRelationsSeen:         silent(ApplyRelationsSeen),
+	edgeproto.KindRelationsSeen:         silentAt(ApplyRelationsSeen),
 	edgeproto.KindDeviceLoadSeen:        ApplyDeviceLoadSeen,
-	edgeproto.KindSpeedTestRun:          ApplySpeedTestRun,
+	edgeproto.KindSpeedTestRun:          unstamped(ApplySpeedTestRun),
 	edgeproto.KindProbePing:             ApplyProbePing,
 	edgeproto.KindProbeSignal:           silent(ApplyProbeSignal),
 	edgeproto.KindTracerouteRun:         ApplyTracerouteRun,
 	edgeproto.KindDeviceInfoSeen:        ApplyDeviceInfoSeen,
 	edgeproto.KindFirmwareSeen:          ApplyFirmwareSeen,
 	edgeproto.KindLivenessChecked:       ApplyLivenessChecked,
-	edgeproto.KindBridgesSeen:           silent(ApplyBridgesSeen),
-	edgeproto.KindBridgeVLANsSeen:       silent(ApplyBridgeVLANsSeen),
-	edgeproto.KindPortStatesSeen:        silent(ApplyPortStatesSeen),
+	edgeproto.KindBridgesSeen:           silentAt(ApplyBridgesSeen),
+	edgeproto.KindBridgeVLANsSeen:       silentAt(ApplyBridgeVLANsSeen),
+	edgeproto.KindPortStatesSeen:        silentAt(ApplyPortStatesSeen),
 	edgeproto.KindLoopEvent:             ApplyLoopEvent,
-	edgeproto.KindDeviceFindingSeen:     silent(ApplyDeviceFindingSeen),
-	edgeproto.KindNetworkHealthSummary:  ApplyNetworkHealthSummary,
+	edgeproto.KindDeviceFindingSeen:     silentAt(ApplyDeviceFindingSeen),
+	edgeproto.KindNetworkHealthSummary:  unstamped(ApplyNetworkHealthSummary),
 	edgeproto.KindWifiEvent:             ApplyWifiEvent,
-	edgeproto.KindWifiClientSeen:        silent(ApplyWifiClientSeen),
+	edgeproto.KindWifiClientSeen:        silentAt(ApplyWifiClientSeen),
 	edgeproto.KindWifiRegistrationsSeen: silent(ApplyWifiRegistrationsSeen),
-	edgeproto.KindInterfacesSeen:        silent(ApplyInterfacesSeen),
+	edgeproto.KindInterfacesSeen:        silentAt(ApplyInterfacesSeen),
 	edgeproto.KindPortMinutesSeen:       silent(ApplyPortMinutesSeen),
 	edgeproto.KindDeviceMinutesSeen:     silent(ApplyDeviceMinutesSeen),
 	edgeproto.KindAuditPassStarted:      silent(ApplyAuditPassStarted),
@@ -77,22 +115,50 @@ var applyFuncs = map[edgeproto.Kind]applyFunc{
 	edgeproto.KindAuditPassesCutOff:     silent(ApplyAuditPassesCutOff),
 }
 
-// silent is an apply function whose writes tell the browsers nothing.
+// silent is an apply function whose writes tell the browsers nothing and
+// stamp no time of their own.
 func silent(apply func(queries.DBTX, edgeproto.Observation) error) applyFunc {
-	return func(tx queries.DBTX, o edgeproto.Observation) ([]Notice, error) {
+	return func(tx queries.DBTX, o edgeproto.Observation, _ queries.Stamp) ([]Notice, error) {
 		return nil, apply(tx, o)
 	}
 }
 
-// Apply writes o within tx through its kind's apply function and returns the
-// notices of the write: whoever commits tx publishes them once it has
-// committed, and only then. A failed apply has none.
+// silentAt is an apply function whose writes tell the browsers nothing and
+// are stamped with at.
+func silentAt(apply func(queries.DBTX, edgeproto.Observation, queries.Stamp) error) applyFunc {
+	return func(tx queries.DBTX, o edgeproto.Observation, at queries.Stamp) ([]Notice, error) {
+		return nil, apply(tx, o, at)
+	}
+}
+
+// unstamped is an apply function with notices whose writes stamp no time of
+// their own.
+func unstamped(apply func(queries.DBTX, edgeproto.Observation) ([]Notice, error)) applyFunc {
+	return func(tx queries.DBTX, o edgeproto.Observation, _ queries.Stamp) ([]Notice, error) {
+		return apply(tx, o)
+	}
+}
+
+// Apply writes o within tx through its kind's apply function under ingest
+// semantics v1 (V1.Apply).
 func Apply(tx queries.DBTX, o edgeproto.Observation) ([]Notice, error) {
+	return V1.Apply(tx, o)
+}
+
+// Apply writes o within tx through its kind's apply function, its rows
+// stamped as sem says, and returns the notices of the write: whoever commits
+// tx publishes them once it has committed, and only then. A failed apply has
+// none.
+func (sem Semantics) Apply(tx queries.DBTX, o edgeproto.Observation) ([]Notice, error) {
 	apply, ok := applyFuncs[o.Kind]
 	if !ok {
 		return nil, fmt.Errorf("ingest: no apply function for kind %q", o.Kind)
 	}
-	notices, err := apply(tx, o)
+	at, err := sem.stamp(o)
+	if err != nil {
+		return nil, err
+	}
+	notices, err := apply(tx, o, at)
 	if err != nil {
 		return nil, err
 	}

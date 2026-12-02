@@ -15,7 +15,7 @@ import (
 // (queries.UpsertBridgePortStatus, id "<device>:<bridge>:<port>"), in the
 // read's order, each stamped last_polled now. A port field the body leaves
 // nil stays NULL: unknown.
-func ApplyBridgesSeen(tx queries.DBTX, o edgeproto.Observation) error {
+func ApplyBridgesSeen(tx queries.DBTX, o edgeproto.Observation, at queries.Stamp) error {
 	b, ok := o.Body.(edgeproto.BridgesSeen)
 	if !ok {
 		return fmt.Errorf("ingest: %s %q: body is %T, want edgeproto.BridgesSeen", o.Kind, o.Subject, o.Body)
@@ -39,7 +39,7 @@ func ApplyBridgesSeen(tx queries.DBTX, o edgeproto.Observation) error {
 			LastTopologyChange: r.LastTopologyChange,
 			PortCount:          r.PortCount,
 			STPSource:          r.STPSource,
-		}); err != nil {
+		}, at); err != nil {
 			return fmt.Errorf("ingest: bridge %s of %s: %w", r.Name, id, err)
 		}
 	}
@@ -67,7 +67,7 @@ func ApplyBridgesSeen(tx queries.DBTX, o edgeproto.Observation) error {
 			PVID:             p.PVID,
 			PortState:        p.PortState,
 			EdgeConfig:       p.EdgeConfig,
-		}); err != nil {
+		}, at); err != nil {
 			return fmt.Errorf("ingest: bridge port %s/%s of %s: %w", p.Bridge, p.Interface, id, err)
 		}
 	}
@@ -78,7 +78,7 @@ func ApplyBridgesSeen(tx queries.DBTX, o edgeproto.Observation) error {
 // (edgeproto.KindBridgeVLANsSeen): every row upserted
 // (queries.UpsertBridgeVLAN, id "<device>:<bridge>:<vlan-ids>") in the read's
 // order, stamped last_polled now.
-func ApplyBridgeVLANsSeen(tx queries.DBTX, o edgeproto.Observation) error {
+func ApplyBridgeVLANsSeen(tx queries.DBTX, o edgeproto.Observation, at queries.Stamp) error {
 	b, ok := o.Body.(edgeproto.BridgeVLANsSeen)
 	if !ok {
 		return fmt.Errorf("ingest: %s %q: body is %T, want edgeproto.BridgeVLANsSeen", o.Kind, o.Subject, o.Body)
@@ -98,7 +98,7 @@ func ApplyBridgeVLANsSeen(tx queries.DBTX, o edgeproto.Observation) error {
 			CurrentTagged:   v.CurrentTagged,
 			CurrentUntagged: v.CurrentUntagged,
 			Comment:         v.Comment,
-		}); err != nil {
+		}, at); err != nil {
 			return fmt.Errorf("ingest: bridge vlan %s/%s of %s: %w", v.Bridge, v.VLANIDs, id, err)
 		}
 	}
@@ -109,7 +109,7 @@ func ApplyBridgeVLANsSeen(tx queries.DBTX, o edgeproto.Observation) error {
 // (edgeproto.KindPortStatesSeen): every interface's state upserted
 // (queries.UpsertInterfaceState, id "<device>:<interface>") in the scan's
 // order, stamped last_polled now.
-func ApplyPortStatesSeen(tx queries.DBTX, o edgeproto.Observation) error {
+func ApplyPortStatesSeen(tx queries.DBTX, o edgeproto.Observation, at queries.Stamp) error {
 	b, ok := o.Body.(edgeproto.PortStatesSeen)
 	if !ok {
 		return fmt.Errorf("ingest: %s %q: body is %T, want edgeproto.PortStatesSeen", o.Kind, o.Subject, o.Body)
@@ -132,7 +132,7 @@ func ApplyPortStatesSeen(tx queries.DBTX, o edgeproto.Observation) error {
 			FlapCountWindow:   p.FlapCountWindow,
 			LoopProtectStatus: p.LoopProtectStatus,
 			Comment:           p.Comment,
-		}); err != nil {
+		}, at); err != nil {
 			return fmt.Errorf("ingest: interface state %s of %s: %w", p.Interface, id, err)
 		}
 	}
@@ -147,7 +147,7 @@ func ApplyPortStatesSeen(tx queries.DBTX, o edgeproto.Observation) error {
 // device_id, event_type, severity, bridge_name, port_interface, mac_address,
 // message, and recorded_at — this process's clock at the apply, in its local
 // zone, as the loop announced it before the split.
-func ApplyLoopEvent(tx queries.DBTX, o edgeproto.Observation) ([]Notice, error) {
+func ApplyLoopEvent(tx queries.DBTX, o edgeproto.Observation, at queries.Stamp) ([]Notice, error) {
 	e, ok := o.Body.(edgeproto.LoopEvent)
 	if !ok {
 		return nil, fmt.Errorf("ingest: %s %q: body is %T, want edgeproto.LoopEvent", o.Kind, o.Subject, o.Body)
@@ -165,7 +165,7 @@ func ApplyLoopEvent(tx queries.DBTX, o edgeproto.Observation) ([]Notice, error) 
 		MACAddress:    strings.ToUpper(e.MAC),
 		Message:       e.Message,
 	}
-	rowID, err := queries.InsertLoopEvent(tx, row)
+	rowID, err := queries.InsertLoopEvent(tx, row, at)
 	if err != nil {
 		return nil, fmt.Errorf("ingest: %s event of %s: %w", e.Type, id, err)
 	}
@@ -186,7 +186,7 @@ func ApplyLoopEvent(tx queries.DBTX, o edgeproto.Observation) ([]Notice, error) 
 // in device_findings (queries.UpsertDeviceFinding: a new kind and detail of
 // the device inserts a row, a repeat bumps count and last_seen and takes the
 // severity).
-func ApplyDeviceFindingSeen(tx queries.DBTX, o edgeproto.Observation) error {
+func ApplyDeviceFindingSeen(tx queries.DBTX, o edgeproto.Observation, at queries.Stamp) error {
 	f, ok := o.Body.(edgeproto.DeviceFindingSeen)
 	if !ok {
 		return fmt.Errorf("ingest: %s %q: body is %T, want edgeproto.DeviceFindingSeen", o.Kind, o.Subject, o.Body)
@@ -196,7 +196,7 @@ func ApplyDeviceFindingSeen(tx queries.DBTX, o edgeproto.Observation) error {
 	}
 	if err := queries.UpsertDeviceFinding(tx, &queries.DeviceFinding{
 		DeviceID: o.Subject, Kind: f.Kind, Severity: f.Severity, Detail: f.Detail,
-	}); err != nil {
+	}, at); err != nil {
 		return fmt.Errorf("ingest: %s finding of %s: %w", f.Kind, o.Subject, err)
 	}
 	return nil

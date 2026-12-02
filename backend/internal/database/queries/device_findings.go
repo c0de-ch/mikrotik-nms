@@ -76,15 +76,15 @@ func scanFindings(rows *sql.Rows) ([]DeviceFinding, error) {
 
 // UpsertDeviceFinding records a finding: a new (device, kind, detail) inserts
 // a row, a repeat bumps count and last_seen and takes the latest severity.
-func UpsertDeviceFinding(db DBTX, f *DeviceFinding) error {
+func UpsertDeviceFinding(db DBTX, f *DeviceFinding, at Stamp) error {
 	_, err := db.Exec(
-		`INSERT INTO device_findings (device_id, kind, severity, detail)
-		 VALUES (?, ?, ?, ?)
+		`INSERT INTO device_findings (device_id, kind, severity, detail, first_seen, last_seen)
+		 VALUES (?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), COALESCE(?, CURRENT_TIMESTAMP))
 		 ON CONFLICT(device_id, kind, detail) DO UPDATE SET
 		   severity  = excluded.severity,
-		   last_seen = CURRENT_TIMESTAMP,
+		   last_seen = excluded.last_seen,
 		   count     = device_findings.count + 1`,
-		f.DeviceID, f.Kind, f.Severity, f.Detail,
+		f.DeviceID, f.Kind, f.Severity, f.Detail, at.arg(), at.arg(),
 	)
 	return err
 }

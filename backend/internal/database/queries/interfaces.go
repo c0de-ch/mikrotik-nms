@@ -104,14 +104,14 @@ func deleteInterfacesNotIn(db execer, deviceID string, names []string) (int64, e
 // to deviceID), then, when keep is non-empty, the device's rows whose name is
 // not in keep are deleted (DeleteInterfacesNotIn's rule, including its
 // empty-list guard). It returns how many rows were pruned.
-func SyncInterfaces(db DBTX, deviceID string, upserts []Interface, keep []string) (int64, error) {
+func SyncInterfaces(db DBTX, deviceID string, upserts []Interface, keep []string, at Stamp) (int64, error) {
 	if len(upserts) == 0 && len(keep) == 0 {
 		return 0, nil
 	}
 	var pruned int64
 	err := inOwnTx(db, func(db DBTX) error {
 		var err error
-		pruned, err = syncInterfaceRows(db, deviceID, upserts, keep)
+		pruned, err = syncInterfaceRows(db, deviceID, upserts, keep, at)
 		return err
 	})
 	if err != nil {
@@ -122,17 +122,17 @@ func SyncInterfaces(db DBTX, deviceID string, upserts []Interface, keep []string
 
 // syncInterfaceRows writes the upserts and prunes, stopping at the first
 // statement that fails.
-func syncInterfaceRows(db DBTX, deviceID string, upserts []Interface, keep []string) (int64, error) {
+func syncInterfaceRows(db DBTX, deviceID string, upserts []Interface, keep []string, at Stamp) (int64, error) {
 	for i := range upserts {
 		r := upserts[i]
 		if _, err := db.Exec(
 			`INSERT INTO interfaces (id, device_id, name, type, mac_address, mtu, running, disabled, comment, last_updated)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))
 			 ON CONFLICT(device_id, name) DO UPDATE SET
 			    type=excluded.type, mac_address=excluded.mac_address, mtu=excluded.mtu,
 			    running=excluded.running, disabled=excluded.disabled, comment=excluded.comment,
-			    last_updated=CURRENT_TIMESTAMP`,
-			r.ID, deviceID, r.Name, r.Type, r.MACAddress, r.MTU, r.Running, r.Disabled, r.Comment,
+			    last_updated=excluded.last_updated`,
+			r.ID, deviceID, r.Name, r.Type, r.MACAddress, r.MTU, r.Running, r.Disabled, r.Comment, at.arg(),
 		); err != nil {
 			return 0, err
 		}

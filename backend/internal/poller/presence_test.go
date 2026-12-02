@@ -40,7 +40,7 @@ func dumpBridge(t *testing.T, db *sql.DB, device string, at time.Time, macs ...s
 // does.
 func arpRead(t *testing.T, db *sql.DB, mac, ip string) {
 	t.Helper()
-	if err := queries.UpsertMACLookup(db, &queries.MACLookup{MACAddress: mac, IPAddress: ip, Source: "arp", DeviceName: "sw"}); err != nil {
+	if err := queries.UpsertMACLookup(db, &queries.MACLookup{MACAddress: mac, IPAddress: ip, Source: "arp", DeviceName: "sw"}, queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 }

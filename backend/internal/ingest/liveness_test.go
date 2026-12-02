@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/mikrotik-nms/backend/internal/database/dbtest"
+	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/edgeproto"
 )
 
@@ -31,7 +32,8 @@ func TestApplyLivenessCheckedJudgesTheGracePeriod(t *testing.T) {
 	want := map[string]string{"recent": "unknown", "stale": "offline", "edge": "offline", "never": "offline"}
 	for id, status := range want {
 		notices, err := ApplyLivenessChecked(db, livenessChecked(id, edgeproto.LivenessChecked{
-			Error: "dial tcp: i/o timeout", OfflineAfter: 2 * time.Minute}))
+			Error: "dial tcp: i/o timeout", OfflineAfter: 2 * time.Minute}), queries.Stamp{})
+
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -54,7 +56,7 @@ func TestApplyLivenessCheckedJudgesTheGracePeriod(t *testing.T) {
 
 	// Reachable: online, last_seen now, last_error cleared; told with the
 	// time of the check.
-	notices, err := ApplyLivenessChecked(db, livenessChecked("never", edgeproto.LivenessChecked{Reachable: true}))
+	notices, err := ApplyLivenessChecked(db, livenessChecked("never", edgeproto.LivenessChecked{Reachable: true}), queries.Stamp{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +70,7 @@ func TestApplyLivenessCheckedJudgesTheGracePeriod(t *testing.T) {
 	}
 
 	// A device that is gone: nothing stored, nothing told.
-	if notices, err := ApplyLivenessChecked(db, livenessChecked("gone", edgeproto.LivenessChecked{Error: "x"})); err != nil || notices != nil {
+	if notices, err := ApplyLivenessChecked(db, livenessChecked("gone", edgeproto.LivenessChecked{Error: "x"}), queries.Stamp{}); err != nil || notices != nil {
 		t.Errorf("gone device: %v, %v", notices, err)
 	}
 }

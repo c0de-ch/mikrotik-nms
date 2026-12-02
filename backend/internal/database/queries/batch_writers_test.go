@@ -29,7 +29,7 @@ func TestBatchWritersAreWholeOnTheDatabase(t *testing.T) {
 		return n
 	}
 
-	if err := ReplaceInterfaceRelations(db, "sw", []InterfaceRelation{{InterfaceName: "ether1", Kind: "bond", Parent: "bond1"}}); err != nil {
+	if err := ReplaceInterfaceRelations(db, "sw", []InterfaceRelation{{InterfaceName: "ether1", Kind: "bond", Parent: "bond1"}}, Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	exec(`CREATE TRIGGER no_second_host BEFORE INSERT ON port_hosts WHEN NEW.interface_name = 'ether2'
@@ -47,7 +47,8 @@ func TestBatchWritersAreWholeOnTheDatabase(t *testing.T) {
 	err = ReplaceInterfaceRelations(db, "sw", []InterfaceRelation{
 		{InterfaceName: "ether2", Kind: "bond", Parent: "bond1"},
 		{InterfaceName: "ether3", Kind: "bond", Parent: "bond1"},
-	})
+	}, Stamp{})
+
 	rels, lerr := ListInterfaceRelations(db)
 	if lerr != nil {
 		t.Fatal(lerr)

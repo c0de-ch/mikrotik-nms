@@ -36,7 +36,7 @@ func (s *Server) firmwareChecker() *poller.FirmwareChecker {
 	if s.firmware != nil {
 		return s.firmware
 	}
-	return poller.NewFirmwareChecker(s.db, s.hub)
+	return poller.NewFirmwareChecker(s.db, s.hub).UseIngestV2(s.cfg != nil && s.cfg.IngestV2())
 }
 
 // handleFirmwareReleases lists the newest version per channel and when the

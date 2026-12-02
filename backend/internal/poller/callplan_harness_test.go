@@ -65,6 +65,9 @@ type fleetHour struct {
 var (
 	fleetOnce sync.Once
 	fleet     fleetHour
+	// The same hour with MIKROTIK_NMS_INGEST_SEMANTICS=v2 (TestDBStateV2).
+	fleetV2Once sync.Once
+	fleetV2     fleetHour
 )
 
 // fleetHourOf returns the fleet's hour, simulating it in t if no test of
@@ -72,33 +75,49 @@ var (
 // another test fails or skips too, and says where to look.
 func fleetHourOf(t *testing.T) *fleetHour {
 	t.Helper()
-	fleetOnce.Do(func() {
-		fleet.ranIn = t.Name()
-		defer func() { fleet.skipped = t.Skipped() }()
+	return simulateFleetHour(t, &fleetOnce, &fleet, v1Catalogue(), nil)
+}
+
+// fleetHourV2Of is fleetHourOf's hour run with ingest semantics v2.
+func fleetHourV2Of(t *testing.T) *fleetHour {
+	t.Helper()
+	return simulateFleetHour(t, &fleetV2Once, &fleetV2, v2Catalogue(), func(cfg *config.Config) {
+		cfg.IngestSemantics = config.IngestV2
+	})
+}
+
+// simulateFleetHour runs the fleet's hour into fh once, the manager built
+// with configure's changes to the harness's config (nil: none) and its state
+// read with cat.
+func simulateFleetHour(t *testing.T, once *sync.Once, fh *fleetHour, cat dbCatalogue, configure func(*config.Config)) *fleetHour {
+	t.Helper()
+	once.Do(func() {
+		fh.ranIn = t.Name()
+		defer func() { fh.skipped = t.Skipped() }()
 		wallFrom := time.Now()
-		h := newCallPlan(t)
+		h := newCallPlan(t, configure)
 		before := h.captureSeed()
 		// One minute past the hour: the hourly inventory pass comes round
 		// then, and with it the only command of the pool's own (its
 		// keep-alive).
 		h.run(h.hour + time.Minute)
-		fleet.hour = h.hour
-		fleet.devices = h.devices
-		fleet.calls = make(map[string][]planCall, len(h.devices))
+		fh.hour = h.hour
+		fh.devices = h.devices
+		fh.calls = make(map[string][]planCall, len(h.devices))
 		for _, d := range h.devices {
-			fleet.calls[d.id] = d.calls()
+			fh.calls[d.id] = d.calls()
 		}
-		fleet.problems = h.checkOutcome()
-		fleet.state = h.dumpState(before, wallFrom, time.Now())
-		fleet.done = true
+		fh.problems = h.checkOutcome()
+		fh.state = h.dumpState(before, wallFrom, time.Now(), cat)
+		fh.done = true
 	})
-	if !fleet.done {
-		if fleet.skipped {
-			t.Skipf("the fleet's hour was skipped in %s", fleet.ranIn)
+	if !fh.done {
+		if fh.skipped {
+			t.Skipf("the fleet's hour was skipped in %s", fh.ranIn)
 		}
-		t.Fatalf("the fleet's hour did not run to its end in %s: see that test's failure", fleet.ranIn)
+		t.Fatalf("the fleet's hour did not run to its end in %s: see that test's failure", fh.ranIn)
 	}
-	return &fleet
+	return fh
 }
 
 // callPlanStart is when the simulated NMS starts: a fixed instant on a full
@@ -179,6 +198,9 @@ type callPlan struct {
 	hour time.Duration
 	// hostProbe is the NMS host's prober in the hour: a fake, no socket.
 	hostProbe *planHostProber
+	// configure changes the manager's config before wire builds it (nil
+	// entries: none) — the ingest semantics of the v2 hour.
+	configure []func(*config.Config)
 }
 
 func (h *callPlan) device(id string) *planDevice {
@@ -205,9 +227,10 @@ func resourceRow(t *testing.T, p hygienetest.Personality) map[string]string {
 // NMS knows it — inventory read, class probed, online — and wires the loops.
 // The process it simulates is one that has just been restarted: no session
 // is open and nothing has been read yet.
-func newCallPlan(t *testing.T) *callPlan {
+func newCallPlan(t *testing.T, configure ...func(*config.Config)) *callPlan {
 	t.Helper()
-	h := &callPlan{t: t, db: pollerTestDB(t), clock: &testClock{t: callPlanStart}, pool: routeros.NewPool(), hour: time.Hour}
+	h := &callPlan{t: t, db: pollerTestDB(t), clock: &testClock{t: callPlanStart}, pool: routeros.NewPool(), hour: time.Hour,
+		configure: configure}
 	t.Cleanup(h.pool.CloseAll)
 
 	// The loops log every pass; an hour of it is noise in a test run.
@@ -267,7 +290,7 @@ func newCallPlan(t *testing.T) *callPlan {
 		}); err != nil {
 			t.Fatalf("call plan: create %s: %v", d.id, err)
 		}
-		if err := queries.SetDeviceClass(h.db, d.id, d.p.Class, facts, callPlanStart.Add(-time.Hour)); err != nil {
+		if err := queries.SetDeviceClass(h.db, d.id, d.p.Class, facts, callPlanStart.Add(-time.Hour), queries.Stamp{}); err != nil {
 			t.Fatalf("call plan: class of %s: %v", d.id, err)
 		}
 	}
@@ -329,6 +352,11 @@ func (h *callPlan) wire() {
 		Pollers:        config.PollersLocal,
 		HealthInterval: 30 * time.Second, TopologyInterval: 60 * time.Second, NetworkHealthInterval: 60 * time.Second,
 		FirmwareInterval: 24 * time.Hour, RetentionInterval: time.Hour,
+	}
+	for _, configure := range h.configure {
+		if configure != nil {
+			configure(cfg)
+		}
 	}
 	hub := ws.NewHub()
 	m := NewManager(h.db, h.pool, hub, cfg)

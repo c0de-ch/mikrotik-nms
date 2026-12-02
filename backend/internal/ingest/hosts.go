@@ -51,8 +51,8 @@ func ApplyBridgePresenceSeen(tx queries.DBTX, o edgeproto.Observation) error {
 // ApplyRelationsSeen replaces a device's interface stacking rows
 // (edgeproto.KindRelationsSeen) with what a read found, keeping the stored
 // rows of the kinds in Kept, whose menu the device refused
-// (queries.ReplaceInterfaceRelations; updated_at CURRENT_TIMESTAMP).
-func ApplyRelationsSeen(tx queries.DBTX, o edgeproto.Observation) error {
+// (queries.ReplaceInterfaceRelations; updated_at stamped at).
+func ApplyRelationsSeen(tx queries.DBTX, o edgeproto.Observation, at queries.Stamp) error {
 	r, ok := o.Body.(edgeproto.RelationsSeen)
 	if !ok {
 		return fmt.Errorf("ingest: %s %q: body is %T, want edgeproto.RelationsSeen", o.Kind, o.Subject, o.Body)
@@ -64,7 +64,7 @@ func ApplyRelationsSeen(tx queries.DBTX, o edgeproto.Observation) error {
 	for _, rel := range r.Relations {
 		rows = append(rows, queries.InterfaceRelation{InterfaceName: rel.Interface, Kind: rel.Kind, Parent: rel.Parent})
 	}
-	if err := queries.ReplaceInterfaceRelations(tx, o.Subject, rows, r.Kept...); err != nil {
+	if err := queries.ReplaceInterfaceRelations(tx, o.Subject, rows, at, r.Kept...); err != nil {
 		return fmt.Errorf("ingest: interface stacking of %s: %w", o.Subject, err)
 	}
 	return nil

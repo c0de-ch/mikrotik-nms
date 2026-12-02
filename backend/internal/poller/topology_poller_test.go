@@ -176,7 +176,7 @@ func TestADevicesNeighborReadIsStoredWholeOrNot(t *testing.T) {
 	db := pollerTestDB(t)
 	mustCreateDevice(t, db, &queries.Device{ID: "a", Identity: "a", Address: "192.0.2.1"})
 	if err := queries.UpsertNeighbor(db, &queries.Neighbor{ID: "a:ether9:02:00:00:00:00:09", DeviceID: "a",
-		LocalInterface: "ether9", NeighborMAC: "02:00:00:00:00:09", NeighborIdentity: "old"}); err != nil {
+		LocalInterface: "ether9", NeighborMAC: "02:00:00:00:00:09", NeighborIdentity: "old"}, queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`CREATE TRIGGER planted BEFORE INSERT ON neighbors WHEN NEW.neighbor_mac = '02:00:00:00:00:02'

@@ -405,7 +405,7 @@ func TestTrafficManagerVetsAndStreams(t *testing.T) {
 
 	// The router is reclassified C1. Within the cache TTL nothing changes;
 	// after it the viewer's grant is withdrawn.
-	if err := queries.SetDeviceClass(db, "rt", devclass.C1, devclass.ResourceFacts{}, time.Now()); err != nil {
+	if err := queries.SetDeviceClass(db, "rt", devclass.C1, devclass.ResourceFacts{}, time.Now(), queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	tm.reconcile(ctx)

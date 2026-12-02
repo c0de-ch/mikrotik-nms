@@ -73,10 +73,12 @@ func storedBeforeTheSplit(db *sql.DB, mac string, c edgeproto.ClientSeen) {
 	}
 	_ = queries.UpsertMACLookup(db, &queries.MACLookup{
 		MACAddress: mac, IPAddress: c.IP, HostName: hostname, DNSName: c.DNSName, Source: c.Source, DeviceName: c.DeviceName,
-	})
+	}, queries.Stamp{})
+
 	_ = queries.InsertClientHistory(db, &queries.ClientHistoryEntry{
 		MACAddress: mac, IPAddress: c.IP, HostName: hostname, Source: c.Source, DeviceName: c.DeviceName,
-	})
+	}, queries.Stamp{})
+
 }
 
 // ApplyClientSeen leaves exactly the rows the poller's own writes left:
@@ -110,7 +112,7 @@ func TestApplyClientSeenStoresWhatThePollerStored(t *testing.T) {
 	for _, pass := range passes {
 		for _, o := range pass {
 			storedBeforeTheSplit(before, o.Subject, o.Body.(edgeproto.ClientSeen))
-			if err := ApplyClientSeen(after, o); err != nil {
+			if err := ApplyClientSeen(after, o, queries.Stamp{}); err != nil {
 				t.Fatalf("ApplyClientSeen(%s): %v", o.Subject, err)
 			}
 		}
@@ -137,7 +139,7 @@ func TestApplyClientSeenStampsTheRowsAsBefore(t *testing.T) {
 	db := dbtest.Open(t)
 	o := seen("02:00:5E:10:00:01", edgeproto.ClientSeen{IP: "192.0.2.101", Source: "arp", DeviceName: "rtr"})
 	o.ObservedAt = time.Date(2001, 2, 3, 4, 5, 6, 0, time.UTC)
-	if err := ApplyClientSeen(db, o); err != nil {
+	if err := ApplyClientSeen(db, o, queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	// CURRENT_TIMESTAMP's layout, and within the hour of the write (the
@@ -167,7 +169,7 @@ func TestApplyClientSeenRefusesWhatIsNotAClient(t *testing.T) {
 		"another body":   {Kind: edgeproto.KindClientSeen, Subject: "02:00:5E:10:00:01", Body: "192.0.2.1"},
 		"no body":        {Kind: edgeproto.KindClientSeen, Subject: "02:00:5E:10:00:01"},
 	} {
-		if err := ApplyClientSeen(db, o); err == nil {
+		if err := ApplyClientSeen(db, o, queries.Stamp{}); err == nil {
 			t.Errorf("%s: applied, want an error", name)
 		}
 	}

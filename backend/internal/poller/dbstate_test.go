@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -361,6 +362,53 @@ var wallClockColumns = map[string]dbClock{
 	"ping_samples.recorded_at": goNow, // queries.InsertPingSample, for a sample without a time
 }
 
+// dbCatalogue is how the goldens read the hour: which tables the loops
+// write, and which of their time columns hold the wall clock. Ingest
+// semantics v1 (the code default) is dbTables and wallClockColumns as they
+// stand; v2 (MIKROTIK_NMS_INGEST_SEMANTICS=v2) stamps every row an
+// observation writes with the time of its read — the simulated clock — and
+// has goldens of its own (v2Catalogue).
+type dbCatalogue struct {
+	tables []dbTable
+	wall   map[string]dbClock
+	// dir holds the golden files.
+	dir string
+	// v2: the hour ran with MIKROTIK_NMS_INGEST_SEMANTICS=v2.
+	v2 bool
+}
+
+func v1Catalogue() dbCatalogue {
+	return dbCatalogue{tables: dbTables, wall: wallClockColumns, dir: filepath.Join("testdata", "dbstate")}
+}
+
+// centralWallClock are the wall-clock columns no observation writes: a
+// central job's own stamp, which keeps the database's clock under v2 too.
+var centralWallClock = map[string]string{
+	"links.last_seen": "the topology build (Manager.topologyPass → queries.UpsertLink)",
+}
+
+// v2Catalogue is the v1 catalogue with every wall-clock column but the
+// central ones on the simulated clock.
+func v2Catalogue() dbCatalogue {
+	tables := make([]dbTable, len(dbTables))
+	for i, spec := range dbTables {
+		spec.times = maps.Clone(spec.times)
+		for col, clock := range spec.times {
+			if clock != simClock && centralWallClock[spec.name+"."+col] == "" {
+				spec.times[col] = simClock
+			}
+		}
+		tables[i] = spec
+	}
+	wall := map[string]dbClock{}
+	for col, clock := range wallClockColumns {
+		if centralWallClock[col] != "" {
+			wall[col] = clock
+		}
+	}
+	return dbCatalogue{tables: tables, wall: wall, dir: filepath.Join("testdata", "dbstate-v2"), v2: true}
+}
+
 func (c dbClock) String() string {
 	switch c {
 	case simClock:
@@ -524,10 +572,10 @@ func tableColumns(db *sql.DB, table string) ([]dbColumn, error) {
 // dumpState reads what the hour stored and renders the golden files; seed
 // is what was stored before the hour, wallFrom and wallTo bound the wall
 // clock of the run.
-func (h *callPlan) dumpState(seed dbSeed, wallFrom, wallTo time.Time) *dbState {
+func (h *callPlan) dumpState(seed dbSeed, wallFrom, wallTo time.Time, cat dbCatalogue) *dbState {
 	st := &dbState{files: map[string]string{}, rows: map[string]int{}, nmsCmds: map[string]map[int]int64{}}
 	d := &dumper{
-		st: st, db: h.db,
+		st: st, db: h.db, cat: cat,
 		simFrom: callPlanStart.Add(-24 * time.Hour), simTo: callPlanStart.Add(24 * time.Hour),
 		wallFrom: wallFrom.UTC().Truncate(time.Second), wallTo: wallTo.UTC().Add(time.Second),
 	}
@@ -539,7 +587,7 @@ func (h *callPlan) dumpState(seed dbSeed, wallFrom, wallTo time.Time) *dbState {
 
 	// Every table of the schema is accounted for, once.
 	specs := map[string]dbTable{}
-	for _, spec := range dbTables {
+	for _, spec := range cat.tables {
 		specs[spec.name] = spec
 	}
 	inSchema := map[string]bool{}
@@ -608,7 +656,7 @@ func (h *callPlan) dumpState(seed dbSeed, wallFrom, wallTo time.Time) *dbState {
 
 	// The wall-clock list is the catalogue's.
 	declared := map[string]dbClock{}
-	for _, spec := range dbTables {
+	for _, spec := range cat.tables {
 		for col, clock := range spec.times {
 			if clock != simClock {
 				declared[spec.name+"."+col] = clock
@@ -616,17 +664,17 @@ func (h *callPlan) dumpState(seed dbSeed, wallFrom, wallTo time.Time) *dbState {
 		}
 	}
 	for col, clock := range declared {
-		if wallClockColumns[col] != clock {
+		if cat.wall[col] != clock {
 			st.fail("dbTables says %s holds %s; wallClockColumns does not list it so", col, clock)
 		}
 	}
-	for col := range wallClockColumns {
+	for col := range cat.wall {
 		if _, ok := declared[col]; !ok {
 			st.fail("wallClockColumns lists %s, but dbTables does not declare it a wall-clock column", col)
 		}
 	}
 
-	for _, spec := range dbTables {
+	for _, spec := range cat.tables {
 		if !inSchema[spec.name] {
 			continue
 		}
@@ -672,6 +720,7 @@ func btoi(b bool) int {
 type dumper struct {
 	st               *dbState
 	db               *sql.DB
+	cat              dbCatalogue
 	simFrom, simTo   time.Time // the window a simulated time must lie in
 	wallFrom, wallTo time.Time // the wall clock of the run
 	uuids            map[string]string
@@ -1070,6 +1119,7 @@ func fleetDescription(b *strings.Builder) {
 
 func (d *dumper) header(b *strings.Builder, spec dbTable, shown, pk []dbColumn, byKey bool, n int) {
 	fmt.Fprintf(b, "# DB state after the fleet's hour: table %s, %d rows.\n", spec.name, n)
+	d.semanticsLine(b)
 	fmt.Fprintf(b, "#\n")
 	fmt.Fprintf(b, "# Written by: %s\n", spec.writers[0])
 	for _, w := range spec.writers[1:] {
@@ -1275,9 +1325,19 @@ func columnRange(spec dbTable, col string, rows []dbRow, i int) string {
 
 // index renders tables.golden: every table of the schema, what writes it
 // and how many rows it has, and the wall-clock columns.
+// semanticsLine says, in a v2 file's header, which ingest semantics stored
+// it (v1's files have no such line).
+func (d *dumper) semanticsLine(b *strings.Builder) {
+	if d.cat.v2 {
+		fmt.Fprintf(b, "# Ingest semantics v2 (MIKROTIK_NMS_INGEST_SEMANTICS=v2): every row an observation writes is stamped\n")
+		fmt.Fprintf(b, "# with the time of its read (observed_at); compare with testdata/dbstate for what v2 changes.\n")
+	}
+}
+
 func (d *dumper) index(names []string, specs map[string]dbTable) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# DB state after the fleet's hour: every table of the schema.\n")
+	d.semanticsLine(&b)
 	fmt.Fprintf(&b, "#\n")
 	fleetDescription(&b)
 	fmt.Fprintf(&b, "\n## Written in the hour: one golden file each\n\n")
@@ -1307,15 +1367,20 @@ func (d *dumper) index(names []string, specs map[string]dbTable) string {
 			fmt.Fprintf(&b, "%-24s %s\n", table, why)
 		}
 	}
-	fmt.Fprintf(&b, "\n## Times from the wall clock (wallClockColumns), checked against the values: what v2 ingest\n")
-	fmt.Fprintf(&b, "## semantics (an observed_at carried from the read) changes\n\n")
+	if d.cat.v2 {
+		fmt.Fprintf(&b, "\n## Times from the wall clock under v2 (centralWallClock), checked against the values: a central\n")
+		fmt.Fprintf(&b, "## job's own stamp, no observation's\n\n")
+	} else {
+		fmt.Fprintf(&b, "\n## Times from the wall clock (wallClockColumns), checked against the values: what v2 ingest\n")
+		fmt.Fprintf(&b, "## semantics (an observed_at carried from the read) changes\n\n")
+	}
 	var wall []string
-	for col := range wallClockColumns {
+	for col := range d.cat.wall {
 		wall = append(wall, col)
 	}
 	sort.Strings(wall)
 	for _, col := range wall {
-		fmt.Fprintf(&b, "%-34s %s\n", col, wallClockColumns[col])
+		fmt.Fprintf(&b, "%-34s %s\n", col, d.cat.wall[col])
 	}
 	fmt.Fprintf(&b, "\n## Columns of the tables the hour leaves empty whose default is the wall clock (the schema's)\n\n")
 	for _, table := range names {
@@ -1336,13 +1401,43 @@ func (d *dumper) index(names []string, specs map[string]dbTable) string {
 	return b.String()
 }
 
-func goldenDBStateDir() string { return filepath.Join("testdata", "dbstate") }
-
 // The DB state of the fleet's hour: every table the loops write, compared
 // with its golden file; every table of the schema accounted for; the
 // device-minutes' command counts the call plans' own.
 func TestDBState(t *testing.T) {
-	h := fleetHourOf(t)
+	checkDBState(t, fleetHourOf(t), v1Catalogue())
+}
+
+// TestDBStateV2 is the same hour with ingest semantics v2: the goldens in
+// testdata/dbstate-v2, which differ from testdata/dbstate in the times an
+// observation's rows are stamped with — the time of the read, not of the
+// write (MIKROTIK_NMS_INGEST_SEMANTICS=v2). Rewrite them with
+// go test ./internal/poller -run TestDBStateV2 -update.
+func TestDBStateV2(t *testing.T) {
+	checkDBState(t, fleetHourV2Of(t), v2Catalogue())
+}
+
+// TestIngestV2SendsTheDevicesTheSame: ingest semantics change what is
+// stored, never what a device is sent — the v2 hour's call plans are the v1
+// hour's, command for command.
+func TestIngestV2SendsTheDevicesTheSame(t *testing.T) {
+	v1, v2 := fleetHourOf(t), fleetHourV2Of(t)
+	for _, d := range v1.devices {
+		a, b := v1.calls[d.id], v2.calls[d.id]
+		if len(a) != len(b) {
+			t.Errorf("%s: %d commands in the hour under v1, %d under v2", d.id, len(a), len(b))
+		}
+		for i := range min(len(a), len(b)) {
+			if !reflect.DeepEqual(a[i], b[i]) {
+				t.Errorf("%s: command %d differs: v1 %+v, v2 %+v", d.id, i, a[i], b[i])
+				break
+			}
+		}
+	}
+}
+
+func checkDBState(t *testing.T, h *fleetHour, cat dbCatalogue) {
+	t.Helper()
 	// The state is only worth comparing if the hour behind it worked.
 	for _, p := range h.problems {
 		t.Error(p)
@@ -1352,7 +1447,7 @@ func TestDBState(t *testing.T) {
 		t.Error(p)
 	}
 
-	dir := goldenDBStateDir()
+	dir := cat.dir
 	if updateGolden() {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)

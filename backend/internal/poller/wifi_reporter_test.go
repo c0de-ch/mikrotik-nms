@@ -22,7 +22,7 @@ func TestWifiTrackerRecordsTheReportingDevice(t *testing.T) {
 		"mac-address": x, "interface": "wifi1", "ssid": "lab", "signal": "-60", "last-ip": "192.0.2.60"})
 	// The client cache already knows the client: an ARP read named the
 	// router, the on-demand refresh chose its probing device.
-	if err := queries.UpsertMACLookup(db, &queries.MACLookup{MACAddress: x, IPAddress: "192.0.2.60", Source: "arp", DeviceName: "router", DeviceID: "probe"}); err != nil {
+	if err := queries.UpsertMACLookup(db, &queries.MACLookup{MACAddress: x, IPAddress: "192.0.2.60", Source: "arp", DeviceName: "router", DeviceID: "probe"}, queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	clock := &testClock{t: at(12, 0, 0)}

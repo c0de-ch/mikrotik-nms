@@ -271,7 +271,7 @@ func TestWatchFromADeviceGoesToTheResolvedDevice(t *testing.T) {
 	rtr.SetReply("/ping", answeredPings()...)
 	sw := r.device(t, "sw", "198.51.100.2", devclass.C1)
 	const mac = "02:00:5E:10:00:0A"
-	if err := queries.UpsertMACLookup(r.db, &queries.MACLookup{MACAddress: mac, IPAddress: "192.0.2.101", Source: "arp", DeviceID: "sw"}); err != nil {
+	if err := queries.UpsertMACLookup(r.db, &queries.MACLookup{MACAddress: mac, IPAddress: "192.0.2.101", Source: "arp", DeviceID: "sw"}, queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	r.target(t, queries.PingTarget{ID: "watch", Kind: "client", MACAddress: mac, ProbeFrom: queries.ProbeFromDevice})
@@ -293,7 +293,7 @@ func TestWatchFromADeviceGoesToTheResolvedDevice(t *testing.T) {
 		t.Fatalf("target = %+v (%v), want the address cached", tgt, err)
 	}
 
-	if err := queries.UpsertMACLookup(r.db, &queries.MACLookup{MACAddress: mac, IPAddress: "192.0.2.102", Source: "arp", DeviceID: "sw"}); err != nil {
+	if err := queries.UpsertMACLookup(r.db, &queries.MACLookup{MACAddress: mac, IPAddress: "192.0.2.102", Source: "arp", DeviceID: "sw"}, queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	r.poll()
@@ -331,7 +331,7 @@ func TestWatchFromADeviceWithoutAProbe(t *testing.T) {
 			if c.lookup != nil {
 				l := *c.lookup
 				l.MACAddress = mac
-				if err := queries.UpsertMACLookup(r.db, &l); err != nil {
+				if err := queries.UpsertMACLookup(r.db, &l, queries.Stamp{}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -361,7 +361,7 @@ func TestWatchOfAPausedDeviceIsSkippedButResolved(t *testing.T) {
 		t.Fatal(err)
 	}
 	const mac = "02:00:5E:10:00:0C"
-	if err := queries.UpsertMACLookup(r.db, &queries.MACLookup{MACAddress: mac, IPAddress: "192.0.2.104", Source: "arp"}); err != nil {
+	if err := queries.UpsertMACLookup(r.db, &queries.MACLookup{MACAddress: mac, IPAddress: "192.0.2.104", Source: "arp"}, queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	r.target(t, queries.PingTarget{ID: "watch", Kind: "client", MACAddress: mac, DeviceID: "rtr", ProbeFrom: queries.ProbeFromDevice})
@@ -416,7 +416,7 @@ func TestLossyDeviceTargetIsTracedOnASessionOfItsOwn(t *testing.T) {
 	r.target(t, queries.PingTarget{ID: "isp", Kind: "internet", Address: "198.51.100.7", DeviceID: "rtr",
 		SrcAddress: "192.0.2.77", SrcInterface: "ether1"})
 	const mac = "02:00:5E:10:00:0D"
-	if err := queries.UpsertMACLookup(r.db, &queries.MACLookup{MACAddress: mac, IPAddress: "192.0.2.105", Source: "arp"}); err != nil {
+	if err := queries.UpsertMACLookup(r.db, &queries.MACLookup{MACAddress: mac, IPAddress: "192.0.2.105", Source: "arp"}, queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	r.target(t, queries.PingTarget{ID: "watch", Kind: "client", MACAddress: mac, DeviceID: "rtr", ProbeFrom: queries.ProbeFromDevice})

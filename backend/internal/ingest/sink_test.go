@@ -159,7 +159,9 @@ func TestSinkEmitWithoutWork(t *testing.T) {
 func TestSinkEmitRollsBackWhenAnApplyPanics(t *testing.T) {
 	db := dbtest.Open(t)
 	const kindPanics edgeproto.Kind = "test.panics"
-	applyFuncs[kindPanics] = func(queries.DBTX, edgeproto.Observation) ([]Notice, error) { panic("apply panicked") }
+	applyFuncs[kindPanics] = func(queries.DBTX, edgeproto.Observation, queries.Stamp) ([]Notice, error) {
+		panic("apply panicked")
+	}
 	t.Cleanup(func() { delete(applyFuncs, kindPanics) })
 
 	func() {
@@ -192,7 +194,7 @@ func registerKind(t *testing.T, kind edgeproto.Kind, apply applyFunc) {
 // notifies is kindNotifies' apply function; once it has written it calls
 // then, when there is one.
 func notifies(then func()) applyFunc {
-	return func(tx queries.DBTX, o edgeproto.Observation) ([]Notice, error) {
+	return func(tx queries.DBTX, o edgeproto.Observation, _ queries.Stamp) ([]Notice, error) {
 		if _, err := tx.Exec(`INSERT INTO app_settings (key, value) VALUES (?, '1')`, o.Subject); err != nil {
 			return nil, err
 		}
@@ -271,7 +273,7 @@ func TestSinkPublishesNothingOfAnEmitThatDidNotCommit(t *testing.T) {
 				then = cancel
 			}
 			registerKind(t, kindNotifies, notifies(then))
-			registerKind(t, kindPanics, func(queries.DBTX, edgeproto.Observation) ([]Notice, error) { panic("apply panicked") })
+			registerKind(t, kindPanics, func(queries.DBTX, edgeproto.Observation, queries.Stamp) ([]Notice, error) { panic("apply panicked") })
 			pub := &listener{t: t, db: db}
 
 			var err error

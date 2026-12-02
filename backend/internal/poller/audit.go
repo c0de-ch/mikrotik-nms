@@ -657,7 +657,7 @@ func (a *Auditor) begin(dev edgeproto.DeviceSpec, req passRequest, now time.Time
 	a.mu.Unlock()
 
 	facts := a.facts(dev, now)
-	err := a.emit(edgeproto.Observation{Kind: edgeproto.KindAuditPassStarted, Subject: dev.ID,
+	err := a.emit(edgeproto.Observation{Kind: edgeproto.KindAuditPassStarted, Subject: dev.ID, ObservedAt: now,
 		Body: edgeproto.AuditPassStarted{Kind: req.kind, Reason: req.reason, AlertID: req.alertID,
 			RequestedBy: req.by, StartedAt: now}})
 
@@ -898,7 +898,8 @@ func (a *Auditor) finish(p *pass, dev edgeproto.DeviceSpec, detail string, abort
 		log.Printf("poller audit: %s of %s (%s): %s, %d reads, %d findings (worst: %s)",
 			what, name, p.req.reason, run.Status, reads, len(res.Findings), worst)
 	}
-	if err := a.emit(edgeproto.Observation{Kind: edgeproto.KindAuditPassFinished, Subject: dev.ID, Body: run}); err != nil {
+	if err := a.emit(edgeproto.Observation{Kind: edgeproto.KindAuditPassFinished, Subject: dev.ID, ObservedAt: run.FinishedAt,
+		Body: run}); err != nil {
 		log.Printf("poller audit: store the pass of %s: %v", name, err)
 	}
 	if run.Status == edgeproto.AuditAborted {

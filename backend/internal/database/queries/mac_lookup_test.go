@@ -26,7 +26,7 @@ func TestUpsertMACLookup_PrefersIPv4(t *testing.T) {
 	const mac = "1C:F6:4C:00:00:50"
 
 	set := func(ip string) {
-		if err := UpsertMACLookup(db, &MACLookup{MACAddress: mac, IPAddress: ip, Source: "test"}); err != nil {
+		if err := UpsertMACLookup(db, &MACLookup{MACAddress: mac, IPAddress: ip, Source: "test"}, Stamp{}); err != nil {
 			t.Fatalf("upsert %q: %v", ip, err)
 		}
 	}
@@ -73,17 +73,17 @@ func TestUpsertMACLookupKeepsTheReportingDevice(t *testing.T) {
 		}
 		return m
 	}
-	if err := UpsertMACLookup(db, &MACLookup{MACAddress: mac, IPAddress: "192.0.2.50", Source: "arp", DeviceName: "rtr", DeviceID: "d-rtr"}); err != nil {
+	if err := UpsertMACLookup(db, &MACLookup{MACAddress: mac, IPAddress: "192.0.2.50", Source: "arp", DeviceName: "rtr", DeviceID: "d-rtr"}, Stamp{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := UpsertMACLookup(db, &MACLookup{MACAddress: mac, IPAddress: "192.0.2.50", Source: "wifi", SSID: "lab"}); err != nil {
+	if err := UpsertMACLookup(db, &MACLookup{MACAddress: mac, IPAddress: "192.0.2.50", Source: "wifi", SSID: "lab"}, Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	if m := get(); m.DeviceName != "rtr" || m.DeviceID != "d-rtr" || m.Source != "wifi" || m.SSID != "lab" {
 		t.Fatalf("after a write without a device: device %q (%q), source %q, ssid %q; want rtr (d-rtr), wifi, lab",
 			m.DeviceName, m.DeviceID, m.Source, m.SSID)
 	}
-	if err := UpsertMACLookup(db, &MACLookup{MACAddress: mac, Source: "wifi", DeviceName: "ap", DeviceID: "d-ap"}); err != nil {
+	if err := UpsertMACLookup(db, &MACLookup{MACAddress: mac, Source: "wifi", DeviceName: "ap", DeviceID: "d-ap"}, Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	if m := get(); m.DeviceName != "ap" || m.DeviceID != "d-ap" {

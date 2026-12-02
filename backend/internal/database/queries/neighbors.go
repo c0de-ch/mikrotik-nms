@@ -20,20 +20,20 @@ type Neighbor struct {
 	LastSeen          time.Time `json:"last_seen"`
 }
 
-func UpsertNeighbor(db DBTX, n *Neighbor) error {
+func UpsertNeighbor(db DBTX, n *Neighbor, at Stamp) error {
 	_, err := db.Exec(
 		`INSERT INTO neighbors (id, device_id, local_interface, neighbor_address, neighbor_mac,
 		    neighbor_identity, neighbor_platform, neighbor_board, neighbor_version,
 		    neighbor_interface, discovered_by, last_seen)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))
 		 ON CONFLICT(device_id, local_interface, neighbor_mac) DO UPDATE SET
 		    neighbor_address=excluded.neighbor_address, neighbor_identity=excluded.neighbor_identity,
 		    neighbor_platform=excluded.neighbor_platform, neighbor_board=excluded.neighbor_board,
 		    neighbor_version=excluded.neighbor_version, neighbor_interface=excluded.neighbor_interface,
-		    discovered_by=excluded.discovered_by, last_seen=CURRENT_TIMESTAMP`,
+		    discovered_by=excluded.discovered_by, last_seen=excluded.last_seen`,
 		n.ID, n.DeviceID, n.LocalInterface, n.NeighborAddress, n.NeighborMAC,
 		n.NeighborIdentity, n.NeighborPlatform, n.NeighborBoard, n.NeighborVersion,
-		n.NeighborInterface, n.DiscoveredBy,
+		n.NeighborInterface, n.DiscoveredBy, at.arg(),
 	)
 	return err
 }

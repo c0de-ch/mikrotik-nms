@@ -322,7 +322,8 @@ func (c *PortStatsCollector) syncInventory(dev edgeproto.DeviceSpec, stats []rou
 		keep = names
 	}
 	err := c.sink.Emit(context.WithoutCancel(context.Background()), nil, edgeproto.Observation{
-		Kind: edgeproto.KindInterfacesSeen, Subject: dev.ID, Body: edgeproto.InterfacesSeen{Upserts: upserts, Keep: keep}})
+		Kind: edgeproto.KindInterfacesSeen, Subject: dev.ID, ObservedAt: t,
+		Body: edgeproto.InterfacesSeen{Upserts: upserts, Keep: keep}})
 	if err != nil {
 		c.logThrottled("inventory:"+dev.ID, "poller portstats: store interfaces of %s: %v", dev.Name, err)
 		return // retried with the next read: inv still holds the last write

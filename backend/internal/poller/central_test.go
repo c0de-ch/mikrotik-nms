@@ -89,7 +89,7 @@ func TestTheTopologyPassJudgesTheTicksDevices(t *testing.T) {
 	mustCreateDevice(t, db, &queries.Device{ID: "r1", Identity: "a-router", Address: "192.0.2.1"})
 	mustCreateDevice(t, db, &queries.Device{ID: "sw1", Identity: "b-switch", Address: "192.0.2.2"})
 	const gwIP, gwMAC = "10.0.0.1", "02:00:00:00:AA:01"
-	if err := queries.UpsertMACLookup(db, &queries.MACLookup{MACAddress: gwMAC, IPAddress: gwIP, Source: "arp"}); err != nil {
+	if err := queries.UpsertMACLookup(db, &queries.MACLookup{MACAddress: gwMAC, IPAddress: gwIP, Source: "arp"}, queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	m, clock, _ := topoTestManager(t, db, nil)

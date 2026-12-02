@@ -40,11 +40,21 @@ type FirmwareChecker struct {
 	hub  *ws.Hub
 	Feed firmware.Feed
 	now  func() time.Time
+	// ingestV2: RecordDevice stamps its rows with the read's time
+	// (MIKROTIK_NMS_INGEST_SEMANTICS=v2), as the info pass's are.
+	ingestV2 bool
 }
 
 // NewFirmwareChecker reads MikroTik's public feed.
 func NewFirmwareChecker(db *sql.DB, hub *ws.Hub) *FirmwareChecker {
 	return &FirmwareChecker{db: db, hub: hub, now: time.Now}
+}
+
+// UseIngestV2 makes RecordDevice apply its reads under ingest semantics v2
+// (on) or v1, as the loops' sink does. It returns c.
+func (c *FirmwareChecker) UseIngestV2(on bool) *FirmwareChecker {
+	c.ingestV2 = on
+	return c
 }
 
 // LastFetched is the time of the OLDEST channel's last successful fetch —
@@ -186,7 +196,7 @@ func (c *FirmwareChecker) RecordDevice(deviceID string, pkg *routeros.FirmwareIn
 	if !ok {
 		return
 	}
-	if err := applyNow(c.db, c.hub, obs); err != nil {
+	if err := applyNow(c.db, c.hub, c.ingestV2, obs); err != nil {
 		log.Printf("firmware: store %s: %v", deviceID, err)
 	}
 }

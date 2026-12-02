@@ -46,15 +46,16 @@ func InsertWifiHistory(db DBTX, e *WifiHistoryEntry) error {
 // name, else ""; ip_address the cache's address, else e.IPAddress (a
 // registration's last-ip, or ""). e.HostName is not used. On its own or
 // inside a caller's transaction (db).
-func InsertWifiHistoryNamed(db DBTX, e *WifiHistoryEntry) error {
+func InsertWifiHistoryNamed(db DBTX, e *WifiHistoryEntry, at Stamp) error {
 	_, err := db.Exec(
-		`INSERT INTO wifi_history (mac_address, ip_address, host_name, ap_name, ssid, band, channel, signal, tx_rate, rx_rate, event, controller_id, source, reason)
+		`INSERT INTO wifi_history (mac_address, ip_address, host_name, ap_name, ssid, band, channel, signal, tx_rate, rx_rate, event, controller_id, source, reason, recorded_at)
 		 VALUES (?,
 		    COALESCE(NULLIF((SELECT ip_address FROM mac_lookup WHERE mac_address = ?), ''), ?),
 		    COALESCE((SELECT COALESCE(NULLIF(host_name, ''), dns_name) FROM mac_lookup WHERE mac_address = ?), ''),
-		    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))`,
 		e.MACAddress, e.MACAddress, e.IPAddress, e.MACAddress,
 		e.APName, e.SSID, e.Band, e.Channel, e.Signal, e.TxRate, e.RxRate, e.Event, e.ControllerID, e.Source, e.Reason,
+		at.arg(),
 	)
 	return err
 }

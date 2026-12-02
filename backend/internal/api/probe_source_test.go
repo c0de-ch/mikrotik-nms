@@ -24,7 +24,7 @@ func probeSourceFixture(t *testing.T) (*Server, http.Handler) {
 			t.Fatal(err)
 		}
 		if class != "" {
-			if err := queries.SetDeviceClass(db, id, class, devclass.ResourceFacts{}, time.Now()); err != nil {
+			if err := queries.SetDeviceClass(db, id, class, devclass.ResourceFacts{}, time.Now(), queries.Stamp{}); err != nil {
 				t.Fatal(err)
 			}
 		}

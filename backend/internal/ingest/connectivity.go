@@ -29,10 +29,10 @@ func PingSample(targetID string, p edgeproto.ProbePing) *queries.PingSample {
 
 // ApplyProbePing stores a probe of a ping target as a sample
 // (edgeproto.KindProbePing; queries.InsertPingSample), recorded_at the time
-// of the insert. Its notice gives the browsers the stored sample, id
-// included, on connectivity.sample. A target that is gone cannot be stored
-// against (its samples reference it), which fails the apply.
-func ApplyProbePing(tx queries.DBTX, o edgeproto.Observation) ([]Notice, error) {
+// of the insert (v1) or of the probe (v2). Its notice gives the browsers the
+// stored sample, id included, on connectivity.sample. A target that is gone
+// cannot be stored against (its samples reference it), which fails the apply.
+func ApplyProbePing(tx queries.DBTX, o edgeproto.Observation, at queries.Stamp) ([]Notice, error) {
 	p, ok := o.Body.(edgeproto.ProbePing)
 	if !ok {
 		return nil, fmt.Errorf("ingest: %s %q: body is %T, want edgeproto.ProbePing", o.Kind, o.Subject, o.Body)
@@ -41,6 +41,7 @@ func ApplyProbePing(tx queries.DBTX, o edgeproto.Observation) ([]Notice, error) 
 		return nil, fmt.Errorf("ingest: %s without a target", o.Kind)
 	}
 	sample := PingSample(o.Subject, p)
+	sample.RecordedAt = at.Time() // v1: zero, the time of the insert
 	if err := queries.InsertPingSample(tx, sample); err != nil {
 		return nil, fmt.Errorf("ingest: ping sample of target %s: %w", o.Subject, err)
 	}
@@ -82,11 +83,11 @@ func TracerouteRun(targetID string, r edgeproto.TracerouteRun) *queries.Tracerou
 }
 
 // ApplyTracerouteRun stores a traceroute of a ping target
-// (edgeproto.KindTracerouteRun; queries.InsertTracerouteRun), recorded_at
-// the time of the insert. Its notice gives the browsers the stored run, id
-// included, on connectivity.traceroute. A target that is gone fails the
-// apply, as for its samples.
-func ApplyTracerouteRun(tx queries.DBTX, o edgeproto.Observation) ([]Notice, error) {
+// (edgeproto.KindTracerouteRun; queries.InsertTracerouteRun), recorded_at the
+// time of the insert (v1) or of the trace (v2). Its notice gives the browsers
+// the stored run, id included, on connectivity.traceroute. A target that is
+// gone fails the apply, as for its samples.
+func ApplyTracerouteRun(tx queries.DBTX, o edgeproto.Observation, at queries.Stamp) ([]Notice, error) {
 	r, ok := o.Body.(edgeproto.TracerouteRun)
 	if !ok {
 		return nil, fmt.Errorf("ingest: %s %q: body is %T, want edgeproto.TracerouteRun", o.Kind, o.Subject, o.Body)
@@ -95,6 +96,7 @@ func ApplyTracerouteRun(tx queries.DBTX, o edgeproto.Observation) ([]Notice, err
 		return nil, fmt.Errorf("ingest: %s without a target", o.Kind)
 	}
 	run := TracerouteRun(o.Subject, r)
+	run.RecordedAt = at.Time() // v1: zero, the time of the insert
 	if err := queries.InsertTracerouteRun(tx, run); err != nil {
 		return nil, fmt.Errorf("ingest: traceroute of target %s: %w", o.Subject, err)
 	}

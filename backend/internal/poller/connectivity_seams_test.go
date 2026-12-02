@@ -27,7 +27,7 @@ func TestDBConfigResolvesTheProbes(t *testing.T) {
 	mustCreateDevice(t, db, &queries.Device{ID: "sw", Identity: "sw", Address: "198.51.100.2"})
 	setClass(t, db, "sw", devclass.C1)
 	const mac, unknown = "02:00:5E:10:00:21", "02:00:5E:10:00:22"
-	if err := queries.UpsertMACLookup(db, &queries.MACLookup{MACAddress: mac, IPAddress: "192.0.2.101", Source: "arp", DeviceID: "sw"}); err != nil {
+	if err := queries.UpsertMACLookup(db, &queries.MACLookup{MACAddress: mac, IPAddress: "192.0.2.101", Source: "arp", DeviceID: "sw"}, queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	for _, target := range []queries.PingTarget{

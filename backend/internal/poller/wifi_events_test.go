@@ -105,7 +105,7 @@ const (
 func TestWifiTrackerEventsAndNotices(t *testing.T) {
 	db := pollerTestDB(t)
 	classFleet(t, db, map[string]devclass.Class{"ctl": devclass.C3})
-	if err := queries.UpsertMACLookup(db, &queries.MACLookup{MACAddress: wifiX, IPAddress: "192.0.2.10", DNSName: "x.example", Source: "arp"}); err != nil {
+	if err := queries.UpsertMACLookup(db, &queries.MACLookup{MACAddress: wifiX, IPAddress: "192.0.2.10", DNSName: "x.example", Source: "arp"}, queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	ctl := wifiController()
@@ -183,7 +183,7 @@ func TestWifiTrackerEventsAndNotices(t *testing.T) {
 	}
 
 	// The cache names Z by the time it leaves.
-	if err := queries.UpsertMACLookup(db, &queries.MACLookup{MACAddress: wifiZ, IPAddress: "192.0.2.30", HostName: "z-host", Source: "dhcp"}); err != nil {
+	if err := queries.UpsertMACLookup(db, &queries.MACLookup{MACAddress: wifiZ, IPAddress: "192.0.2.30", HostName: "z-host", Source: "dhcp"}, queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	g.add("12:03:50", "wireless,info", wifiZ+"@apA(lab) disconnected, connection lost, signal strength -80")

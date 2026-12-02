@@ -113,14 +113,14 @@ func newTrafficFixture(t *testing.T) *trafficFixture {
 	}
 
 	must(queries.UpsertMACLookup(db, &queries.MACLookup{MACAddress: "BB:00:00:00:00:07", IPAddress: "192.168.60.50",
-		HostName: "printer", Source: "dhcp"}))
+		HostName: "printer", Source: "dhcp"}, queries.Stamp{}))
 	must(queries.UpsertMACLookup(db, &queries.MACLookup{MACAddress: "AA:00:00:00:00:01", IPAddress: "192.168.60.20",
-		DNSName: "laptop.lan", Source: "capsman", AP: "A1", SSID: "home", Signal: "-55"}))
+		DNSName: "laptop.lan", Source: "capsman", AP: "A1", SSID: "home", Signal: "-55"}, queries.Stamp{}))
 
 	must(queries.UpsertBridgeVLAN(db, &queries.BridgeVLAN{ID: uuid.NewString(), DeviceID: "s", BridgeName: "bridge",
-		VLANIDs: "78", CurrentTagged: "bridge,sfp1", CurrentUntagged: "ether7,ether23"}))
+		VLANIDs: "78", CurrentTagged: "bridge,sfp1", CurrentUntagged: "ether7,ether23"}, queries.Stamp{}))
 	must(queries.UpsertBridgeVLAN(db, &queries.BridgeVLAN{ID: uuid.NewString(), DeviceID: "s", BridgeName: "bridge",
-		VLANIDs: "10,20-21,100-4094", CurrentTagged: "bridge,sfp1,ether7"}))
+		VLANIDs: "10,20-21,100-4094", CurrentTagged: "bridge,sfp1,ether7"}, queries.Stamp{}))
 	must(queries.UpsertVLANLabel(db, &queries.VLANLabel{VLANID: 78, Name: "lan78"}))
 
 	ts := time.Now().UTC()
@@ -982,7 +982,7 @@ func TestTrafficBondMembers(t *testing.T) {
 	}
 	if err := queries.ReplaceInterfaceRelations(f.db, "s", []queries.InterfaceRelation{
 		{InterfaceName: "ether8", Kind: "bond", Parent: "bond1"}, {InterfaceName: "ether9", Kind: "bond", Parent: "bond1"},
-	}); err != nil {
+	}, queries.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	f.fake.snap.Ports = append(f.fake.snap.Ports,

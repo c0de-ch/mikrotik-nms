@@ -995,11 +995,11 @@ func (c *PortStatsCollector) flush(now time.Time) {
 	// Before the hourly rollups below, which read both.
 	var obs []edgeproto.Observation
 	if len(rows) > 0 {
-		obs = append(obs, edgeproto.Observation{Kind: edgeproto.KindPortMinutesSeen,
+		obs = append(obs, edgeproto.Observation{Kind: edgeproto.KindPortMinutesSeen, ObservedAt: now,
 			Body: edgeproto.PortMinutesSeen{Rows: rows}})
 	}
 	if len(devMinutes) > 0 {
-		obs = append(obs, edgeproto.Observation{Kind: edgeproto.KindDeviceMinutesSeen,
+		obs = append(obs, edgeproto.Observation{Kind: edgeproto.KindDeviceMinutesSeen, ObservedAt: now,
 			Body: edgeproto.DeviceMinutesSeen{Rows: devMinutes}})
 	}
 	if len(obs) > 0 && c.sink != nil {

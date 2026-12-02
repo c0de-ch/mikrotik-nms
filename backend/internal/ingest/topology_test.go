@@ -61,7 +61,8 @@ func neighborsStoredBeforeTheSplit(db *sql.DB, deviceID string, read []edgeproto
 			ID: deviceID + ":" + n.LocalInterface + ":" + n.MAC, DeviceID: deviceID, LocalInterface: n.LocalInterface,
 			NeighborAddress: n.Address, NeighborMAC: n.MAC, NeighborIdentity: n.Identity, NeighborPlatform: n.Platform,
 			NeighborBoard: n.Board, NeighborVersion: n.Version, NeighborInterface: n.RemoteInterface, DiscoveredBy: n.DiscoveredBy,
-		})
+		}, queries.Stamp{})
+
 	}
 }
 

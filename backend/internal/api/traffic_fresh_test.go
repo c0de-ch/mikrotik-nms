@@ -26,7 +26,7 @@ func TestTrafficTopologyFreshnessPerDevice(t *testing.T) {
 			Username: "nms", APIPort: 8728, Status: "online"}); err != nil {
 			t.Fatal(err)
 		}
-		if err := queries.SetDeviceClass(db, d.id, d.class, devclass.ResourceFacts{}, now); err != nil {
+		if err := queries.SetDeviceClass(db, d.id, d.class, devclass.ResourceFacts{}, now, queries.Stamp{}); err != nil {
 			t.Fatal(err)
 		}
 		for _, name := range []string{"ether1", "ether2"} {
