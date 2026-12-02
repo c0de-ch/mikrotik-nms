@@ -19,6 +19,12 @@ const (
 	PollersOff   = "off"
 )
 
+// Values of MIKROTIK_NMS_DEVSCHED.
+const (
+	DevschedOff = "off"
+	DevschedOn  = "on"
+)
+
 type Config struct {
 	Listen        string
 	DBPath        string
@@ -31,6 +37,12 @@ type Config struct {
 	// history but never contacts the fleet. Database-only jobs (retention,
 	// rollups) run either way. Restart to change.
 	Pollers string
+	// Devsched is MIKROTIK_NMS_DEVSCHED: "on" runs every scheduled device
+	// read through the per-device scheduler (internal/devsched: one command
+	// at a time per device, by priority, within its class budget); "off"
+	// (the code default) reads through the pooled sessions as before.
+	// Restart to change.
+	Devsched string
 	// AllowedTargetCIDRs is MIKROTIK_NMS_ALLOWED_TARGET_CIDRS: the prefixes a
 	// device dial may resolve into. Required with Pollers=local (the process
 	// refuses to start otherwise); ignored while polling is off.
@@ -131,6 +143,7 @@ func Load() (*Config, error) {
 		EncryptionKey:         os.Getenv("MIKROTIK_NMS_ENCRYPTION_KEY"),
 		JWTSecret:             os.Getenv("MIKROTIK_NMS_JWT_SECRET"),
 		Pollers:               strings.ToLower(strings.TrimSpace(envOr("MIKROTIK_NMS_POLLERS", PollersOff))),
+		Devsched:              strings.ToLower(strings.TrimSpace(envOr("MIKROTIK_NMS_DEVSCHED", DevschedOff))),
 		HealthInterval:        envDurationOr("MIKROTIK_NMS_HEALTH_INTERVAL", 30*time.Second),
 		TopologyInterval:      envDurationOr("MIKROTIK_NMS_TOPOLOGY_INTERVAL", 60*time.Second),
 		FirmwareInterval:      envDurationOr("MIKROTIK_NMS_FIRMWARE_INTERVAL", 24*time.Hour),
@@ -174,6 +187,11 @@ func Load() (*Config, error) {
 	case PollersLocal, PollersOff:
 	default:
 		return nil, fmt.Errorf("MIKROTIK_NMS_POLLERS must be %q or %q (got %q)", PollersLocal, PollersOff, cfg.Pollers)
+	}
+	switch cfg.Devsched {
+	case DevschedOff, DevschedOn:
+	default:
+		return nil, fmt.Errorf("MIKROTIK_NMS_DEVSCHED must be %q or %q (got %q)", DevschedOff, DevschedOn, cfg.Devsched)
 	}
 	proxies, err := parseTargetCIDRs(envOr("MIKROTIK_NMS_TRUSTED_PROXIES", DefaultTrustedProxies))
 	if err != nil {
@@ -239,6 +257,11 @@ func Load() (*Config, error) {
 
 // PollersEnabled reports whether this process polls devices (Pollers=local).
 // A zero Config (tests) polls nothing.
+// DevschedEnabled reports MIKROTIK_NMS_DEVSCHED=on.
+func (c *Config) DevschedEnabled() bool {
+	return c.Devsched == DevschedOn
+}
+
 func (c *Config) PollersEnabled() bool {
 	return c.Pollers == PollersLocal
 }

@@ -6,10 +6,12 @@ import (
 	"errors"
 	"log"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/devclass"
+	"github.com/mikrotik-nms/backend/internal/devsched"
 	"github.com/mikrotik-nms/backend/internal/edgeproto"
 	"github.com/mikrotik-nms/backend/internal/ingest"
 	"github.com/mikrotik-nms/backend/internal/leasesource"
@@ -218,6 +220,62 @@ func (s storedState) WifiClients() ([]edgeproto.WifiClientPosition, error) {
 		out = append(out, edgeproto.WifiClientPosition{MAC: r.MACAddress, AP: r.APName, ControllerID: r.ControllerID})
 	}
 	return out, nil
+}
+
+// seamsAt are m's seams for a poller whose reads run at priority p: with the
+// per-device scheduler on (MIKROTIK_NMS_DEVSCHED=on), every command of its
+// Exec and Connect links waits for the device's worker at p; with it off they
+// are m's seams unchanged. The other seams carry no device command
+// (Dedicated, the speed tests' and traceroutes' own sessions, joins the
+// scheduler's slow lane later).
+func (m *Manager) seamsAt(p devsched.Priority) Seams {
+	s := m.seams
+	if m.sched != nil {
+		s.Exec = m.sched.Exec(s.Exec, p)
+		s.Connect = m.sched.Connect(s.Connect, p)
+	}
+	return s
+}
+
+// budgetClasses tells the scheduler the class each device is budgeted as
+// (DeviceSpec.BudgetClass: C1 on the light profile or unprobed, a gentler
+// override), from config's device list, read at most every
+// budgetClassesTTL.
+type budgetClasses struct {
+	config edgeproto.ConfigSource
+	now    func() time.Time
+
+	mu      sync.Mutex
+	classes map[string]devclass.Class
+	at      time.Time
+}
+
+// budgetClassesTTL is how long a read of the device list stands: a class
+// change, an override or the light profile reaches the budget within it.
+const budgetClassesTTL = 30 * time.Second
+
+// Of is deviceID's budget class; C1 for a device the list does not have, or
+// while the list cannot be read.
+func (b *budgetClasses) Of(deviceID string) devclass.Class {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := b.now()
+	if b.classes == nil || now.Sub(b.at) >= budgetClassesTTL || now.Before(b.at) {
+		devices, err := b.config.Devices()
+		if err == nil {
+			b.classes = make(map[string]devclass.Class, len(devices))
+			for _, d := range devices {
+				b.classes[d.ID] = d.BudgetClass
+			}
+			b.at = now
+		} else if b.classes == nil {
+			log.Printf("devsched: list the devices for their budget classes: %v", err)
+		}
+	}
+	if c, ok := b.classes[deviceID]; ok {
+		return c.Budgeted()
+	}
+	return devclass.C1
 }
 
 // externalLeases is the client discovery's external lease source in the

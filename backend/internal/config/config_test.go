@@ -421,3 +421,24 @@ func TestPollingRequiresAnEncryptionKey(t *testing.T) {
 		t.Fatalf("pollers local with a fence and a key must start: %v", err)
 	}
 }
+
+// MIKROTIK_NMS_DEVSCHED is off unless set to on; anything else is a startup
+// error, not a silent default.
+func TestDevsched(t *testing.T) {
+	t.Setenv("MIKROTIK_NMS_JWT_SECRET", "test-secret")
+	t.Setenv("MIKROTIK_NMS_POLLERS", "")
+	for value, want := range map[string]bool{"": false, "off": false, " On ": true, "on": true} {
+		t.Setenv("MIKROTIK_NMS_DEVSCHED", value)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("MIKROTIK_NMS_DEVSCHED=%q: %v", value, err)
+		}
+		if cfg.DevschedEnabled() != want {
+			t.Errorf("MIKROTIK_NMS_DEVSCHED=%q: enabled %v, want %v", value, cfg.DevschedEnabled(), want)
+		}
+	}
+	t.Setenv("MIKROTIK_NMS_DEVSCHED", "yes")
+	if _, err := Load(); err == nil {
+		t.Fatal("MIKROTIK_NMS_DEVSCHED=yes was accepted")
+	}
+}

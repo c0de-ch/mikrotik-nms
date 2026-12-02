@@ -1,0 +1,146 @@
+package poller
+
+import (
+	"context"
+	"sort"
+	"testing"
+	"time"
+
+	"github.com/mikrotik-nms/backend/internal/config"
+	"github.com/mikrotik-nms/backend/internal/database/queries"
+	"github.com/mikrotik-nms/backend/internal/devclass"
+	"github.com/mikrotik-nms/backend/internal/devsched"
+	"github.com/mikrotik-nms/backend/internal/routeros"
+	"github.com/mikrotik-nms/backend/internal/routeros/routerostest"
+	"github.com/mikrotik-nms/backend/internal/ws"
+)
+
+// schedReplay is what a device's hour of the call plan would have met in the
+// per-device scheduler: each command, one at a time, from when it was sent,
+// as a scheduled read (the strictest: it leaves the headroom free).
+type schedReplay struct {
+	delayed   int
+	maxWait   time.Duration
+	maxAt     time.Duration // when the longest wait began, since the start
+	waited    time.Duration
+	cost      float64   // modelled device CPU of the hour, seconds
+	costPerMn []float64 // … per minute
+	rowsPerMn []int
+}
+
+func replayThroughScheduler(class devclass.Class, calls []planCall, hour time.Duration) schedReplay {
+	calls = append([]planCall(nil), calls...)
+	sort.SliceStable(calls, func(i, j int) bool { return calls[i].at < calls[j].at })
+	r := schedReplay{costPerMn: make([]float64, int(hour/time.Minute)), rowsPerMn: make([]int, int(hour/time.Minute))}
+	b := devsched.NewBuckets(class, callPlanStart)
+	free := callPlanStart
+	for _, c := range calls {
+		sent := callPlanStart.Add(c.at)
+		start := sent
+		if free.After(start) {
+			start = free
+		}
+		start = start.Add(b.Wait(devsched.L2State, start))
+		b.Start(start)
+		b.Done(c.command, c.rows, start, start) // the fake answers at once
+		free = start
+		cost := devsched.Cost(class, c.command, c.rows)
+		r.cost += cost
+		if m := int(c.at / time.Minute); m < len(r.costPerMn) {
+			r.costPerMn[m] += cost
+			r.rowsPerMn[m] += c.rows
+		}
+		if w := start.Sub(sent); w > 0 {
+			r.delayed++
+			r.waited += w
+			if w > r.maxWait {
+				r.maxWait, r.maxAt = w, c.at
+			}
+		}
+	}
+	return r
+}
+
+// The scheduled plan fits the per-device scheduler (MIKROTIK_NMS_DEVSCHED):
+// replayed through each class's buckets, no read waits long, the capable
+// classes never wait, and the modelled device CPU and reply rows stay well
+// inside the class ceilings (design 4.4: C1 ≈0.8–1.1 cost-s a minute of
+// 2.0). A weak device's reads are spread only where the plan bunches them —
+// the start-up minute, the hourly inventory pass.
+func TestCallPlansFitTheScheduler(t *testing.T) {
+	h := fleetHourOf(t)
+	const hour = time.Hour
+	for _, d := range h.devices {
+		r := replayThroughScheduler(d.p.Class, h.calls[d.id], hour)
+		budget := devclass.BudgetOf(d.p.Class)
+		t.Logf("%-6s %s: %.2f cost-s/min (max minute %.2f of %.1f), %d delayed (max %v at +%v, total %v)",
+			d.id, d.p.Class, r.cost/hour.Minutes(), maxOf(r.costPerMn), budget.CostSecPerMin, r.delayed, r.maxWait, r.maxAt, r.waited)
+		if r.maxWait > time.Minute {
+			t.Errorf("%s (class %s): a read would wait %v for the budget (at +%v); the plan bunches more than the class can take",
+				d.id, d.p.Class, r.maxWait, r.maxAt)
+		}
+		if d.p.Class.Budgeted() != devclass.C1 && r.waited > 5*time.Second {
+			t.Errorf("%s (class %s): its reads would wait %v in all for the budget; a capable device's plan should never meet it",
+				d.id, d.p.Class, r.waited)
+		}
+		if avg := r.cost / hour.Minutes(); avg > 0.6*budget.CostSecPerMin {
+			t.Errorf("%s (class %s): %.2f modelled cost-s a minute on average, above 60 %% of the class's %.1f",
+				d.id, d.p.Class, avg, budget.CostSecPerMin)
+		}
+		for m, rows := range r.rowsPerMn {
+			if rows > budget.RowsPerMin {
+				t.Errorf("%s (class %s): %d reply rows in minute %d, above the class's %d", d.id, d.p.Class, rows, m, budget.RowsPerMin)
+			}
+		}
+	}
+}
+
+func maxOf(xs []float64) float64 {
+	m := 0.0
+	for _, x := range xs {
+		m = max(m, x)
+	}
+	return m
+}
+
+// With MIKROTIK_NMS_DEVSCHED=on the manager builds the scheduler and hands
+// each loop seams whose reads go through it at that loop's priority, over the
+// real pooled session; off, the loops get the pool's links as before.
+func TestManagerWiresTheScheduler(t *testing.T) {
+	db := pollerTestDB(t)
+	mustCreateDevice(t, db, &queries.Device{ID: "sw", Identity: "sw", Address: "192.0.2.9", Status: "online"})
+	if err := queries.SetDeviceClass(db, "sw", devclass.C2, devclass.ResourceFacts{}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{config.DevschedOff, config.DevschedOn} {
+		t.Run(mode, func(t *testing.T) {
+			pool := routeros.NewPool()
+			fake := routerostest.NewDevice(t)
+			fake.Reply("/system/identity/print", map[string]string{"name": "sw"})
+			fake.Dial(t, pool, "sw")
+			cfg := pollingOffConfig()
+			cfg.Devsched, cfg.FlowListen = mode, nil
+			m := NewManager(db, pool, ws.NewHub(), cfg)
+			if (m.sched != nil) != (mode == config.DevschedOn) {
+				t.Fatalf("scheduler built = %v with MIKROTIK_NMS_DEVSCHED=%s", m.sched != nil, mode)
+			}
+			link := m.seamsAt(devsched.Counters).Exec.Device(context.Background(), "sw")
+			if link == nil {
+				t.Fatal("no link on the pooled session")
+			}
+			if _, err := link.Run("/system/identity/print", "=.proplist=name"); err != nil {
+				t.Fatal(err)
+			}
+			if got := len(fake.Exchanges()); got != 1 {
+				t.Fatalf("%d commands reached the device, want 1", got)
+			}
+			if m.sched == nil {
+				return
+			}
+			snap, ok := m.sched.Snapshot("sw")
+			if !ok || snap.Stats.Commands != 1 || snap.Class != devclass.C2 {
+				t.Fatalf("scheduler snapshot = %+v, %v; want one command on a C2 budget", snap, ok)
+			}
+		})
+	}
+}
