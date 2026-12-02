@@ -57,6 +57,10 @@ func NewUpgradeExecutor(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, creds *rou
 // it upgraded, read on the session that verified the new version — so the
 // firmware page shows the result at once instead of "update available" until
 // the device's next info pass.
+func (ue *UpgradeExecutor) RecordFirmwareWith(c *FirmwareChecker) {
+	ue.firmware = c
+}
+
 // jobStatus stores a job's status; a failure is logged (the job goes on —
 // its progress also reaches the browsers over WS — but the page's next
 // refetch would show the old status).
@@ -71,10 +75,6 @@ func (ue *UpgradeExecutor) deviceStatus(jobDeviceID, status, message string) {
 	if err := queries.UpdateUpgradeJobDeviceStatus(ue.db, jobDeviceID, status, message); err != nil {
 		log.Printf("firmware: store the status %q of job device %s: %v", status, jobDeviceID, err)
 	}
-}
-
-func (ue *UpgradeExecutor) RecordFirmwareWith(c *FirmwareChecker) {
-	ue.firmware = c
 }
 
 // Execute runs an upgrade job: upgrades each device sequentially, broadcasting progress.

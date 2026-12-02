@@ -101,7 +101,7 @@ func decider(r *http.Request) string {
 // failed — a refused verification is an answer, not a server error); 409
 // when the proposal is no longer pending, the device's address changed since,
 // or its polling is paused; 503/403 from the dial policy (the proposal stays
-// pending).
+// pending); 500 naming what happened when the proposal cannot store it.
 func (s *Server) handleApproveAddressProposal(w http.ResponseWriter, r *http.Request) {
 	proposalMu.Lock()
 	defer proposalMu.Unlock()
@@ -119,6 +119,9 @@ func (s *Server) handleApproveAddressProposal(w http.ResponseWriter, r *http.Req
 		if _, err := queries.DecideAddressProposal(s.db, p.ID, queries.ProposalSuperseded, decider(r),
 			"the device address changed", now); err != nil {
 			log.Printf("api: supersede address proposal %d: %v", p.ID, err)
+			writeError(w, http.StatusInternalServerError,
+				fmt.Sprintf("the device is now polled at %s, but the proposal could not be marked superseded", dev.Address))
+			return
 		}
 		writeError(w, http.StatusConflict, fmt.Sprintf("the device is now polled at %s — proposal superseded", dev.Address))
 		return
@@ -132,6 +135,8 @@ func (s *Server) handleApproveAddressProposal(w http.ResponseWriter, r *http.Req
 
 	mv := poller.AddressMove{DeviceID: p.DeviceID, OldAddr: p.OldAddress, NewAddr: p.NewAddress, MAC: p.MAC}
 	summary, err := poller.VerifyAndCommitAddressMove(s.db, s.pool, s.hub, mv)
+	outcome, result := queries.ProposalApproved, summary
+	action, detail, what := "address_move_approved", summary, "the device was moved ("+summary+")"
 	if err != nil {
 		if writeDialPolicyError(w, err) {
 			return // environment, not a verdict: the proposal stays pending
@@ -144,20 +149,24 @@ func (s *Server) handleApproveAddressProposal(w http.ResponseWriter, r *http.Req
 		if me.Category == poller.MoveStale {
 			if _, err := queries.DecideAddressProposal(s.db, p.ID, queries.ProposalSuperseded, decider(r), me.Reason, now); err != nil {
 				log.Printf("api: supersede address proposal %d: %v", p.ID, err)
+				writeError(w, http.StatusInternalServerError, me.Reason+", but the proposal could not be marked superseded")
+				return
 			}
 			writeError(w, http.StatusConflict, me.Reason)
 			return
 		}
-		if err := queries.RecordAddressProposalOutcome(s.db, p.ID, queries.ProposalFailed, decider(r), me.Reason, now); err != nil {
-			log.Printf("api: record the refused address move %d: %v", p.ID, err)
-		}
-		s.audit(r, "address_move_refused", p.DeviceID,
-			fmt.Sprintf("%s → %s: %s", p.OldAddress, p.NewAddress, me.Reason))
-	} else {
-		if err := queries.RecordAddressProposalOutcome(s.db, p.ID, queries.ProposalApproved, decider(r), summary, now); err != nil {
-			log.Printf("api: record the approved address move %d: %v", p.ID, err)
-		}
-		s.audit(r, "address_move_approved", p.DeviceID, summary)
+		outcome, result = queries.ProposalFailed, me.Reason
+		action, detail, what = "address_move_refused", fmt.Sprintf("%s → %s: %s", p.OldAddress, p.NewAddress, me.Reason),
+			"the move was refused ("+me.Reason+")"
+	}
+	// The audit log has what happened also when the proposal cannot record it:
+	// a committed move is not undone by a failed bookkeeping write.
+	stored := queries.RecordAddressProposalOutcome(s.db, p.ID, outcome, decider(r), result, now)
+	s.audit(r, action, p.DeviceID, detail)
+	if stored != nil {
+		log.Printf("api: record the outcome of address proposal %d: %v", p.ID, stored)
+		writeError(w, http.StatusInternalServerError, what+", but the proposal could not record it and stays pending")
+		return
 	}
 	s.writeProposal(w, p.ID)
 }
