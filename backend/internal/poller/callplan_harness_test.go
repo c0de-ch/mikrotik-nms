@@ -388,7 +388,7 @@ func (h *callPlan) wire() {
 	health.UsePrune(m.triggerHealthPrune)
 	health.clock.phase = noJitter
 
-	connectivity := NewConnectivityPoller(m.seamsAt(devsched.L2State), defaultConnectivityInterval, closePooledSession(h.pool), m.clock)
+	connectivity := NewConnectivityPoller(m.seamsFor(devsched.L2State, devsched.SlowTraceroute), defaultConnectivityInterval, closePooledSession(h.pool), m.clock)
 	connectivity.UseWifiReadings(wifi)
 	connectivity.UseHostProber(m.hostProbe)
 

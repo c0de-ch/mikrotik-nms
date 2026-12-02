@@ -437,7 +437,13 @@ func (cp *ConnectivityPoller) maybeAutoTraceroute(ctx context.Context, p edgepro
 			}
 			run = *traced
 		} else {
-			run = traceFromDevice(ctx, cp.dedicated, p)
+			var refused error
+			if run, refused = traceFromDevice(ctx, cp.dedicated, p); refused != nil {
+				// The slow lane said no (its limits, protect mode): nothing
+				// was traced, and nothing is kept.
+				log.Printf("connectivity: auto-traceroute for target %s not run: %v", p.TargetID, refused)
+				return
+			}
 		}
 		err := cp.sink.Emit(context.WithoutCancel(ctx), nil, edgeproto.Observation{
 			Kind: edgeproto.KindTracerouteRun, Subject: p.TargetID, ObservedAt: cp.now().UTC(), Body: run,
@@ -451,22 +457,26 @@ func (cp *ConnectivityPoller) maybeAutoTraceroute(ctx context.Context, p edgepro
 // traceFromDevice traces the path to p's address from its probing device,
 // on a session of its own (exec), from p's source address and interface: the
 // final hop table, or — no hops — why there is none (no session, a trap, a
-// timeout).
-func traceFromDevice(ctx context.Context, exec routeros.DedicatedExec, p edgeproto.ProbeSpec) edgeproto.TracerouteRun {
-	run := edgeproto.TracerouteRun{DeviceID: p.DeviceID, Address: p.Address}
+// timeout). refused is non-nil when the slow lane did not let the session
+// open: nothing was traced.
+func traceFromDevice(ctx context.Context, exec routeros.DedicatedExec, p edgeproto.ProbeSpec) (run edgeproto.TracerouteRun, refused error) {
+	run = edgeproto.TracerouteRun{DeviceID: p.DeviceID, Address: p.Address}
 	link, end, err := exec.Dedicated(ctx, p.DeviceID, tracerouteTimeout)
+	if slowRefusal(err) {
+		return run, err
+	}
 	if err != nil {
 		run.Error = err.Error()
-		return run
+		return run, nil
 	}
 	defer end()
 	hops, err := routeros.Traceroute(link, p.Address, p.SrcAddress, p.SrcInterface)
 	if err != nil {
 		run.Error = err.Error()
-		return run
+		return run, nil
 	}
 	run.Hops = hops
-	return run
+	return run, nil
 }
 
 // collectSignals reports a ProbeSignal for each watched MAC from the wifi

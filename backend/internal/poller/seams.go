@@ -226,6 +226,32 @@ func (s storedState) WifiClients() ([]edgeproto.WifiClientPosition, error) {
 	return out, nil
 }
 
+// seamsFor are seamsAt(p) for a loop that also opens sessions of its own
+// (Dedicated) for slow reads of kind: with the scheduler on, each such
+// session is reserved in its slow lane first (its limits, protect mode).
+func (m *Manager) seamsFor(p devsched.Priority, kind devsched.SlowKind) Seams {
+	s := m.seamsAt(p)
+	if m.sched != nil {
+		s.Dedicated = m.sched.Dedicated(s.Dedicated, kind)
+	}
+	return s
+}
+
+// SlowGate reserves a slow-lane session of kind on a device for the code that
+// opens one itself (the API's run-now traceroute and speed test), and
+// returns its release; the error is the refusal (*devsched.BusyError,
+// *devsched.ProtectedError).
+type SlowGate func(deviceID string, kind devsched.SlowKind) (release func(), err error)
+
+// Slow is the scheduler's slow-lane gate; with the scheduler off, one that
+// lets everything through.
+func (m *Manager) Slow() SlowGate {
+	if m.sched == nil {
+		return func(string, devsched.SlowKind) (func(), error) { return func() {}, nil }
+	}
+	return m.sched.Slow
+}
+
 // DeviceLink is a device's link for the code that is no collect half — the
 // API's on-demand reads, the live streams, the on-demand client refresh, the
 // flow collector's reads: the per-device scheduler's at a priority when it
@@ -502,7 +528,7 @@ func RunSpeedTest(db *sql.DB, test queries.SpeedTest) *queries.SpeedSample {
 		s := deviceSpec(*dev, newFleetCadence(db), time.Now())
 		spec = &s
 	}
-	run := measureSpeed(context.Background(), storedLoginDial{db: db}, speedTestSpec(test), spec)
+	run, _ := measureSpeed(context.Background(), storedLoginDial{db: db}, speedTestSpec(test), spec) // no slow lane here: the API reserved it
 	return ingest.SpeedSample(test.ID, run, time.Time{})
 }
 

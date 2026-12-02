@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
+	"github.com/mikrotik-nms/backend/internal/devsched"
 	"github.com/mikrotik-nms/backend/internal/poller"
 	"github.com/mikrotik-nms/backend/internal/routeros"
 )
@@ -599,10 +600,22 @@ func (s *Server) handleRunTraceroute(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "too many runs in flight — try again shortly")
 		return
 	}
+	// The traceroute's own session is the device's slow lane: reserved now,
+	// so a refusal is an answer, not a stored failed run.
+	release, err := s.slowGate(dev.ID, devsched.SlowTraceroute)
+	if err != nil {
+		poller.ReleaseAPIRunSlot()
+		poller.EndRun(key)
+		if !writeSchedRefusal(w, err) {
+			writeError(w, http.StatusInternalServerError, "failed to start the traceroute")
+		}
+		return
+	}
 
 	go func() {
 		defer poller.EndRun(key)
 		defer poller.ReleaseAPIRunSlot()
+		defer release()
 		defer func() {
 			if r := recover(); r != nil {
 				log.Printf("api: panic in traceroute for target %s: %v", t.ID, r)

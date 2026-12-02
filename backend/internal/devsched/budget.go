@@ -234,6 +234,15 @@ func (b *Buckets) Done(command string, rows int, start, end time.Time) {
 	}
 }
 
+// Charge takes commands from the command bucket and cost from the cost bucket
+// at now — a slow-lane session's login, command and logout, run on a session
+// of its own: both may go into debt, which the scheduled reads then wait out.
+func (b *Buckets) Charge(commands, cost float64, now time.Time) {
+	b.refill(now)
+	b.cmds -= commands
+	b.cost -= cost
+}
+
 // Balances are a device's bucket balances (commands, cost-s, rows) at now.
 type Balances struct {
 	Commands, CostSec, Rows float64

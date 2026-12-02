@@ -157,7 +157,7 @@ func TestAuditNowAndDiagnoseNow(t *testing.T) {
 func TestHygieneRoutesAndRoles(t *testing.T) {
 	db := newTestDB(t)
 	cfg := &config.Config{JWTSecret: strings.Repeat("s", 40)}
-	h := NewRouter(db, nil, cfg, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	h := NewRouter(db, nil, cfg, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	d := &queries.Device{ID: "dev1", Address: "192.0.2.9", Identity: "sw", Username: "u", PasswordEnc: "p", APIPort: 8728, Status: "online", Tags: "[]"}
 	if err := queries.CreateDevice(db, d); err != nil {
 		t.Fatal(err)
