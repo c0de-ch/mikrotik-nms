@@ -170,11 +170,12 @@ var dbTables = []dbTable{
 	{
 		name: "device_minutes",
 		writers: []string{"PortStatsCollector.flush (rows from LoadRecorder.MinuteRows, the collector's " +
-			"DeviceMinuteRows) → ingest.Sink.Emit → ingest.ApplyDeviceMinutesSeen → queries.UpsertDeviceMinutes; " +
+			"DeviceMinuteRows) → ingest.Sink.Emit → ingest.ApplyDeviceMinutesSeen → queries.UpsertDeviceMinutes " +
+			"(ingest semantics v2: queries.MergeDeviceMinutes, which also writes uptime_at); " +
 			"fed by the collector's Tier 0 coverage, " +
 			"LivenessPoller.check → LoadRecorder.NoteLiveness, CPUSampler.sample / samplePost → " +
 			"LoadRecorder.AddSample / AddPostSample, and the routeros observer → LoadRecorder.Command / Session"},
-		times: map[string]dbClock{"bucket": simClock},
+		times: map[string]dbClock{"bucket": simClock, "uptime_at": simClock},
 	},
 	{
 		name: "device_uplinks",
@@ -268,7 +269,7 @@ var dbTables = []dbTable{
 	{
 		name: "port_stats_1m",
 		writers: []string{"PortStatsCollector.flush → ingest.Sink.Emit → ingest.ApplyPortMinutesSeen → " +
-			"queries.InsertPortStats1m"},
+			"queries.InsertPortStats1m (ingest semantics v2: queries.MergePortMinutes, which also writes rx_packets and tx_packets)"},
 		times: map[string]dbClock{"bucket": simClock},
 		summary: &dbSummary{
 			series: []string{"device_id", "interface_name"},

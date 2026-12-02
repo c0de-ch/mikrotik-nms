@@ -22,7 +22,7 @@ device_audit_runs            5 rows  Auditor.begin → ingest.Sink.Emit → inge
                                      Auditor.begun → ingest.Sink.Emit → ingest.ApplyAuditPassesCutOff → queries.AbortRunningAuditRuns
 device_findings              4 rows  Auditor.finish → ingest.Sink.Emit → ingest.ApplyAuditPassFinished → queries.UpsertAuditFinding (and DeleteAuditFindingsExcept, ReleaseAuditFindings for what a pass no longer sees)
 device_hours                 5 rows  centraljobs.PortRollup.Roll → queries.RollupDeviceHours (triggered by PortStatsCollector.flush; rolls when the flush crosses an hour; centraljobs.PortRollup.CatchUp at the start)
-device_minutes             300 rows  PortStatsCollector.flush (rows from LoadRecorder.MinuteRows, the collector's DeviceMinuteRows) → ingest.Sink.Emit → ingest.ApplyDeviceMinutesSeen → queries.UpsertDeviceMinutes; fed by the collector's Tier 0 coverage, LivenessPoller.check → LoadRecorder.NoteLiveness, CPUSampler.sample / samplePost → LoadRecorder.AddSample / AddPostSample, and the routeros observer → LoadRecorder.Command / Session
+device_minutes             300 rows  PortStatsCollector.flush (rows from LoadRecorder.MinuteRows, the collector's DeviceMinuteRows) → ingest.Sink.Emit → ingest.ApplyDeviceMinutesSeen → queries.UpsertDeviceMinutes (ingest semantics v2: queries.MergeDeviceMinutes, which also writes uptime_at); fed by the collector's Tier 0 coverage, LivenessPoller.check → LoadRecorder.NoteLiveness, CPUSampler.sample / samplePost → LoadRecorder.AddSample / AddPostSample, and the routeros observer → LoadRecorder.Command / Session
 device_uplinks               5 rows  TopologyPoller.readUplinks (Tier 3e) → ingest.Sink.Emit → ingest.ApplyUplinksSeen → queries.DeleteDeviceUplinks, InsertDeviceUplinks (gateway-host rows: Manager.resolveGatewayHosts → queries.ReplaceGatewayHosts)
 devices                      5 rows  LivenessPoller.check (liveness) → ingest.Sink.Emit → ingest.ApplyLivenessChecked → queries.MarkDeviceOnline: status, last_seen, last_error
                                      InfoPoller.refresh (Tier 6) → ingest.Sink.Emit → ingest.ApplyDeviceInfoSeen → queries.SetDeviceClass: device_class, class_probed_at, cpu_count, cpu_mhz_max; queries.UpdateDeviceHealth: cpu_load, memory, uptime, last_seen; queries.UpdateDeviceInfo: platform, board, ros_version, firmware_version, architecture
@@ -41,14 +41,14 @@ ping_samples               366 rows  ConnectivityPoller.report (the device group
 ping_targets                 3 rows  ConnectivityPoller.poll → dbConfig.Probes → queries.UpdatePingTargetAddress: a client watch's address
 port_hosts                 127 rows  HostsPoller.collectDeviceHosts (Tier 3b) → ingest.Sink.Emit → ingest.ApplyPortHostsSeen → queries.UpsertPortHosts
 port_stats_1h               64 rows  centraljobs.PortRollup.Roll → queries.RollupPortStats1h (triggered by PortStatsCollector.flush; rolls when the flush crosses an hour; centraljobs.PortRollup.CatchUp at the start)
-port_stats_1m             3840 rows  PortStatsCollector.flush → ingest.Sink.Emit → ingest.ApplyPortMinutesSeen → queries.InsertPortStats1m
+port_stats_1m             3840 rows  PortStatsCollector.flush → ingest.Sink.Emit → ingest.ApplyPortMinutesSeen → queries.InsertPortStats1m (ingest semantics v2: queries.MergePortMinutes, which also writes rx_packets and tx_packets)
 wifi_history                 5 rows  WifiTracker.store (the tick's history) → ingest.Sink.Emit → ingest.ApplyWifiEvent → queries.InsertWifiHistoryNamed
 
 ## Filled before the hour, not written in it (checked unchanged)
 
 app_settings                32 rows  the migrations' defaults and NewManager's AdoptIntervalSettings, before the hour; the loops only read it
 edges                        1 rows  the migrations (the pseudo-edge local)
-goose_db_version            38 rows  the migrations
+goose_db_version            39 rows  the migrations
 ownership_tenure             5 rows  queries.CreateDevice (each device's first tenure, under local) and NewManager's EnsureLocalTenures, before the hour
 
 ## Empty after the hour

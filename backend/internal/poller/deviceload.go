@@ -78,6 +78,7 @@ type loadMinute struct {
 	cpuPost                    sql.NullInt64
 	freeMin                    sql.NullInt64
 	uptime                     sql.NullInt64
+	uptimeAt                   time.Time // when uptime was read
 	rebooted                   bool
 
 	cmds, wallMs, rows, timeouts, reconnects int64
@@ -342,6 +343,7 @@ func (r *LoadRecorder) AddSample(deviceID string, t time.Time, s routeros.LoadSa
 		}
 		d.uptime, d.uptimeKnown = s.UptimeSeconds, true
 		acc.uptime = sql.NullInt64{Int64: s.UptimeSeconds, Valid: true}
+		acc.uptimeAt = t
 	}
 	d.latest, d.hasLatest = CPUReading{CPU: s.CPULoad, At: t}, true
 }
@@ -497,6 +499,7 @@ func deviceMinuteRow(deviceID string, minute time.Time, acc *loadMinute, cov Dev
 		ProtectLevel:     int64(protect),
 		CPUSum:           acc.cpuSum, CPUSamples: acc.cpuSamples, CPUMax: acc.cpuMax,
 		CPUPost: nullable(acc.cpuPost), FreeMemoryMin: nullable(acc.freeMin), UptimeSeconds: nullable(acc.uptime),
+		UptimeAt: acc.uptimeAt,
 		Rebooted: acc.rebooted,
 		NMSCmds:  acc.cmds, NMSWallMs: acc.wallMs, NMSRows: acc.rows,
 		NMSTimeouts: acc.timeouts, NMSReconnects: acc.reconnects,

@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/mikrotik-nms/backend/internal/edgeproto"
 )
 
 // sqlTimeLayout is the text form SQLite's CURRENT_TIMESTAMP writes. The
@@ -114,11 +116,13 @@ func scanPortStatRow(rows *sql.Rows) (PortStatRow, error) {
 	return r, err
 }
 
-// InsertPortStats1m writes rows all or none (INSERT OR REPLACE on the PK): in
-// a transaction of its own when db is the database, in the caller's
-// otherwise. Buckets are truncated to the minute. Rows for a device that no
-// longer exists (deleted since the collector sampled it) are skipped rather
-// than failing the batch on the foreign key.
+// InsertPortStats1m writes rows all or none (INSERT OR REPLACE on the PK: a
+// minute already stored is replaced — ingest semantics v1; under v2 the
+// parts of a minute are merged, MergePortMinutes): in a transaction of its
+// own when db is the database, in the caller's otherwise. Buckets are
+// truncated to the minute. Rows for a device that no longer exists (deleted
+// since the collector sampled it) are skipped rather than failing the batch
+// on the foreign key.
 func InsertPortStats1m(db DBTX, rows []PortStatRow) error {
 	if len(rows) == 0 {
 		return nil
@@ -161,8 +165,9 @@ func insertPortStats1mRows(db DBTX, rows []PortStatRow) error {
 // samples = SUM. Averages are rounded to the nearest integer. The drop, error
 // and link-down deltas are summed (NULL while no minute carried the
 // attribute); covered_s is the device's covered seconds in the hour
-// (SUM(device_minutes.polled_s) — the port's idle minutes have no row of
-// their own to count), NULL for an hour device_minutes does not hold.
+// (SUM(device_minutes.polled_s), a minute counting 60 s at most — the port's
+// idle minutes have no row of their own to count), NULL for an hour
+// device_minutes does not hold.
 func RollupPortStats1h(db *sql.DB, from, to time.Time) error {
 	from = from.UTC().Truncate(time.Hour)
 	to = to.UTC().Truncate(time.Hour)
@@ -174,7 +179,7 @@ func RollupPortStats1h(db *sql.DB, from, to time.Time) error {
 		 SELECT a.device_id, a.interface_name, a.hour,
 		        a.rx_avg, a.tx_avg, a.rx_max, a.tx_max, a.rx_bytes, a.tx_bytes, a.rx_pps, a.tx_pps, a.samples,
 		        a.rx_drop, a.tx_drop, a.rx_error, a.tx_error, a.tx_queue_drop, a.link_downs,
-		        (SELECT SUM(dm.polled_s) FROM device_minutes dm
+		        (SELECT SUM(MIN(dm.polled_s, 60)) FROM device_minutes dm
 		          WHERE dm.device_id = a.device_id
 		            AND dm.bucket >= CAST(strftime('%s', a.hour) AS INTEGER)
 		            AND dm.bucket <  CAST(strftime('%s', a.hour) AS INTEGER) + 3600)
@@ -216,9 +221,22 @@ func GetPortStatsSeries(db *sql.DB, table PortStatsTable, deviceID, iface string
 		if err != nil {
 			return nil, err
 		}
+		if table == PortStats1m {
+			r.capMinuteCoverage()
+		}
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// capMinuteCoverage caps a 1-minute row's covered seconds at the minute's 60:
+// under ingest semantics v2 the parts of a minute add up (MergePortMinutes),
+// and two that overlap would otherwise read as more than a minute (design
+// 5.4).
+func (r *PortStatRow) capMinuteCoverage() {
+	if r.CoveredS.Valid && r.CoveredS.Int64 > edgeproto.MinuteSeconds {
+		r.CoveredS.Int64 = edgeproto.MinuteSeconds
+	}
 }
 
 // ListPortEgressMinutes returns every port_stats_1m row with from <= bucket <
@@ -242,6 +260,7 @@ func ListPortEgressMinutes(db *sql.DB, from, to time.Time) ([]PortStatRow, error
 		if err != nil {
 			return nil, err
 		}
+		r.capMinuteCoverage()
 		out = append(out, r)
 	}
 	return out, rows.Err()

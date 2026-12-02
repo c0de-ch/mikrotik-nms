@@ -5,30 +5,21 @@ import (
 	"fmt"
 	"math"
 	"time"
+
+	"github.com/mikrotik-nms/backend/internal/edgeproto"
 )
 
-// Why a device-minute has no counter coverage (device_minutes.gap_reason).
-// The first that applies wins, in this order.
+// Why a device-minute has no counter coverage (device_minutes.gap_reason):
+// edgeproto's reasons, where their order — the first that applies wins — is
+// declared (edgeproto.GapReasons).
 const (
-	// GapPaused: an admin pause was in force.
-	GapPaused = "paused"
-	// GapProtected: protect mode had backed off to L2 — nothing but the
-	// liveness check and the CPU sample ran (design 4.5).
-	GapProtected = "protected"
-	// GapUnreachable: the liveness check did not see the device up at any
-	// time in the minute.
-	GapUnreachable = "unreachable"
-	// GapReadFailed: the counter read was sent and failed or timed out.
-	GapReadFailed = "read_failed"
-	// GapNoSession: the device answered liveness, but the counter read could
-	// not start — no API session (a refused login, the redial cooldown).
-	GapNoSession = "no_session"
-	// GapNoBaseline: a counter read succeeded, but no earlier read pairs with
-	// it into an interval (the first read after a start, a pause, an outage).
-	GapNoBaseline = "no_baseline"
-	// GapNotPolled: nothing was read in the minute and none of the above
-	// explains it (the collector had not reached the device yet).
-	GapNotPolled = "not_polled"
+	GapPaused      = edgeproto.GapPaused
+	GapProtected   = edgeproto.GapProtected
+	GapUnreachable = edgeproto.GapUnreachable
+	GapReadFailed  = edgeproto.GapReadFailed
+	GapNoSession   = edgeproto.GapNoSession
+	GapNoBaseline  = edgeproto.GapNoBaseline
+	GapNotPolled   = edgeproto.GapNotPolled
 )
 
 // DeviceMinute is one device_minutes row: a device's counter coverage, CPU
@@ -78,8 +69,10 @@ func nullIf(valid bool, v int64) any {
 }
 
 // UpsertDeviceMinutes writes rows all or none, replacing a minute already
-// stored: in a transaction of its own when db is the database, in the
-// caller's otherwise. Rows of a device that no longer exists are skipped.
+// stored (ingest semantics v1; under v2 the parts of a minute are merged,
+// MergeDeviceMinutes): in a transaction of its own when db is the database,
+// in the caller's otherwise. Rows of a device that no longer exists are
+// skipped.
 func UpsertDeviceMinutes(db DBTX, rows []DeviceMinute) error {
 	if len(rows) == 0 {
 		return nil
@@ -116,7 +109,11 @@ func upsertDeviceMinuteRows(db DBTX, rows []DeviceMinute) error {
 	return nil
 }
 
-const deviceMinuteColumns = `device_id, bucket, polled_s, tier0_ok, reachable_s, paused, protect_level, COALESCE(gap_reason, ''),
+// deviceMinuteColumns is the SELECT list of a DeviceMinute. The covered and
+// reachable seconds are capped at the minute's 60 here, on the read: under
+// ingest semantics v2 the parts of a minute add up (MergeDeviceMinutes), and
+// two that overlap would otherwise read as more than a minute (design 5.4).
+const deviceMinuteColumns = `device_id, bucket, MIN(polled_s, 60), tier0_ok, MIN(reachable_s, 60), paused, protect_level, COALESCE(gap_reason, ''),
 	COALESCE(cpu_sum, 0), cpu_samples, COALESCE(cpu_max, 0), cpu_post, free_memory_min, uptime_s, rebooted,
 	nms_cmds, nms_wall_ms, nms_rows, nms_timeouts, nms_reconnects`
 
@@ -210,14 +207,16 @@ const (
 	DeviceHours   DeviceLoadTable = "device_hours"
 )
 
-// idents returns the table name and its covered-seconds column for
+// idents returns the table name and its covered seconds — the column capped
+// at the bucket's length, the most a reader counts for one bucket (design
+// 5.4: the parts of a minute add up under ingest semantics v2) — for
 // interpolation into SQL (neither can be bound as a parameter).
 func (t DeviceLoadTable) idents() (table, covered string, err error) {
 	switch t {
 	case DeviceMinutes:
-		return "device_minutes", "polled_s", nil
+		return "device_minutes", "MIN(polled_s, 60)", nil
 	case DeviceHours:
-		return "device_hours", "covered_s", nil
+		return "device_hours", "MIN(covered_s, 3600)", nil
 	}
 	return "", "", fmt.Errorf("queries: unknown device load table %q", string(t))
 }
@@ -359,7 +358,7 @@ func RollupDeviceHours(db DBTX, from, to time.Time) error {
 	if !to.After(from) {
 		return nil
 	}
-	rows, err := db.Query(`SELECT device_id, bucket, polled_s, COALESCE(cpu_sum, 0), cpu_samples, COALESCE(cpu_max, 0),
+	rows, err := db.Query(`SELECT device_id, bucket, MIN(polled_s, 60), COALESCE(cpu_sum, 0), cpu_samples, COALESCE(cpu_max, 0),
 		        free_memory_min, nms_cmds
 		 FROM device_minutes WHERE bucket >= ? AND bucket < ?`, from.Unix(), to.Unix())
 	if err != nil {

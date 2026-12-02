@@ -34,6 +34,13 @@ func (s Stamp) arg() any {
 	return sqlTime(s.t)
 }
 
+// Observed reports whether s is an observation's time — ingest semantics v2
+// — and not the database's clock. Under v2 the parts of a minute are merged
+// (MergePortMinutes, MergeDeviceMinutes) where v1 replaces the row.
+func (s Stamp) Observed() bool {
+	return !s.t.IsZero()
+}
+
 // Time is the observation's time in UTC, zero for the database's clock: for
 // the writers that take a Go time and fall back to time.Now() when it is
 // zero (a ping sample, a traceroute, an audit-log entry).
