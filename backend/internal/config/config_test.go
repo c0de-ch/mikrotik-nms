@@ -442,3 +442,24 @@ func TestDevsched(t *testing.T) {
 		t.Fatal("MIKROTIK_NMS_DEVSCHED=yes was accepted")
 	}
 }
+
+// MIKROTIK_NMS_TENURE is off unless set to enforce; anything else is a
+// startup error.
+func TestTenure(t *testing.T) {
+	t.Setenv("MIKROTIK_NMS_JWT_SECRET", "test-secret")
+	t.Setenv("MIKROTIK_NMS_POLLERS", "")
+	for value, want := range map[string]bool{"": false, "off": false, " Enforce ": true} {
+		t.Setenv("MIKROTIK_NMS_TENURE", value)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("MIKROTIK_NMS_TENURE=%q: %v", value, err)
+		}
+		if cfg.TenureEnforced() != want {
+			t.Errorf("MIKROTIK_NMS_TENURE=%q: enforced %v, want %v", value, cfg.TenureEnforced(), want)
+		}
+	}
+	t.Setenv("MIKROTIK_NMS_TENURE", "on")
+	if _, err := Load(); err == nil {
+		t.Fatal("MIKROTIK_NMS_TENURE=on was accepted")
+	}
+}

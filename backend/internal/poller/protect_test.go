@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/mikrotik-nms/backend/internal/alerts"
+	"github.com/mikrotik-nms/backend/internal/config"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/devclass"
 	"github.com/mikrotik-nms/backend/internal/devsched"
@@ -496,5 +497,54 @@ func TestSlowLaneRefusalLeavesNoSample(t *testing.T) {
 	}
 	if _, refused := traceFromDevice(context.Background(), refusingDedicated{}, edgeproto.ProbeSpec{DeviceID: "d1"}); refused != nil {
 		t.Fatalf("an ordinary session failure counted as a slow-lane refusal: %v", refused)
+	}
+}
+
+// With MIKROTIK_NMS_TENURE=enforce the pollers list only the devices this
+// process owns, each observation is stamped with its device's generation,
+// and what is read of a device another owner holds is quarantined, not
+// written.
+func TestManagerUnderTenure(t *testing.T) {
+	db := pollerTestDB(t)
+	mustCreateDevice(t, db, &queries.Device{ID: "mine", Identity: "mine", Address: "192.0.2.21", Status: "online"})
+	mustCreateDevice(t, db, &queries.Device{ID: "theirs", Identity: "theirs", Address: "192.0.2.22", Status: "online"})
+	for _, q := range []string{
+		`INSERT INTO edges (id, name, created_at) VALUES ('edge-a', 'site A', 0)`,
+		`UPDATE ownership_tenure SET state = 'released', released_at = 0 WHERE subject_id = 'theirs'`,
+		`INSERT INTO ownership_tenure (subject_kind, subject_id, generation, edge_id, state, granted_at, actor)
+		 VALUES ('device', 'theirs', 2, 'edge-a', 'active', 0, 'test')`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := pollingOffConfig()
+	cfg.Tenure, cfg.FlowListen = config.TenureEnforce, nil
+	m := NewManager(db, routeros.NewPool(), ws.NewHub(), cfg)
+	specs, err := m.seams.Config.Devices()
+	if err != nil || len(specs) != 1 || specs[0].ID != "mine" || specs[0].OwnerGen != 1 {
+		t.Fatalf("device list under tenure = %+v (%v), want only mine, generation 1", specs, err)
+	}
+	seen := func(id string) edgeproto.Observation {
+		return edgeproto.Observation{Kind: edgeproto.KindInterfacesSeen, Subject: id,
+			Body: edgeproto.InterfacesSeen{Upserts: []edgeproto.Interface{{Name: "ether1", Type: "ether"}}}}
+	}
+	if err := m.seams.Sink.Emit(context.Background(), nil, seen("mine"), seen("theirs")); err != nil {
+		t.Fatal(err)
+	}
+	if n := countRows(t, db, `SELECT COUNT(*) FROM interfaces WHERE device_id = 'mine'`); n != 1 {
+		t.Errorf("the owned device's record was not written (%d rows)", n)
+	}
+	if n := countRows(t, db, `SELECT COUNT(*) FROM interfaces WHERE device_id = 'theirs'`); n != 0 {
+		t.Errorf("another owner's device was written in this process's name (%d rows)", n)
+	}
+	if n := countRows(t, db, `SELECT COUNT(*) FROM ingest_quarantine WHERE device_id = 'theirs' AND owner_gen = 0`); n != 1 {
+		t.Errorf("%d quarantined records of the other owner's device, want 1, stamped with no generation", n)
+	}
+
+	// Off: every device is listed and nothing is fenced.
+	cfg.Tenure = config.TenureOff
+	if specs, _ := NewManager(db, routeros.NewPool(), ws.NewHub(), cfg).seams.Config.Devices(); len(specs) != 2 {
+		t.Errorf("tenure off lists %d devices, want both", len(specs))
 	}
 }

@@ -156,6 +156,17 @@ func NewManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cfg *config.Config
 	// The seams of the loops split into collect and apply halves: their
 	// cadence and pause are this schedule's, judged on the loops' clock.
 	m.seams = monolithSeams(db, pool, hub, m.cadence, m.clock)
+	// Every device the NMS has is owned by its own pollers until it is handed
+	// to an edge: devices an older binary added get their first tenure now,
+	// so the fence can be turned on at any start.
+	if n, err := queries.EnsureLocalTenures(db, time.Now()); err != nil {
+		log.Printf("poller: device tenures: %v", err)
+	} else if n > 0 {
+		log.Printf("poller: %d device(s) without a tenure are now owned by this process's pollers", n)
+	}
+	if cfg.TenureEnforced() {
+		m.useTenure()
+	}
 	// With MIKROTIK_NMS_DEVSCHED=on every scheduled read goes through the
 	// per-device scheduler, each loop at its priority (seamsAt), within the
 	// budget of the device's class.
@@ -281,6 +292,10 @@ func (m *Manager) Cadence() CadenceSource {
 func (m *Manager) ClientRefresh() *ClientRefresher {
 	return m.clients
 }
+
+// quarantineRetention is how long a record the ownership fence quarantined
+// is kept (ingest_quarantine).
+const quarantineRetention = 7 * 24 * time.Hour
 
 // Start launches the background loops. The central jobs — the hourly
 // rollups, retention, the topology pass — run on every instance; everything
@@ -800,6 +815,13 @@ func (m *Manager) retentionPass(_ context.Context, now time.Time) error {
 	sweepPortStats(m.db, now)
 	sweepDeviceLoad(m.db, now)
 	sweepAudit(m.db, now)
+	// Records the ownership fence quarantined: kept a week for an admin to
+	// look at.
+	if n, err := queries.DeleteOldQuarantined(m.db, now.Add(-quarantineRetention)); err != nil {
+		log.Printf("poller retention: ingest quarantine: %v", err)
+	} else if n > 0 {
+		log.Printf("poller retention: deleted %d quarantined records", n)
+	}
 
 	flow.Sweep(m.db, now)
 

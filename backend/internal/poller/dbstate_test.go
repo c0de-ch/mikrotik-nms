@@ -289,6 +289,7 @@ var dbTables = []dbTable{
 // dbEmptyTables are the tables the hour leaves empty, with why.
 var dbEmptyTables = map[string]string{
 	"alerts":                   "the alert engine is not part of the hour (Manager.Start runs it; it reads only the database)",
+	"ingest_quarantine":        "the ownership fence is off in the hour (MIKROTIK_NMS_TENURE=off) — and with it on every device is owned, so nothing is fenced",
 	"alert_silences":           "written only by the API (an admin's silence)",
 	"audit_log":                "the API's admin actions, and ingest.ApplyDeviceInfoSeen when the info pass's class probe changes a class — the hour's probes agree with the stored classes",
 	"device_address_proposals": "IP auto-follow (auto_follow_ip) is off, and no device is heard at another address",
@@ -325,6 +326,8 @@ var dbEmptyTables = map[string]string{
 var dbSeededTables = map[string]string{
 	"app_settings":     "the migrations' defaults and NewManager's AdoptIntervalSettings, before the hour; the loops only read it",
 	"goose_db_version": "the migrations",
+	"edges":            "the migrations (the pseudo-edge local)",
+	"ownership_tenure": "queries.CreateDevice (each device's first tenure, under local) and NewManager's EnsureLocalTenures, before the hour",
 }
 
 // dbBookkeeping are SQLite's own tables.
