@@ -295,9 +295,14 @@ func (m *Manager) ClientRefresh() *ClientRefresher {
 	return m.clients
 }
 
-// quarantineRetention is how long a record the ownership fence quarantined
-// is kept (ingest_quarantine).
-const quarantineRetention = 7 * 24 * time.Hour
+// quarantineRetention is how long a record ingest kept out — fenced by
+// ownership, or set aside by an apply unit — is kept (ingest_quarantine);
+// quarantineMaxRows is how many of them at most: a record refused on every
+// pass would otherwise add up for a week.
+const (
+	quarantineRetention = 7 * 24 * time.Hour
+	quarantineMaxRows   = 50_000
+)
 
 // Start launches the background loops. The central jobs — the hourly
 // rollups, retention, the topology pass — run on every instance; everything
@@ -818,12 +823,17 @@ func (m *Manager) retentionPass(_ context.Context, now time.Time) error {
 	sweepPortStats(m.db, now)
 	sweepDeviceLoad(m.db, now)
 	sweepAudit(m.db, now)
-	// Records the ownership fence quarantined: kept a week for an admin to
-	// look at.
+	// Records ingest kept out (the ownership fence, an apply unit): kept a
+	// week for an admin to look at, the newest quarantineMaxRows at most.
 	if n, err := queries.DeleteOldQuarantined(m.db, now.Add(-quarantineRetention)); err != nil {
 		log.Printf("poller retention: ingest quarantine: %v", err)
 	} else if n > 0 {
 		log.Printf("poller retention: deleted %d quarantined records", n)
+	}
+	if n, err := queries.TrimQuarantined(m.db, quarantineMaxRows); err != nil {
+		log.Printf("poller retention: ingest quarantine: %v", err)
+	} else if n > 0 {
+		log.Printf("poller retention: deleted %d quarantined records above the newest %d", n, quarantineMaxRows)
 	}
 
 	flow.Sweep(m.db, now)

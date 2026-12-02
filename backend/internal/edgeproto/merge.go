@@ -105,6 +105,13 @@ var DeviceMinuteMerges = map[string]Merge{
 // coverage is averaged over it.
 const MinuteSeconds = 60
 
+// MaxCoveredSeconds is the most covered seconds a minute may add up to
+// (design 5.4): a part that would push its minute above it was counted on a
+// clock that stepped, or was sent twice, and is kept out whole — quarantined,
+// its counts with it — instead of doubling the minute. The 2 s over a minute
+// are for parts rounded to whole seconds and for steps too small to notice.
+const MaxCoveredSeconds = MinuteSeconds + 2
+
 // Why a device-minute has no counter coverage (DeviceMinute.GapReason,
 // device_minutes.gap_reason). The first that applies wins, in GapReasons'
 // order.

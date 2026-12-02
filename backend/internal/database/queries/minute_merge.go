@@ -1,6 +1,8 @@
 package queries
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -21,6 +23,33 @@ import (
 // Each is one INSERT … ON CONFLICT DO UPDATE per row: a write, so it can come
 // first in a DEFERRED transaction, and every expression of the update reads
 // the row as stored before it.
+//
+// A minute holds 60 seconds. A part that would push its minute's covered
+// seconds above edgeproto.MaxCoveredSeconds is refused with a *CoverageError
+// — and with it the whole call, which is all or none: the caller isolates
+// the part (ingest's apply units quarantine it) and stores the others.
+
+// CoverageError is a part of a minute that cannot be merged: with it the
+// minute would be covered for more seconds than a minute has (a stepped
+// clock, a part sent twice, a part for a minute ingest semantics v1 already
+// wrote whole).
+type CoverageError struct {
+	Table     string // port_stats_1m or device_minutes
+	Column    string // the seconds that overflow
+	DeviceID  string
+	Interface string // "" for a device-minute
+	Minute    time.Time
+	Seconds   int64 // what the column would add up to
+}
+
+func (e *CoverageError) Error() string {
+	what := e.DeviceID
+	if e.Interface != "" {
+		what += " " + e.Interface
+	}
+	return fmt.Sprintf("%s of %s at %s would be %d s with this part, and a minute holds %d (%s)",
+		e.Column, what, e.Minute.UTC().Format("2006-01-02 15:04"), e.Seconds, edgeproto.MinuteSeconds, e.Table)
+}
 
 // portMinuteMergeSQL builds the statement of MergePortMinutes.
 func portMinuteMergeSQL() string {
@@ -69,7 +98,8 @@ func portMinuteMergeSQL() string {
 		 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
 		 WHERE EXISTS (SELECT 1 FROM devices WHERE id = ?)
 		 ON CONFLICT(device_id, interface_name, bucket) DO UPDATE SET
-		    ` + strings.Join(set, ",\n\t\t    ")
+		    ` + strings.Join(set, ",\n\t\t    ") + `
+		 RETURNING covered_s`
 }
 
 // MergePortMinutes stores rows as parts of their minutes (ingest semantics
@@ -83,8 +113,10 @@ func portMinuteMergeSQL() string {
 // order they arrive, and — unlike InsertPortStats1m — a part stored twice
 // counts twice: whoever sends it must not send it again once it is stored.
 //
-// Buckets are truncated to the minute; the rows of a device that no longer
-// exists are skipped.
+// A part that would make its minute covered for more than
+// edgeproto.MaxCoveredSeconds fails the call with a *CoverageError. Buckets
+// are truncated to the minute; the rows of a device that no longer exists
+// are skipped.
 func MergePortMinutes(db DBTX, rows []edgeproto.PortMinute) error {
 	if len(rows) == 0 {
 		return nil
@@ -96,15 +128,25 @@ func MergePortMinutes(db DBTX, rows []edgeproto.PortMinute) error {
 		}
 		defer stmt.Close()
 		for _, r := range rows {
-			if _, err := stmt.Exec(
-				r.DeviceID, r.Interface, sqlTime(r.Minute.UTC().Truncate(time.Minute)),
+			minute := r.Minute.UTC().Truncate(time.Minute)
+			var covered sql.NullInt64
+			err := stmt.QueryRow(
+				r.DeviceID, r.Interface, sqlTime(minute),
 				r.RxBpsAvg, r.TxBpsAvg, r.RxBpsMax, r.TxBpsMax, r.RxBytes, r.TxBytes,
 				r.RxPpsAvg, r.TxPpsAvg, r.Samples,
 				r.RxDrop, r.TxDrop, r.RxError, r.TxError, r.TxQueueDrop, r.LinkDowns, r.CoveredSeconds,
 				r.RxPackets, r.TxPackets,
 				r.DeviceID,
-			); err != nil {
+			).Scan(&covered)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue // the device is gone
+			}
+			if err != nil {
 				return err
+			}
+			if covered.Int64 > edgeproto.MaxCoveredSeconds {
+				return &CoverageError{Table: "port_stats_1m", Column: "covered_s", DeviceID: r.DeviceID,
+					Interface: r.Interface, Minute: minute, Seconds: covered.Int64}
 			}
 		}
 		return nil
@@ -177,7 +219,8 @@ func deviceMinuteMergeSQL() string {
 		 SELECT ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
 		 WHERE EXISTS (SELECT 1 FROM devices WHERE id = ?)
 		 ON CONFLICT(device_id, bucket) DO UPDATE SET
-		    ` + strings.Join(set, ",\n\t\t    ")
+		    ` + strings.Join(set, ",\n\t\t    ") + `
+		 RETURNING polled_s, reachable_s`
 }
 
 // MergeDeviceMinutes stores rows as parts of their device-minutes (ingest
@@ -192,9 +235,11 @@ func deviceMinuteMergeSQL() string {
 // of the parts does not matter, and a part stored twice counts twice.
 //
 // An uptime whose part does not say when it was read (UptimeAt zero) was
-// read at observedAt; with that zero too it is older than any that says.
-// Buckets are truncated to the minute; the rows of a device that no longer
-// exists are skipped.
+// read at observedAt; with that zero too it is older than any that says. A
+// part that would make its minute polled or reachable for more than
+// edgeproto.MaxCoveredSeconds fails the call with a *CoverageError. Buckets
+// are truncated to the minute; the rows of a device that no longer exists
+// are skipped.
 func MergeDeviceMinutes(db DBTX, rows []edgeproto.DeviceMinute, observedAt time.Time) error {
 	if len(rows) == 0 {
 		return nil
@@ -217,15 +262,30 @@ func MergeDeviceMinutes(db DBTX, rows []edgeproto.DeviceMinute, observedAt time.
 					uptimeAt = at.Unix()
 				}
 			}
-			if _, err := stmt.Exec(
-				r.DeviceID, r.Minute.UTC().Truncate(time.Minute).Unix(), r.PolledSeconds, r.Tier0OK, r.ReachableSeconds,
+			minute := r.Minute.UTC().Truncate(time.Minute)
+			var polled, reachable int64
+			err := stmt.QueryRow(
+				r.DeviceID, minute.Unix(), r.PolledSeconds, r.Tier0OK, r.ReachableSeconds,
 				boolInt(r.Paused), r.ProtectLevel, r.GapReason,
 				nullIf(sampled, r.CPUSum), r.CPUSamples, nullIf(sampled, r.CPUMax), r.CPUPost, r.FreeMemoryMin,
 				r.UptimeSeconds, uptimeAt, boolInt(r.Rebooted),
 				r.NMSCmds, r.NMSWallMs, r.NMSRows, r.NMSTimeouts, r.NMSReconnects,
 				r.DeviceID,
-			); err != nil {
+			).Scan(&polled, &reachable)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue // the device is gone
+			}
+			if err != nil {
 				return err
+			}
+			for _, c := range []struct {
+				column  string
+				seconds int64
+			}{{"polled_s", polled}, {"reachable_s", reachable}} {
+				if c.seconds > edgeproto.MaxCoveredSeconds {
+					return &CoverageError{Table: "device_minutes", Column: c.column, DeviceID: r.DeviceID,
+						Minute: minute, Seconds: c.seconds}
+				}
 			}
 		}
 		return nil

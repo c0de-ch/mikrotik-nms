@@ -90,7 +90,10 @@ func deleteDeviceTenures(db DBTX, deviceID string) error {
 	return err
 }
 
-// Quarantined is a record ingest fenced (MIKROTIK_NMS_TENURE=enforce).
+// Quarantined is a record ingest kept out: fenced by ownership
+// (MIKROTIK_NMS_TENURE=enforce), or one an apply unit could not store
+// (ingest semantics v2: a data error, a minute's coverage overflow, an
+// unknown kind — Reason says which).
 type Quarantined struct {
 	At       time.Time
 	Kind     string
@@ -101,7 +104,7 @@ type Quarantined struct {
 	Body     string // the record's body as JSON
 }
 
-// InsertQuarantined keeps a fenced record.
+// InsertQuarantined keeps a record that was kept out.
 func InsertQuarantined(db DBTX, q Quarantined) error {
 	_, err := db.Exec(`INSERT INTO ingest_quarantine (at, kind, subject, device_id, owner_gen, reason, body)
 		VALUES (?, ?, ?, NULLIF(?, ''), ?, ?, ?)`, q.At.Unix(), q.Kind, q.Subject, q.DeviceID, q.OwnerGen, q.Reason, q.Body)
@@ -129,9 +132,21 @@ func ListQuarantined(db *sql.DB, limit int) ([]Quarantined, error) {
 	return out, rows.Err()
 }
 
-// DeleteOldQuarantined removes the fenced records older than before.
+// DeleteOldQuarantined removes the quarantined records older than before.
 func DeleteOldQuarantined(db *sql.DB, before time.Time) (int64, error) {
 	res, err := db.Exec(`DELETE FROM ingest_quarantine WHERE at < ?`, before.Unix())
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// TrimQuarantined keeps the newest keep quarantined records and removes the
+// older ones: a record that is refused on every pass must not fill the disk
+// before its week is over.
+func TrimQuarantined(db *sql.DB, keep int) (int64, error) {
+	res, err := db.Exec(`DELETE FROM ingest_quarantine
+		 WHERE id <= (SELECT id FROM ingest_quarantine ORDER BY id DESC LIMIT 1 OFFSET ?)`, keep)
 	if err != nil {
 		return 0, err
 	}

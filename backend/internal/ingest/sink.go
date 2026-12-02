@@ -46,7 +46,11 @@ var _ edgeproto.Sink = (*Sink)(nil)
 
 // Emit applies obs in order. With a nil tx they go into one transaction of
 // their own, committed when every one applied and rolled back at the first
-// that did not — nothing of obs is then written. Once that transaction has
+// that did not — nothing of obs is then written. Under ingest semantics v2
+// "did not" excludes a data error (unit.go): a record the database cannot
+// take is quarantined alone, in that transaction, the others are stored and
+// Emit returns nil — a stream never stops on one bad record. Under v1 any
+// failed apply fails the Emit. Once that transaction has
 // committed, and only then, the notices of its applies are published, in the
 // order of obs; after a rollback none is. With the caller's tx they are
 // applied in it and the caller commits or rolls back: nothing here learns
@@ -99,13 +103,23 @@ func applyAll(tx queries.DBTX, obs []edgeproto.Observation, fence *Tenures, sem 
 		if fenced {
 			continue
 		}
-		n, err := sem.Apply(tx, o)
+		n, err := sem.applyRecord(tx, o)
 		if err != nil {
 			return nil, err
 		}
 		notices = append(notices, n...)
 	}
 	return notices, nil
+}
+
+// applyRecord applies one observation of an Emit as sem says: under V1
+// straight into tx, where its failure is the Emit's; under V2 as an apply
+// unit (unit.go), which quarantines a record with a data error and goes on.
+func (sem Semantics) applyRecord(tx queries.DBTX, o edgeproto.Observation) ([]Notice, error) {
+	if sem == V2 {
+		return applyUnit(tx, o)
+	}
+	return sem.Apply(tx, o)
 }
 
 // applyInCallersTx applies obs in the caller's tx. The sink does not learn
@@ -121,7 +135,7 @@ func applyInCallersTx(tx queries.DBTX, obs []edgeproto.Observation, fence *Tenur
 		if fenced {
 			continue
 		}
-		notices, err := sem.Apply(tx, o)
+		notices, err := sem.applyRecord(tx, o)
 		if err != nil {
 			return err
 		}
