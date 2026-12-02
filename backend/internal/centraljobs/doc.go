@@ -1,5 +1,6 @@
 // Package centraljobs runs the background work that needs no device and no
-// UDP socket — the hourly rollups, retention, the topology pass — under one
+// UDP socket — the hourly rollups of the port, device and flow minutes,
+// retention, the topology pass, the flow observation points — under one
 // scheduler, on every instance. MIKROTIK_NMS_POLLERS and
 // MIKROTIK_NMS_FLOW_LISTEN do not switch it off: an instance whose devices
 // are polled elsewhere keeps rolling up, expiring and building the map.

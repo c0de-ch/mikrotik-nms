@@ -4,7 +4,7 @@ ctx, cancel := context.WithCancel(context.Background())
 m.cancel = cancel
 go m.jobs.Run(ctx)
 if !m.cfg.PollersEnabled() {
-log.Println("poller: device polling is off (MIKROTIK_NMS_POLLERS=off) — only the central jobs run: rollups, retention, the topology pass")
+log.Println("poller: device polling is off (MIKROTIK_NMS_POLLERS=off) — only the central jobs run: rollups, retention, the topology pass, the flow points")
 return
 }
 routeros.SetObserver(m.load)

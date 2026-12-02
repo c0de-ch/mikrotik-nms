@@ -102,6 +102,10 @@ type Manager struct {
 	jobs      *centraljobs.Scheduler
 	rollup    *centraljobs.PortRollup
 	lastGraph [2]int
+	// flowRollup is the hourly rollup into flow_1h, a central job too: this
+	// instance's flow collector drives it where it listens, the clock
+	// elsewhere.
+	flowRollup *centraljobs.FlowRollup
 	// healthPrune is the network-health prune job, registered only with
 	// polling on (wireCentralJobs).
 	healthPrune *healthPrune
@@ -317,7 +321,7 @@ func (m *Manager) Start() {
 	go m.jobs.Run(ctx)
 
 	if !m.cfg.PollersEnabled() {
-		log.Println("poller: device polling is off (MIKROTIK_NMS_POLLERS=off) — only the central jobs run: rollups, retention, the topology pass")
+		log.Println("poller: device polling is off (MIKROTIK_NMS_POLLERS=off) — only the central jobs run: rollups, retention, the topology pass, the flow points")
 		return
 	}
 

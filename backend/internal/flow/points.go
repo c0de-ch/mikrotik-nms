@@ -248,15 +248,18 @@ func staleUplinkDevices(fresh, all []queries.DeviceUplink) map[string]bool {
 	return out
 }
 
-// reconcileNativePoints recomputes every auto native point (names appear
+// ReconcileNativePoints recomputes every auto native point (names appear
 // after an ifsync, uplinks and roles change) and rewrites the changed ones.
+// It reads and writes the database only: the central job flow-points runs it
+// every PointsInterval on every instance, and a collector after each
+// interface sync.
 // The facing of a device exporter's point is only changed on fresh uplink
 // evidence and only down → up: stale uplink rows (device not polled) and a
 // vanished default route (WAN link down: the route is inactive) must not
 // swap a WAN point's download and upload for its whole history. up → down
 // is an admin edit (or the ifIndex now names another interface). Uplink
 // rows are judged by age at now (UseUplinkAge).
-func reconcileNativePoints(db *sql.DB, age queries.UplinkAge, now time.Time) {
+func ReconcileNativePoints(db *sql.DB, age queries.UplinkAge, now time.Time) {
 	ctx, err := loadPointContext(db, age, now)
 	if err != nil {
 		log.Printf("flow collector: reconcile points: %v", err)

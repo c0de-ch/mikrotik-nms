@@ -97,8 +97,18 @@ type Collector struct {
 	rcvBuf       int
 
 	flushedThrough atomic.Int64 // unix seconds, 0 = never
-	rolledThrough  atomic.Int64 // unix seconds, 0 = never
 	reload         chan struct{}
+
+	// rollup is the hourly rollup into flow_1h (UseRollup): a central job,
+	// which this collector's writer drives.
+	rollup struct {
+		begun   func(now time.Time)
+		flushed func(now time.Time)
+		rolled  func() time.Time
+	}
+	// reconcilePoints recomputes the native points after an interface sync
+	// (UsePointsJob); nil: the collector does it itself.
+	reconcilePoints func(now time.Time)
 
 	started atomic.Bool   // Run began (enabled)
 	done    chan struct{} // closed when Run has finished its shutdown
@@ -370,13 +380,37 @@ func (c *Collector) FlushedThrough() time.Time {
 	return unixTimeOrZero(c.flushedThrough.Load())
 }
 
-// RolledThrough is the exclusive end of the newest hour rolled into flow_1h;
-// zero before the first rollup (nil-safe).
+// RolledThrough is the exclusive end of the newest hour rolled into flow_1h
+// — the rollup job's (UseRollup), which runs whether or not this collector
+// listens; zero before the first rollup, and without a rollup (nil-safe).
 func (c *Collector) RolledThrough() time.Time {
-	if c == nil {
+	if c == nil || c.rollup.rolled == nil {
 		return time.Time{}
 	}
-	return unixTimeOrZero(c.rolledThrough.Load())
+	return c.rollup.rolled()
+}
+
+// UseRollup hands the collector the hourly rollup of flow_1m into flow_1h,
+// which is a central job (centraljobs.FlowRollup) and no longer the
+// writer's own: begun runs its startup catch-up (the writer calls it before
+// its first flush), flushed tells it that the minutes are final through the
+// hour that ended at now (the writer calls it right after the flush that
+// completed the hour), rolled is how far it got. Call before Run. Without
+// it nothing is rolled up.
+func (c *Collector) UseRollup(begun, flushed func(now time.Time), rolled func() time.Time) {
+	if c != nil {
+		c.rollup.begun, c.rollup.flushed, c.rollup.rolled = begun, flushed, rolled
+	}
+}
+
+// UsePointsJob makes the collector ask reconcile for the native points'
+// names and facing after an interface sync instead of recomputing them
+// itself: the central job that also keeps them current on its own clock, so
+// the two never run at once. Call before Run.
+func (c *Collector) UsePointsJob(reconcile func(now time.Time)) {
+	if c != nil {
+		c.reconcilePoints = reconcile
+	}
 }
 
 // Reload asks the collector to re-read exporters, points and settings now
