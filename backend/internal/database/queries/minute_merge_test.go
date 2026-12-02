@@ -2,6 +2,8 @@ package queries
 
 import (
 	"database/sql"
+	"errors"
+	"fmt"
 	"math/rand"
 	"reflect"
 	"testing"
@@ -93,7 +95,7 @@ func TestMergePortMinutesIsTheDeclaredMerge(t *testing.T) {
 	seedPortStatsDevice(t, db, "1")
 	rng := rand.New(rand.NewSource(11))
 	for round := 0; round < 60; round++ {
-		parts := edgeprototest.PortMinuteParts(rng, "1", "ether1", 1+rng.Intn(5))
+		parts := edgeprototest.PortMinuteParts(rng, "1", "ether1", 1+rng.Intn(edgeprototest.MaxParts))
 		want := edgeprototest.MergedPort(parts)
 		for order := 0; order < 3; order++ {
 			clearMinutes(t, db)
@@ -126,7 +128,7 @@ func TestMergeDeviceMinutesIsTheDeclaredMerge(t *testing.T) {
 	seedPortStatsDevice(t, db, "1")
 	rng := rand.New(rand.NewSource(13))
 	for round := 0; round < 80; round++ {
-		parts := edgeprototest.DeviceMinuteParts(rng, "1", 1+rng.Intn(5))
+		parts := edgeprototest.DeviceMinuteParts(rng, "1", 1+rng.Intn(edgeprototest.MaxParts))
 		want := edgeprototest.MergedDevice(parts)
 		for order := 0; order < 3; order++ {
 			clearMinutes(t, db)
@@ -226,7 +228,7 @@ func TestMergePortMinutesIntoARowWrittenUnderV1(t *testing.T) {
 			RxPackets: 1500, TxPackets: 30, CoveredSeconds: 30, RxBpsAvg: 400_000, TxBpsAvg: 160, RxPpsAvg: 50, TxPpsAvg: 1,
 			RxBpsMax: 500_000, TxBpsMax: 200, Samples: 2}
 	}
-	if err := MergePortMinutes(db, []edgeproto.PortMinute{part("ether1"), part("ether2")}); err != nil {
+	if err := MergePortMinutes(db, []edgeproto.PortMinute{part("ether1")}); err != nil {
 		t.Fatal(err)
 	}
 	// ether1: 100 pps over its 30 s = 3000 packets, plus the part's 1500, over 60 s.
@@ -236,21 +238,46 @@ func TestMergePortMinutesIntoARowWrittenUnderV1(t *testing.T) {
 	if got := storedPortMinute(t, db, "1", "ether1", m); !reflect.DeepEqual(got, want) {
 		t.Errorf("merged into a v1 row:\n %+v, want\n %+v", got, want)
 	}
-	// ether2: no covered seconds = the whole minute, so 90 s with the part's
-	// 30 — more than a minute, which the readers cap.
-	want = edgeproto.PortMinute{DeviceID: "1", Interface: "ether2", Minute: m, RxBytes: 7_500_000, TxBytes: 600,
-		RxPackets: 7500, TxPackets: 30, CoveredSeconds: 90, RxBpsAvg: 666_667, TxBpsAvg: 53, RxPpsAvg: 83, TxPpsAvg: 0,
-		RxBpsMax: 900_000, TxBpsMax: 200, Samples: 6}
-	if got := storedPortMinute(t, db, "1", "ether2", m); !reflect.DeepEqual(got, want) {
-		t.Errorf("merged into a row without covered seconds:\n %+v, want\n %+v", got, want)
+	// ether2: no covered seconds = the whole minute it was written for, so
+	// nothing more fits into it — the part is refused, and the row stays.
+	var over *CoverageError
+	err := MergePortMinutes(db, []edgeproto.PortMinute{part("ether2")})
+	if !errors.As(err, &over) || over.Seconds != 90 || over.Interface != "ether2" || over.Column != "covered_s" {
+		t.Fatalf("a part merged into a whole v1 minute: %v, want a CoverageError of 90 s on ether2", err)
 	}
 	series, err := GetPortStatsSeries(db, PortStats1m, "1", "ether2", m, m.Add(time.Minute))
+	if err != nil || len(series) != 1 || series[0].RxBytes != 6_000_000 || series[0].CoveredS.Valid {
+		t.Errorf("after the refused part ether2 reads %+v (err %v), want the v1 row as it was", series, err)
+	}
+
+	// Two more seconds than a minute are let through (parts are rounded to
+	// whole seconds); every reader counts 60 at most.
+	two := edgeproto.PortMinute{DeviceID: "1", Interface: "ether1", Minute: m, CoveredSeconds: 2}
+	if err := MergePortMinutes(db, []edgeproto.PortMinute{two}); err != nil {
+		t.Fatalf("62 s of coverage: %v, want it accepted", err)
+	}
+	if got := storedPortMinute(t, db, "1", "ether1", m); got.CoveredSeconds != 62 {
+		t.Fatalf("stored covered_s = %d, want the sum 62", got.CoveredSeconds)
+	}
+	series, err = GetPortStatsSeries(db, PortStats1m, "1", "ether1", m, m.Add(time.Minute))
 	if err != nil || len(series) != 1 || series[0].CoveredS != n64(60) {
 		t.Errorf("the series reads covered_s %+v (err %v), want it capped at the minute's 60", series, err)
 	}
 	egress, err := ListPortEgressMinutes(db, m, m.Add(time.Minute))
-	if err != nil || len(egress) != 2 || egress[0].CoveredS != n64(60) || egress[1].CoveredS != n64(60) {
-		t.Errorf("the egress rule's minutes read covered_s %+v (err %v), want 60 and the 90 capped at 60", egress, err)
+	if err != nil || len(egress) != 2 || egress[0].CoveredS != n64(60) {
+		t.Errorf("the egress rule's minutes read covered_s %+v (err %v), want ether1's 62 capped at 60", egress, err)
+	}
+	// One more second does not fit, and a refused call stores nothing of it.
+	one := edgeproto.PortMinute{DeviceID: "1", Interface: "ether1", Minute: m, RxBytes: 77, CoveredSeconds: 1}
+	fresh := edgeproto.PortMinute{DeviceID: "1", Interface: "ether9", Minute: m, RxBytes: 5, CoveredSeconds: 60}
+	if err := MergePortMinutes(db, []edgeproto.PortMinute{fresh, one}); !errors.As(err, &over) || over.Seconds != 63 {
+		t.Fatalf("63 s of coverage: %v, want a CoverageError", err)
+	}
+	if got := storedPortMinute(t, db, "1", "ether1", m); got.CoveredSeconds != 62 || got.RxBytes != 4_500_000 {
+		t.Errorf("after a refused part ether1 holds %d s and %d bytes, want it unchanged", got.CoveredSeconds, got.RxBytes)
+	}
+	if n := countRows(t, db, "port_stats_1m"); n != 2 {
+		t.Errorf("%d rows after a refused call, want 2: the row before the refused one was stored", n)
 	}
 }
 
@@ -292,15 +319,29 @@ func TestMergeDeviceMinutesTwoHalvesOfAMinute(t *testing.T) {
 		t.Errorf("%d rows, want 2 (the row of a device that is gone is skipped)", n)
 	}
 
-	// Two parts that overlap — a stepped clock, a part sent twice — add up
-	// past the minute; every reader counts 60 s at most.
+	// Two seconds more than a minute are let through (parts are rounded to
+	// whole seconds); every reader counts 60 s at most.
 	if err := MergeDeviceMinutes(db, []edgeproto.DeviceMinute{
-		{DeviceID: "1", Minute: m, PolledSeconds: 55, ReachableSeconds: 55},
+		{DeviceID: "1", Minute: m, PolledSeconds: 42, ReachableSeconds: 10},
 	}, observed); err != nil {
 		t.Fatal(err)
 	}
-	if got := storedDeviceMinute(t, db, "1", m); got.PolledSeconds != 75 || got.ReachableSeconds != 107 {
-		t.Fatalf("stored polled_s %d and reachable_s %d, want the sums 75 and 107", got.PolledSeconds, got.ReachableSeconds)
+	if got := storedDeviceMinute(t, db, "1", m); got.PolledSeconds != 62 || got.ReachableSeconds != 62 {
+		t.Fatalf("stored polled_s %d and reachable_s %d, want the sums 62 and 62", got.PolledSeconds, got.ReachableSeconds)
+	}
+	// A part that overlaps further — a stepped clock, a part sent twice — is
+	// refused whole, whichever of the two overflows.
+	for _, part := range []edgeproto.DeviceMinute{
+		{DeviceID: "1", Minute: m, PolledSeconds: 1, NMSCmds: 50},
+		{DeviceID: "1", Minute: m, ReachableSeconds: 1, NMSCmds: 50},
+	} {
+		var over *CoverageError
+		if err := MergeDeviceMinutes(db, []edgeproto.DeviceMinute{part}, observed); !errors.As(err, &over) || over.Seconds != 63 {
+			t.Fatalf("a part making the minute 63 s: %v, want a CoverageError", err)
+		}
+	}
+	if got := storedDeviceMinute(t, db, "1", m); got.PolledSeconds != 62 || got.NMSCmds != 13 {
+		t.Fatalf("after the refused parts: polled_s %d, nms_cmds %d — want the row unchanged", got.PolledSeconds, got.NMSCmds)
 	}
 	listed, err := ListDeviceMinutes(db, "1", m, m.Add(time.Minute))
 	if err != nil || len(listed) != 1 || listed[0].PolledS != 60 || listed[0].ReachableS != 60 {
@@ -428,5 +469,25 @@ func TestMinuteMergesRunInTheCallersTransaction(t *testing.T) {
 	}
 	if p, d := countRows(t, db, "port_stats_1m"), countRows(t, db, "device_minutes"); p != 0 || d != 0 {
 		t.Fatalf("a rolled-back caller's transaction left %d port and %d device minutes", p, d)
+	}
+}
+
+// The quarantine keeps its newest records when it is trimmed.
+func TestTrimQuarantined(t *testing.T) {
+	db := testDB(t)
+	for i := 0; i < 7; i++ {
+		if err := InsertQuarantined(db, Quarantined{At: minute(10, i), Kind: "probe.ping", Subject: fmt.Sprint(i), Reason: "data_error: x"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := TrimQuarantined(db, 10); err != nil || n != 0 {
+		t.Fatalf("trimming 7 records to 10 removed %d (err %v), want none", n, err)
+	}
+	if n, err := TrimQuarantined(db, 3); err != nil || n != 4 {
+		t.Fatalf("trimming 7 records to 3 removed %d (err %v), want 4", n, err)
+	}
+	left, err := ListQuarantined(db, 10)
+	if err != nil || len(left) != 3 || left[0].Subject != "6" || left[2].Subject != "4" {
+		t.Errorf("after the trim: %+v (err %v), want the newest three", left, err)
 	}
 }

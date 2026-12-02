@@ -116,6 +116,14 @@ type Sink interface {
 	//     previous reading, a cursor) advances only once Emit returned nil,
 	//     or is written in the same tx — after an error it stays as it was,
 	//     so the next pass reports the same thing again.
+	//
+	// A sink may set a record aside that its store cannot take — one that
+	// breaks a constraint, or would fill a minute past its 60 seconds — and
+	// store the rest (the monolith's does under ingest semantics v2: it
+	// quarantines the record in the same transaction). That is no error:
+	// the record is accounted for, reporting it again would meet the same
+	// refusal, and Emit returns nil. An error means nothing of obs was
+	// written and trying again makes sense.
 	// ctx bounds the wait to begin, not the writes once begun.
 	Emit(ctx context.Context, tx StateTx, obs ...Observation) error
 	// Live hands over an observation that matters only now (a port snapshot,

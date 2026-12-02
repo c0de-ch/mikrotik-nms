@@ -164,11 +164,17 @@ func (t *Tenures) screen(tx queries.DBTX, o edgeproto.Observation) (edgeproto.Ob
 
 // quarantine keeps a fenced record (or row) in tx and logs it.
 func quarantine(tx queries.DBTX, kind edgeproto.Kind, subject, deviceID string, gen int64, reason string, body any) error {
+	log.Printf("ingest: fenced a %s record of %s (generation %d): %s", kind, nonemptyDevice(deviceID, subject), gen, reason)
+	return keepQuarantined(tx, kind, subject, deviceID, gen, reason, body)
+}
+
+// keepQuarantined writes a record (or row) that was kept out to
+// ingest_quarantine in tx, its body as JSON.
+func keepQuarantined(tx queries.DBTX, kind edgeproto.Kind, subject, deviceID string, gen int64, reason string, body any) error {
 	raw, err := json.Marshal(body)
 	if err != nil {
 		raw = []byte(fmt.Sprintf("%q", fmt.Sprint(body)))
 	}
-	log.Printf("ingest: fenced a %s record of %s (generation %d): %s", kind, nonemptyDevice(deviceID, subject), gen, reason)
 	if err := queries.InsertQuarantined(tx, queries.Quarantined{At: time.Now(), Kind: string(kind), Subject: subject,
 		DeviceID: deviceID, OwnerGen: gen, Reason: reason, Body: string(raw)}); err != nil {
 		return fmt.Errorf("ingest: quarantine a %s record: %w", kind, err)

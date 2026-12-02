@@ -23,6 +23,11 @@ func counter(rng *rand.Rand) *int64 {
 	return &v
 }
 
+// MaxParts is the most parts of one minute to ask for: each covers 12 s at
+// most, so five of them stay within the minute (a minute covered for more
+// than edgeproto.MaxCoveredSeconds is refused at ingest).
+const MaxParts = 5
+
 // PortMinuteParts returns n random parts of one port-minute of device and
 // iface: each with its own counts, covered seconds and averages (a part's
 // averages are its sender's — over the seconds its byte counters were
@@ -30,7 +35,7 @@ func counter(rng *rand.Rand) *int64 {
 func PortMinuteParts(rng *rand.Rand, device, iface string, n int) []edgeproto.PortMinute {
 	parts := make([]edgeproto.PortMinute, n)
 	for i := range parts {
-		covered := rng.Int63n(25) // 0: a sliver rounded away
+		covered := rng.Int63n(13) // 0: a sliver rounded away
 		p := edgeproto.PortMinute{
 			DeviceID: device, Interface: iface, Minute: Minute,
 			RxBytes: rng.Int63n(2_000_000_000), TxBytes: rng.Int63n(5_000),
@@ -62,7 +67,7 @@ func DeviceMinuteParts(rng *rand.Rand, device string, n int) []edgeproto.DeviceM
 	for i := range parts {
 		p := edgeproto.DeviceMinute{
 			DeviceID: device, Minute: Minute,
-			ReachableSeconds: rng.Int63n(25),
+			ReachableSeconds: rng.Int63n(13),
 			Paused:           rng.Intn(6) == 0,
 			ProtectLevel:     int64(rng.Intn(3)),
 			Rebooted:         rng.Intn(8) == 0,
@@ -70,7 +75,7 @@ func DeviceMinuteParts(rng *rand.Rand, device string, n int) []edgeproto.DeviceM
 			NMSTimeouts: rng.Int63n(2), NMSReconnects: rng.Int63n(2),
 		}
 		if rng.Intn(3) > 0 {
-			p.PolledSeconds, p.Tier0OK = 1+rng.Int63n(24), 1+rng.Int63n(3)
+			p.PolledSeconds, p.Tier0OK = 1+rng.Int63n(12), 1+rng.Int63n(3)
 		} else {
 			p.GapReason = gapReasons[rng.Intn(len(gapReasons))]
 		}
