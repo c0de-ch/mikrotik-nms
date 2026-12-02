@@ -13,6 +13,7 @@ import (
 	"github.com/mikrotik-nms/backend/internal/config"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/devclass"
+	"github.com/mikrotik-nms/backend/internal/devsched"
 	"github.com/mikrotik-nms/backend/internal/flow"
 	"github.com/mikrotik-nms/backend/internal/resolver"
 	"github.com/mikrotik-nms/backend/internal/routeros"
@@ -47,6 +48,9 @@ type Manager struct {
 	// collect half (monolithSeams: the database, the pool, ingest and the
 	// hub its Sink publishes on).
 	seams Seams
+	// sched is the per-device scheduler (nil unless MIKROTIK_NMS_DEVSCHED=on)
+	// every loop's reads go through, each at its priority (seamsAt).
+	sched *devsched.Scheduler
 	// caps is the one capability probe per device the pollers share, and
 	// clients the on-demand client refresh; both are built in NewManager
 	// because main hands the refresh to the API right after it.
@@ -149,22 +153,29 @@ func NewManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cfg *config.Config
 	// The seams of the loops split into collect and apply halves: their
 	// cadence and pause are this schedule's, judged on the loops' clock.
 	m.seams = monolithSeams(db, pool, hub, m.cadence, m.clock)
+	// With MIKROTIK_NMS_DEVSCHED=on every scheduled read goes through the
+	// per-device scheduler, each loop at its priority (seamsAt), within the
+	// budget of the device's class.
+	if cfg.DevschedEnabled() {
+		classes := &budgetClasses{config: m.seams.Config, now: time.Now}
+		m.sched = devsched.New(classes.Of, nil)
+	}
 	// The one interface read, built on the seams: its devices, cadence and
 	// pause from Config, its rows to the Sink, its port snapshot handed to
 	// the Sink live (published on traffic.ports). A panic in a device's
 	// reads closes its pooled session.
-	m.portStats = NewPortStatsCollector(m.seams, closePooledSession(pool), m.clock)
+	m.portStats = NewPortStatsCollector(m.seamsAt(devsched.Counters), closePooledSession(pool), m.clock)
 	// The topology loop's reads: the interface types and running tunnels come
 	// from the port-stats snapshot below, the loop's clock is the manager's.
-	m.topoReads = NewTopologyPoller(m.seams, m.portStats, m.clock)
+	m.topoReads = NewTopologyPoller(m.seamsAt(devsched.L2State), m.portStats, m.clock)
 	// The info pass opens each device's pooled session; a failed resource
 	// read or a panic in a pass closes it.
-	m.info = NewInfoPoller(m.seams, closePooledSession(pool), m.clock)
+	m.info = NewInfoPoller(m.seamsAt(devsched.Inventory), closePooledSession(pool), m.clock)
 	// The hosts reads are the port-stats collector's: their commands count as
 	// its own, the stacking menus they print follow its interface snapshot,
 	// and it keeps their VLAN rows for the flow ifIndex sync. A panic in a
 	// read closes the device's pooled session.
-	m.hostReads = NewHostsPoller(hostsSeams(m.seams, m.portStats), m.portStats, m.portStats, closePooledSession(pool), m.clock)
+	m.hostReads = NewHostsPoller(hostsSeams(m.seamsAt(devsched.L2State), m.portStats), m.portStats, m.portStats, closePooledSession(pool), m.clock)
 	m.clients = NewClientRefresher(db, pool, resolver.New(db), m.caps, m.cadence)
 	m.firmware = NewFirmwareChecker(db, hub)
 	// The port-stats collector's Tier 0 read is the one interface print:
@@ -188,7 +199,7 @@ func NewManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cfg *config.Config
 	// The CPU samples, built on the seams: they go into the recorder above,
 	// the post-poll one follows the collector's counter reads, and a panic in
 	// a sample closes the device's pooled session.
-	m.cpu = NewCPUSampler(m.seams, m.load, m.portStats, closePooledSession(pool), m.clock)
+	m.cpu = NewCPUSampler(m.seamsAt(devsched.Heartbeat), m.load, m.portStats, closePooledSession(pool), m.clock)
 	// The liveness check: its results go into the recorder too, a device
 	// that answers again ends the pool's backoff, and one never read is
 	// enriched by the info pass at once.
@@ -198,7 +209,7 @@ func NewManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cfg *config.Config
 	// the device's CPU samples, interface snapshot and capabilities from the
 	// collectors above, and tell the NMS's own sessions by the address this
 	// host reaches each device from.
-	m.audit = NewAuditor(m.seams, m.load.CPUOf, m.portStats.DeviceIfaces, m.portStats.DeviceRates, m.caps,
+	m.audit = NewAuditor(m.seamsAt(devsched.Inventory), m.load.CPUOf, m.portStats.DeviceIfaces, m.portStats.DeviceRates, m.caps,
 		NewLoginWatch(m.seams.Config, routeros.OutboundAddress), m.clock)
 	m.audit.UseCollectorPort(flow.ListenPort(flowCfg.Listen))
 	m.hostProbe = newHostProber()
@@ -296,12 +307,12 @@ func (m *Manager) Start() {
 	caps := m.caps
 
 	// Built on the seams, on the loops' clock.
-	wifiTracker := NewWifiTracker(m.seams, 30*time.Second, m.clock)
+	wifiTracker := NewWifiTracker(m.seamsAt(devsched.L2State), 30*time.Second, m.clock)
 	wifiTracker.UseLogReader(logs)
 	wifiTracker.UseCapabilities(caps)
 	go wifiTracker.Run(ctx)
 
-	clientDisc := NewClientDiscoveryPoller(m.seams, m.externalLeases, resolver.New(m.db), 15*time.Minute)
+	clientDisc := NewClientDiscoveryPoller(m.seamsAt(devsched.L2State), m.externalLeases, resolver.New(m.db), 15*time.Minute)
 	go clientDisc.Run(ctx)
 
 	// Built on the seams. It asks for its floor on every wake-up and per
@@ -309,7 +320,7 @@ func (m *Manager) Start() {
 	// floorTTL). Its login watch tells the NMS's own sessions by the address
 	// this host reaches each device from, and once per floor it has the
 	// central job prune the rows devices stopped reporting.
-	netHealth := NewNetworkHealthPoller(m.seams, m.cfg.NetworkHealthInterval, m.clock)
+	netHealth := NewNetworkHealthPoller(m.seamsAt(devsched.L2State), m.cfg.NetworkHealthInterval, m.clock)
 	netHealth.UseFloor(func() time.Duration { return m.floorOf(devclass.TierBridgePorts, time.Now()) })
 	netHealth.UseLogReader(logs)
 	netHealth.UseInterfaceSnapshots(m.portStats)
@@ -318,7 +329,7 @@ func (m *Manager) Start() {
 	go netHealth.Run(ctx)
 
 	// Built on the seams: the targets come from Config already resolved.
-	connectivity := NewConnectivityPoller(m.seams, defaultConnectivityInterval, closePooledSession(m.pool), m.clock)
+	connectivity := NewConnectivityPoller(m.seamsAt(devsched.L2State), defaultConnectivityInterval, closePooledSession(m.pool), m.clock)
 	// A watched client's signal is what the wifi tracker last read of it.
 	connectivity.UseWifiReadings(wifiTracker)
 	// Plain internet targets and client watches ping from this host.

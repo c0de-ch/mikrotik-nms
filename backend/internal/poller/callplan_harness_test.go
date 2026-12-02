@@ -14,6 +14,7 @@ import (
 	"github.com/mikrotik-nms/backend/internal/config"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/devclass"
+	"github.com/mikrotik-nms/backend/internal/devsched"
 	"github.com/mikrotik-nms/backend/internal/edgeproto"
 	"github.com/mikrotik-nms/backend/internal/hygiene/hygienetest"
 	"github.com/mikrotik-nms/backend/internal/routeros"
@@ -367,7 +368,7 @@ func (h *callPlan) wire() {
 	// The loops Start builds — see Manager.Start.
 	logs := NewLogReader()
 	// Built on the manager's seams, on its clock, now.
-	wifi := NewWifiTracker(m.seams, 30*time.Second, m.clock)
+	wifi := NewWifiTracker(m.seamsAt(devsched.L2State), 30*time.Second, m.clock)
 	wifi.UseLogReader(logs)
 	wifi.UseCapabilities(m.caps)
 	wifi.clock.phase = noJitter
@@ -375,11 +376,11 @@ func (h *callPlan) wire() {
 	// Start hands this one a DNS resolver for the clients' names; names are
 	// not device I/O, and the test must not query a resolver. Its seams are
 	// the manager's: their Config judges the cadence on m's clock, now.
-	clients := NewClientDiscoveryPoller(m.seams, m.externalLeases, nil, 15*time.Minute)
+	clients := NewClientDiscoveryPoller(m.seamsAt(devsched.L2State), m.externalLeases, nil, 15*time.Minute)
 	clients.now, clients.clock.phase = now, noJitter
 
 	// Built on the manager's seams, on its clock, now.
-	health := NewNetworkHealthPoller(m.seams, cfg.NetworkHealthInterval, m.clock)
+	health := NewNetworkHealthPoller(m.seamsAt(devsched.L2State), cfg.NetworkHealthInterval, m.clock)
 	health.UseFloor(func() time.Duration { return m.floorOf(devclass.TierBridgePorts, now()) })
 	health.UseLogReader(logs)
 	health.UseInterfaceSnapshots(m.portStats)
@@ -387,7 +388,7 @@ func (h *callPlan) wire() {
 	health.UsePrune(m.triggerHealthPrune)
 	health.clock.phase = noJitter
 
-	connectivity := NewConnectivityPoller(m.seams, defaultConnectivityInterval, closePooledSession(h.pool), m.clock)
+	connectivity := NewConnectivityPoller(m.seamsAt(devsched.L2State), defaultConnectivityInterval, closePooledSession(h.pool), m.clock)
 	connectivity.UseWifiReadings(wifi)
 	connectivity.UseHostProber(m.hostProbe)
 

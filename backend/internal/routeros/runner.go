@@ -8,6 +8,12 @@ import (
 	ros "github.com/go-routeros/routeros/v3"
 )
 
+// Reply is a command's answer: its !re sentences and its !done. An alias, so
+// that code which handles a Runner's answers without decoding them (the
+// per-device scheduler) need not import the RouterOS library — only this
+// package does.
+type Reply = ros.Reply
+
 // Runner runs one RouterOS API command. It is the seam between the collection
 // helpers and the wire: production code hands them a pooled client through
 // ClientRunner, tests script the replies. Helpers that take a Runner never
