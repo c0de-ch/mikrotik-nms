@@ -12,12 +12,6 @@ import (
 // batch (writer_dropped) — ingest never blocks on the database.
 const writerCap = 8
 
-// Rollup look-back (§8.9).
-const (
-	rollupMaxLookback  = 3 * time.Hour
-	startupRollupHours = 3
-)
-
 // flushBatch is one flushed minute of every exporter.
 type flushBatch struct {
 	minute      time.Time
@@ -146,8 +140,10 @@ func (c *Collector) applyWrite(op writeOp) {
 			}
 		}
 	case !op.startupRollup.IsZero():
-		c.rollup(op.startupRollup, startupRollupHours)
-		c.rollupUnrolled(op.startupRollup)
+		// The rollup's startup catch-up, before the first flush.
+		if c.rollup.begun != nil {
+			c.rollup.begun(op.startupRollup)
+		}
 	}
 }
 
@@ -174,57 +170,9 @@ func (c *Collector) applyFlush(b *flushBatch) {
 	if len(b.exporterIDs) > 0 && c.hub != nil && c.hub.TopicSubscriberCount(TopicFlushed) > 0 {
 		c.hub.Publish(TopicFlushed, FlushedEvent{ExporterIDs: b.exporterIDs, Bucket: b.minute, FlushedThrough: through})
 	}
-	if !b.rollupHour.IsZero() {
-		c.rollup(b.rollupHour, 2)
+	// After the minutes above, which the hourly rollup reads: the hour this
+	// flush completed is rolled now, on the writer.
+	if !b.rollupHour.IsZero() && c.rollup.flushed != nil {
+		c.rollup.flushed(b.rollupHour)
 	}
-}
-
-// rollupUnrolled rolls every complete hour before now that has flow_1m
-// minutes but no flow_1h row (startup after a downtime longer than the
-// startup re-roll: the hour in progress at shutdown, or one whose xx:02
-// rollup never ran), within flow_1m's retention minus one hour. Such an hour
-// has no hourly row to overwrite, so the 3 h look-back clamp does not apply.
-func (c *Collector) rollupUnrolled(now time.Time) {
-	hi := now.UTC().Truncate(time.Hour)
-	lo := hi.Add(-(time.Duration(Retention1mDays(c.db))*24*time.Hour - time.Hour))
-	hours, err := queries.UnrolledFlowHours(c.db, lo, hi)
-	if err != nil {
-		log.Printf("flow collector: startup rollup: %v", err)
-		return
-	}
-	topN := TopNHourly(c.db)
-	for _, h := range hours {
-		if err := queries.RollupFlows1h(c.db, h.ExporterID, h.Hour, topN); err != nil {
-			log.Printf("flow collector: rollup %s of exporter %d: %v", h.Hour.Format("2006-01-02 15:04"), h.ExporterID, err)
-		}
-	}
-	if len(hours) > 0 {
-		log.Printf("flow collector: rolled %d hour(s) left unrolled by the previous run", len(hours))
-	}
-}
-
-// rollup re-rolls the `hours` complete hours before end into flow_1h for
-// every exporter, never looking back further than min(3 h, flow_1m_days·24 h
-// − 1 h) (an hour partly swept from flow_1m must not be overwritten), then
-// advances RolledThrough to end.
-func (c *Collector) rollup(end time.Time, hours int) {
-	end = end.UTC().Truncate(time.Hour)
-	lookback := min(rollupMaxLookback, time.Duration(Retention1mDays(c.db))*24*time.Hour-time.Hour)
-	exps, err := queries.ListFlowExporters(c.db)
-	if err != nil {
-		log.Printf("flow collector: rollup: %v", err)
-		return
-	}
-	topN := TopNHourly(c.db)
-	for h := end.Add(-time.Duration(hours) * time.Hour); h.Before(end); h = h.Add(time.Hour) {
-		if h.Before(end.Add(-lookback)) {
-			continue
-		}
-		for _, e := range exps {
-			if err := queries.RollupFlows1h(c.db, e.ID, h, topN); err != nil {
-				log.Printf("flow collector: rollup %s of %s: %v", h.Format("15:04"), e.Name, err)
-			}
-		}
-	}
-	c.rolledThrough.Store(end.Unix())
 }

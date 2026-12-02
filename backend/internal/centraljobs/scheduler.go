@@ -18,6 +18,12 @@ const (
 	// JobNetworkHealthPrune drops the network-health rows devices stopped
 	// reporting; the network-health loop drives it (polling instances only).
 	JobNetworkHealthPrune = "network-health-prune"
+	// JobFlowRollup rolls flow_1m into flow_1h; the flow collector's writer
+	// drives it where it runs, the clock elsewhere.
+	JobFlowRollup = "flow-rollup"
+	// JobFlowPoints keeps the native observation points' names and facing
+	// current.
+	JobFlowPoints = "flow-points"
 	// JobFlowExportWatch starts the CPU watch of a device whose flow
 	// exporter was accepted and ends the watches that are over (polling
 	// instances only: the accepts come from their flow collector).

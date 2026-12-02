@@ -17,8 +17,12 @@ const (
 	ifsyncFirstDelay  = 20 * time.Second // the pool dials devices first
 	ifsyncInterval    = 5 * time.Minute
 	ifsyncOnDemandGap = time.Minute // an unknown ifIndex triggers at most one sync per minute
-	pointsInterval    = 30 * time.Second
 )
+
+// PointsInterval is how often the native points' names and facing are
+// recomputed (ReconcileNativePoints): the period of the central job that
+// does it.
+const PointsInterval = 30 * time.Second
 
 var errNoClient = errors.New("no pooled connection")
 
@@ -182,6 +186,17 @@ func safeMaint(what string, f func()) {
 	f()
 }
 
+// pointsAfterSync recomputes the native points after an interface sync —
+// names appear with it: through the points job when there is one
+// (UsePointsJob), itself otherwise.
+func (c *Collector) pointsAfterSync() {
+	if c.reconcilePoints != nil {
+		c.reconcilePoints(c.now())
+		return
+	}
+	ReconcileNativePoints(c.db, c.uplinkAge, c.now())
+}
+
 // maintLoop runs the pool- and DB-heavy side jobs off the worker: ifsync
 // every 5 min (and on demand), the address plan every 15 min (first after
 // 60 s; again after 60 s while uplink rows are stale) and the native-point
@@ -189,10 +204,8 @@ func safeMaint(what string, f func()) {
 func (c *Collector) maintLoop(ctx context.Context) {
 	ifsyncT := time.NewTimer(ifsyncFirstDelay)
 	planT := time.NewTimer(planFirstDelay)
-	pointsT := time.NewTicker(pointsInterval)
 	defer ifsyncT.Stop()
 	defer planT.Stop()
-	defer pointsT.Stop()
 	lastOnDemand := map[int64]time.Time{}
 	planRetries := 0
 	for {
@@ -202,7 +215,7 @@ func (c *Collector) maintLoop(ctx context.Context) {
 		case <-ifsyncT.C:
 			safeMaint("ifsync", func() {
 				c.ifsyncAll()
-				reconcileNativePoints(c.db, c.uplinkAge, c.now())
+				c.pointsAfterSync()
 			})
 			ifsyncT.Reset(ifsyncInterval)
 		case id := <-c.ifsyncReq:
@@ -213,7 +226,7 @@ func (c *Collector) maintLoop(ctx context.Context) {
 			lastOnDemand[id] = now
 			safeMaint("ifsync", func() {
 				c.ifsyncOne(id)
-				reconcileNativePoints(c.db, c.uplinkAge, c.now())
+				c.pointsAfterSync()
 			})
 		case <-planT.C:
 			retry := false
@@ -225,8 +238,6 @@ func (c *Collector) maintLoop(ctx context.Context) {
 				planRetries = 0
 				planT.Reset(planInterval)
 			}
-		case <-pointsT.C:
-			safeMaint("points", func() { reconcileNativePoints(c.db, c.uplinkAge, c.now()) })
 		case id := <-c.exportCheckReq:
 			// The confirmation read of the flow_export_on_switch alert:
 			// the one device read the guardrails add (see checkExport).

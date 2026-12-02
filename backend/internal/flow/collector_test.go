@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mikrotik-nms/backend/internal/centraljobs"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/flow/pktgen"
 )
@@ -26,7 +27,22 @@ func newTestCollector(t *testing.T, db *sql.DB) *Collector {
 	t.Helper()
 	c := New(db, nil, nil, Config{Listen: []string{":2055"}})
 	c.syncWrites = true
+	useTestRollup(c, db)
 	return c
+}
+
+// useTestRollup hands c the hourly rollup as the manager's wiring does
+// (poller.useFlowJobs), without a scheduler in between: the catch-up when
+// the writer asks for it, a run after a flush that completes an hour.
+func useTestRollup(c *Collector, db *sql.DB) {
+	r := centraljobs.NewFlowRollup(db,
+		func() int { return TopNHourly(db) },
+		func() time.Duration { return time.Duration(Retention1mDays(db)) * 24 * time.Hour })
+	r.UseFinal(c.FlushedThrough)
+	c.UseRollup(
+		func(now time.Time) { _ = r.CatchUp(context.Background(), now) },
+		func(now time.Time) { _ = r.Roll(context.Background(), now) },
+		r.RolledThrough)
 }
 
 func seedDevice(t *testing.T, db *sql.DB, id, addr, identity string) {
@@ -165,7 +181,7 @@ func TestCollectorRouterOSNATAndSelfExport(t *testing.T) {
 		{DeviceID: "rb", Kind: "default-route", Interface: "eth1-wan", IfaceType: "ether", GatewayIP: "100.64.0.1"}}); err != nil {
 		t.Fatal(err)
 	}
-	reconcileNativePoints(db, nil, time.Now())
+	ReconcileNativePoints(db, nil, time.Now())
 	points, _ = queries.ListFlowPoints(db)
 	facing := map[string]string{}
 	for _, p := range points {
@@ -193,14 +209,14 @@ func TestCollectorRouterOSNATAndSelfExport(t *testing.T) {
 	if _, err := db.Exec(`UPDATE device_uplinks SET last_seen = '2000-01-01 00:00:00'`); err != nil {
 		t.Fatal(err)
 	}
-	reconcileNativePoints(db, nil, time.Now())
+	ReconcileNativePoints(db, nil, time.Now())
 	if f := wanFacing(); f != "up" {
 		t.Fatalf("stale uplinks flipped eth1-wan to %s", f)
 	}
 	if err := queries.ReplaceDeviceUplinks(db, "rb", nil); err != nil {
 		t.Fatal(err)
 	}
-	reconcileNativePoints(db, nil, time.Now())
+	ReconcileNativePoints(db, nil, time.Now())
 	if f := wanFacing(); f != "up" {
 		t.Fatalf("a vanished default route flipped eth1-wan to %s", f)
 	}
@@ -270,7 +286,7 @@ func TestCollectorOPNsenseReplayDupAndHints(t *testing.T) {
 	// An admin names and roles the LAN: the auto point follows.
 	_ = queries.SetFlowIfaceManual(db, id, 1, "LAN", "lan")
 	_ = queries.SetFlowIfaceManual(db, id, 7, "", "lan")
-	reconcileNativePoints(db, nil, time.Now())
+	ReconcileNativePoints(db, nil, time.Now())
 	points, _ = queries.ListFlowPoints(db)
 	names := map[string]string{}
 	for _, p := range points {
@@ -417,7 +433,12 @@ func TestCollectorAutoAcceptOnce(t *testing.T) {
 	}
 }
 
-func TestCollectorRollupLookback(t *testing.T) {
+// The flush that completes an hour has the rollup job roll it, on the
+// writer and after the minutes are stored: the two hours before the boundary
+// are in flow_1h, and the collector's RolledThrough is the job's. (The job's
+// own rules — the look-back, the startup catch-up — are tested with it:
+// centraljobs.)
+func TestCollectorFlushDrivesTheRollup(t *testing.T) {
 	db := testDB(t)
 	id := seedExporter(t, db, queries.FlowExporter{Name: "rb", Address: rosAddr.String(), Kind: "routeros"})
 	end := time.Date(2026, 9, 28, 12, 0, 0, 0, time.UTC)
@@ -432,7 +453,12 @@ func TestCollectorRollupLookback(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := newTestCollector(t, db)
-	c.rollup(end, 5)
+	if !c.RolledThrough().IsZero() {
+		t.Fatalf("rolled through %v before any rollup", c.RolledThrough())
+	}
+	c.reconcile(end)
+	c.nextFlush = end.Add(-time.Minute).Unix()
+	c.flushDue(end.Add(2 * time.Minute))
 	var hours []int
 	rs, _ := db.Query(`SELECT bucket FROM flow_1h_meta ORDER BY bucket`)
 	for rs.Next() {
@@ -441,16 +467,19 @@ func TestCollectorRollupLookback(t *testing.T) {
 		hours = append(hours, int(end.Sub(time.Unix(b, 0))/time.Hour))
 	}
 	rs.Close()
-	if !slices.Equal(hours, []int{3, 2, 1}) || !c.RolledThrough().Equal(end) {
-		t.Fatalf("rolled hours back = %v (look-back 3 h), rolled through %v", hours, c.RolledThrough())
+	if !slices.Equal(hours, []int{2, 1}) {
+		t.Errorf("hours rolled by the flush that crossed %s: %v back, want the 2 before it", end.Format("15:04"), hours)
 	}
-	// A flush crossing the hour boundary re-rolls the two previous hours.
-	c2 := newTestCollector(t, db)
-	c2.reconcile(end)
-	c2.nextFlush = end.Add(-time.Minute).Unix()
-	c2.flushDue(end.Add(2 * time.Minute))
-	if !c2.RolledThrough().Equal(end) || !c2.FlushedThrough().Equal(end) {
-		t.Fatalf("hour crossing: rolled %v flushed %v", c2.RolledThrough(), c2.FlushedThrough())
+	if !c.RolledThrough().Equal(end) || !c.FlushedThrough().Equal(end) {
+		t.Fatalf("hour crossing: rolled %v flushed %v", c.RolledThrough(), c.FlushedThrough())
+	}
+
+	// A collector nobody gave a rollup rolls nothing and says so.
+	bare := New(db, nil, nil, Config{Listen: []string{":2055"}})
+	bare.syncWrites = true
+	bare.submit(writeOp{startupRollup: end.Add(3 * time.Hour)})
+	if !bare.RolledThrough().IsZero() {
+		t.Errorf("a collector without a rollup reports rolled through %v", bare.RolledThrough())
 	}
 }
 

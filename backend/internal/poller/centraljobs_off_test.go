@@ -11,6 +11,7 @@ import (
 	"github.com/mikrotik-nms/backend/internal/centraljobs"
 	"github.com/mikrotik-nms/backend/internal/config"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
+	"github.com/mikrotik-nms/backend/internal/flow"
 	"github.com/mikrotik-nms/backend/internal/routeros"
 	"github.com/mikrotik-nms/backend/internal/ws"
 )
@@ -73,6 +74,18 @@ type pollingOffDay struct {
 	db        *sql.DB
 	fed       time.Time // the next minute to arrive
 	crossings []crossing
+	// exporter is the flow exporter whose minutes arrive with the devices'
+	// (0: none) — received by another instance's listener, stored here.
+	exporter int64
+}
+
+// flowMinute is one minute of the exporter: 1000 B from its ifIndex 1 out of
+// its ifIndex 2.
+func (d *pollingOffDay) flowMinute(m time.Time) (queries.FlowRow, queries.FlowMeta) {
+	return queries.FlowRow{ExporterID: d.exporter, Bucket: m, InIf: 1, OutIf: 2,
+			Src: netip.MustParseAddr("192.0.2.10"), Dst: netip.MustParseAddr("198.51.100.1"), Proto: 6, Port: 443,
+			Bytes: 1000, Packets: 1, Flows: 1},
+		queries.FlowMeta{ExporterID: d.exporter, Bucket: m, Datagrams: 1, Records: 1, Bytes: 1000}
 }
 
 // minute is one minute of a device: 6000 B in through ether1, polled
@@ -99,14 +112,25 @@ func (d *pollingOffDay) arrive(now time.Time) {
 	d.t.Helper()
 	var ports []queries.PortStatRow
 	var mins []queries.DeviceMinute
+	var flows []queries.FlowRow
+	var flowMeta []queries.FlowMeta
 	for ; !d.fed.Add(time.Minute).After(now); d.fed = d.fed.Add(time.Minute) {
 		for _, id := range []string{"d1", "d2"} {
 			p, m := d.minute(id, d.fed)
 			ports, mins = append(ports, p), append(mins, m)
 		}
+		if d.exporter != 0 {
+			f, fm := d.flowMinute(d.fed)
+			flows, flowMeta = append(flows, f), append(flowMeta, fm)
+		}
 	}
 	if len(ports) > 0 {
 		d.insert(ports, mins)
+	}
+	if len(flows) > 0 {
+		if err := queries.InsertFlows1m(d.db, flows, flowMeta); err != nil {
+			d.t.Fatal(err)
+		}
 	}
 }
 
@@ -220,6 +244,13 @@ func seedDay(t *testing.T, db *sql.DB, start time.Time) *pollingOffDay {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Its minutes keep arriving through the day (arrive), and it has an
+	// observation point on an interface nobody has named yet.
+	d.exporter = exp
+	if _, err := queries.EnsureNativeFlowPoints(db, []queries.FlowPoint{{ExporterID: exp, Name: "rtr · if#2", Kind: "native",
+		IfIndexes: []uint32{2}, Facing: "down", Auto: true, Enabled: true}}); err != nil {
+		t.Fatal(err)
+	}
 	crossingFlow := start.Add(-3*24*time.Hour + 9*time.Hour + 30*time.Minute)
 	for _, b := range []time.Time{start.Add(-4 * 24 * time.Hour), crossingFlow, start.Add(-time.Hour)} {
 		if err := queries.InsertFlows1m(db, []queries.FlowRow{{ExporterID: exp, Bucket: b,
@@ -245,8 +276,10 @@ func seedDay(t *testing.T, db *sql.DB, start time.Time) *pollingOffDay {
 // An instance with MIKROTIK_NMS_POLLERS=off — its devices polled elsewhere,
 // their minutes still arriving, its history kept here — goes through a whole
 // day on the central jobs alone. The hourly rollups advance hour by hour,
-// each hour whole; retention deletes what ages out as the day goes, the flow
-// sweep included; the topology pass — the gateway attachment and
+// each hour whole — the flow minutes' into flow_1h too, though no flow
+// collector listens here — and the observation points follow an interface
+// that gets its name; retention deletes what ages out as the day goes, the
+// flow sweep included; the topology pass — the gateway attachment and
 // auto-follow's proposals with it — rebuilds the graph once per topology
 // interval and takes in a device that appears; nothing tries to reach a
 // device or binds a socket.
@@ -297,6 +330,11 @@ func TestCentralJobsKeepADayGoingWithPollingOff(t *testing.T) {
 			third = true
 			mustCreateDevice(t, db, &queries.Device{ID: "d3", Identity: "d3", Address: "192.0.2.3", ROSVersion: "7.25 (stable)", Status: "online"})
 			day.neighbors(neighborPair("d2", "ether3", "192.0.2.2", "02:00:00:00:00:02", "d3", "ether1", "192.0.2.3", "02:00:00:00:00:03")...)
+			// And the exporter's ifIndex 2 gets its name (an interface sync
+			// elsewhere stored it).
+			if err := queries.UpsertDeviceFlowIfaces(db, day.exporter, []queries.FlowIface{{IfIndex: 2, Name: "ether2-wan", Type: "ether"}}); err != nil {
+				t.Fatal(err)
+			}
 		}
 		passes := jobStatus(m)[centraljobs.JobRetention].Runs
 		next := m.jobs.Step(ctx, now)
@@ -354,6 +392,42 @@ func TestCentralJobsKeepADayGoingWithPollingOff(t *testing.T) {
 		t.Fatalf("device_hours of d2: %+v (err %v), want 27 hours", dh, err)
 	}
 
+	// The flow minutes were rolled up as the day went, with no collector
+	// here: every hour of the day whole in flow_1h, and the watermark the
+	// API reads at the last one.
+	flowHours := map[int64]int{}
+	frows, err := db.Query(`SELECT bucket, minutes FROM flow_1h_meta WHERE exporter_id = ?`, day.exporter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for frows.Next() {
+		var b int64
+		var n int
+		if err := frows.Scan(&b, &n); err != nil {
+			t.Fatal(err)
+		}
+		flowHours[b] = n
+	}
+	frows.Close()
+	for h := start.Truncate(time.Hour); h.Before(end.Truncate(time.Hour)); h = h.Add(time.Hour) {
+		if flowHours[h.Unix()] != 60 {
+			t.Errorf("flow_1h of %s holds %d minutes, want the hour's 60", h.Format("15:04"), flowHours[h.Unix()])
+		}
+	}
+	if r := m.Flows().RolledThrough(); !r.Equal(end.Truncate(time.Hour)) {
+		t.Errorf("the flow rollup is through %v, want %v", r, end.Truncate(time.Hour))
+	}
+	// The point follows its interface's name, within the points job's period.
+	points, err := queries.ListFlowPoints(db)
+	if err != nil || len(points) != 1 || points[0].Name != "rtr · ether2-wan" {
+		t.Errorf("the observation point is %+v (err %v), want it named after ether2-wan", points, err)
+	}
+	if st := jobStatus(m); st[centraljobs.JobFlowRollup].Driven || st[centraljobs.JobFlowPoints].Driven ||
+		st[centraljobs.JobFlowPoints].Runs < int64(24*time.Hour/flow.PointsInterval)-2 {
+		t.Errorf("flow jobs with polling off: rollup %+v, points %+v; want both on the clock, the points every %s",
+			st[centraljobs.JobFlowRollup], st[centraljobs.JobFlowPoints], flow.PointsInterval)
+	}
+
 	// Retention, every hour: what aged out is gone, the day is kept.
 	for _, c := range []struct {
 		what, query string
@@ -381,8 +455,14 @@ func TestCentralJobsKeepADayGoingWithPollingOff(t *testing.T) {
 	if n := count(`SELECT COUNT(*) FROM neighbors`); n != 5 {
 		t.Errorf("neighbors: %d, want the five current ones (the two quiet for a day swept)", n)
 	}
-	if n := count(`SELECT COUNT(*) FROM flow_1m`); n != 1 {
-		t.Errorf("flow_1m: %d rows, want the minute within flow_1m_days (the flow sweep ran)", n)
+	// Of the three minutes seeded before the day the flow sweep left the one
+	// within flow_1m_days; the day's own minutes (24 h and 10 min of them)
+	// are all kept.
+	if n := count(`SELECT COUNT(*) FROM flow_1m WHERE bucket < ?`, start.Truncate(time.Hour).Unix()); n != 1 {
+		t.Errorf("flow_1m from before the day: %d rows, want the minute within flow_1m_days (the flow sweep ran)", n)
+	}
+	if n, want := count(`SELECT COUNT(*) FROM flow_1m WHERE bucket >= ?`, start.Truncate(time.Hour).Unix()), 24*60+10; n != want {
+		t.Errorf("flow_1m of the day: %d rows, want the %d that arrived", n, want)
 	}
 
 	// The topology pass, once per topology interval from 5 s in: the graph
@@ -526,6 +606,53 @@ func TestCentralJobsArePlannedAsWired(t *testing.T) {
 				if st[name].Driven || !st[name].Next.Equal(want) {
 					t.Errorf("%s with polling off: driven %v, next %v; want the timer, at %v", name, st[name].Driven, st[name].Next, want)
 				}
+			}
+		})
+	}
+}
+
+// The flow jobs are planned by whether this instance's flow collector
+// listens: its writer drives the rollup where it does, the clock runs it
+// everywhere else — without a listen address, and with polling off, where
+// the collector never binds. The points job is on the clock everywhere, and
+// the collector's RolledThrough is the rollup job's either way.
+func TestFlowJobsArePlannedAsWired(t *testing.T) {
+	t0 := time.Date(2026, 3, 2, 0, 10, 0, 0, time.UTC)
+	for _, c := range []struct {
+		name    string
+		pollers string
+		listen  []string
+		driven  bool
+	}{
+		{"a listener on an instance that polls", config.PollersLocal, []string{"127.0.0.1:0"}, true},
+		{"no listen address", config.PollersLocal, nil, false},
+		{"polling off: the listener never binds", config.PollersOff, []string{"127.0.0.1:0"}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			noDeviceIO(t)
+			cfg := pollingOffConfig()
+			cfg.Pollers, cfg.FlowListen = c.pollers, c.listen
+			m := NewManager(pollerTestDB(t), routeros.NewPool(), ws.NewHub(), cfg)
+			clock := &testClock{t: t0}
+			m.now = clock.now
+			if m.Flows().Enabled() != c.driven {
+				t.Fatalf("the collector would listen: %v, want %v", m.Flows().Enabled(), c.driven)
+			}
+			if !m.Flows().RolledThrough().IsZero() {
+				t.Errorf("rolled through %v before the scheduler began", m.Flows().RolledThrough())
+			}
+			m.jobs.Step(context.Background(), t0)
+			st := jobStatus(m)
+			if r := st[centraljobs.JobFlowRollup]; r.Driven != c.driven || r.Next.IsZero() == !c.driven {
+				t.Errorf("flow-rollup: driven %v, next run %v; want driven %v (and then never on the timer)", r.Driven, r.Next, c.driven)
+			}
+			if p := st[centraljobs.JobFlowPoints]; p.Driven || !p.Next.Equal(t0.Add(flow.PointsInterval)) {
+				t.Errorf("flow-points: driven %v, next run %v; want the timer, at %v", p.Driven, p.Next, t0.Add(flow.PointsInterval))
+			}
+			// The start's catch-up ran with the scheduler's first step, and
+			// the collector reports the job's watermark.
+			if r := m.Flows().RolledThrough(); !r.Equal(t0.Truncate(time.Hour)) {
+				t.Errorf("the collector reports rolled through %v, want the rollup job's %v", r, t0.Truncate(time.Hour))
 			}
 		})
 	}
