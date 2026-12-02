@@ -2,6 +2,7 @@ package poller
 
 import (
 	"context"
+	"reflect"
 	"sort"
 	"testing"
 	"time"
@@ -181,5 +182,68 @@ func TestManagerWiresProtectMode(t *testing.T) {
 	m.load.mu.Unlock()
 	if len(marks) != 1 || marks[0].level != devclass.ProtectShed {
 		t.Errorf("recorder's protect marks = %+v, want the change to L1", marks)
+	}
+}
+
+// The on-demand reads outside the collect halves go through the device link
+// they are handed: the live sample and the client refresh.
+func TestLiveSampleAndClientRefreshUseTheirLink(t *testing.T) {
+	run := &fakeRunner{byCmd: map[string]fakeReply{
+		"/interface/monitor-traffic": rep(map[string]string{"name": "ether1", "rx-bits-per-second": "8000", "tx-bits-per-second": "16000"}),
+	}}
+	var linked []string
+	link := DeviceLink(func(_ context.Context, id string) routeros.Runner {
+		linked = append(linked, id)
+		return run
+	})
+	db := pollerTestDB(t)
+	tm := NewTrafficManager(db, nil, ws.NewHub())
+	tm.UseDeviceLink(link)
+	data, err := tm.poolSample(queries.Device{ID: "sw"}, []string{"ether1"})
+	if err != nil || data["ether1"].RxBitsPerSec != 8000 || len(linked) != 1 || linked[0] != "sw" {
+		t.Fatalf("live sample = %+v, %v (link asked for %v), want it read through the link", data, err, linked)
+	}
+
+	cr := NewClientRefresher(db, nil, nil, nil, nil)
+	if cr.runner("sw") != nil {
+		t.Fatal("a refresher without a pool has a link")
+	}
+	cr.UseDeviceLink(link)
+	if got := cr.runner("sw"); got != routeros.Runner(run) || len(linked) != 2 {
+		t.Fatalf("refresh link = %v (asked %v), want the one it was handed", got, linked)
+	}
+}
+
+// With the scheduler on, the manager's links (the API's interactive one, the
+// refresh's, the flow collector's) go through it; off, through the pool.
+func TestManagerLinksGoThroughTheScheduler(t *testing.T) {
+	db := pollerTestDB(t)
+	mustCreateDevice(t, db, &queries.Device{ID: "sw", Identity: "sw", Address: "192.0.2.9", Status: "online"})
+	pool := routeros.NewPool()
+	fake := routerostest.NewDevice(t)
+	fake.Reply("/ip/address/print", map[string]string{"address": "192.0.2.9/24", "interface": "ether1"})
+	fake.Dial(t, pool, "sw")
+	cfg := pollingOffConfig()
+	cfg.Devsched, cfg.FlowListen = config.DevschedOn, nil
+	m := NewManager(db, pool, ws.NewHub(), cfg)
+	t.Cleanup(func() { Schedule().UseProtect(nil) })
+	run := m.Link(devsched.Interactive)(context.Background(), "sw")
+	if run == nil {
+		t.Fatal("no interactive link")
+	}
+	if _, err := routeros.ListAddresses(run); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := routeros.CountOnly(m.clients.runner("sw"), "/ip/arp/print"); err != nil && !routeros.IsNoSuchCommand(err) {
+		t.Logf("refresh read: %v", err)
+	}
+	snap, ok := m.sched.Snapshot("sw")
+	if !ok || snap.Stats.Commands < 4 {
+		t.Fatalf("scheduler snapshot = %+v, %v; want the addresses read (3 prints) and the refresh's through it", snap, ok)
+	}
+	// The flow collector was handed a link too (its reads have no exported
+	// entry; the wiring is what is checked here).
+	if reflect.ValueOf(m.flows).Elem().FieldByName("link").IsNil() {
+		t.Error("the flow collector reads past the scheduler: no device link handed to it")
 	}
 }

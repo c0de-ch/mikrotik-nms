@@ -1,6 +1,7 @@
 package flow
 
 import (
+	"context"
 	"database/sql"
 	"log"
 	"net/netip"
@@ -245,8 +246,8 @@ func staleUplinks(answered map[string]bool, fresh, all []queries.DeviceUplink) b
 // judged by age (UseUplinkAge). It returns true when the plan was built while
 // an answering device's uplink rows were stale (the caller retries after
 // planRetry).
-func refreshPlan(db *sql.DB, pool *routeros.Pool, age queries.UplinkAge, now time.Time) (retry bool) {
-	if db == nil || pool == nil {
+func refreshPlan(db *sql.DB, link func(ctx context.Context, deviceID string) routeros.Runner, age queries.UplinkAge, now time.Time) (retry bool) {
+	if db == nil || link == nil {
 		return false
 	}
 	devices, err := queries.ListDevices(db)
@@ -269,11 +270,11 @@ func refreshPlan(db *sql.DB, pool *routeros.Pool, age queries.UplinkAge, now tim
 		if d.Status != "online" {
 			continue
 		}
-		client := pool.GetLive(d.ID)
-		if client == nil {
+		run := link(context.Background(), d.ID)
+		if run == nil {
 			continue
 		}
-		list, err := routeros.ListAddresses(client)
+		list, err := routeros.ListAddresses(run)
 		if err != nil {
 			log.Printf("flow plan: addresses of %s: %v", d.Identity, err)
 			continue

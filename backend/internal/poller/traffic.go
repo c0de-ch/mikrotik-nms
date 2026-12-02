@@ -267,6 +267,10 @@ type TrafficManager struct {
 	now    func() time.Time
 	// protect is the per-device scheduler's protect state (nil: none).
 	protect func(deviceID string) devclass.Protect
+	// link is the device link of the live samples: the per-device
+	// scheduler's at Live priority with it on (UseDeviceLink); nil = the
+	// pooled session.
+	link DeviceLink
 
 	policyMu sync.Mutex
 	policies map[string]livePolicy // only devices someone subscribes to
@@ -302,6 +306,11 @@ func NewTrafficManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub) *TrafficMan
 // it had stops. Call before Run.
 func (tm *TrafficManager) UseProtect(fn func(deviceID string) devclass.Protect) {
 	tm.protect = fn
+}
+
+// UseDeviceLink makes the live samples go through link. Call before Run.
+func (tm *TrafficManager) UseDeviceLink(link DeviceLink) {
+	tm.link = link
 }
 
 // protectOf is deviceID's protect state (L0 without protect mode).
@@ -641,23 +650,29 @@ func (tm *TrafficManager) sampleOnce(ctx context.Context, deviceID string, st *d
 	}
 }
 
-// poolSample reads the interfaces' current rates over the device's pooled
-// connection: one /interface/monitor-traffic =once= for all of them.
+// poolSample reads the interfaces' current rates over the device's link
+// (the scheduler's with it on, else the pooled connection): one
+// /interface/monitor-traffic =once= for all of them.
 func (tm *TrafficManager) poolSample(dev queries.Device, ifaces []string) (map[string]routeros.TrafficData, error) {
-	client := tm.pool.GetLive(dev.ID)
-	if client == nil {
+	var run routeros.Runner
+	if tm.link != nil {
+		run = tm.link(context.Background(), dev.ID)
+	} else {
+		run = poolRunner(tm.pool, dev.ID)
+	}
+	if run == nil {
 		return nil, errNoClient
 	}
 	if len(ifaces) == 1 {
 		// The single-interface reply is read positionally, so a row that
 		// does not echo the interface name still counts.
-		d, err := routeros.GetTrafficSnapshot(client, ifaces[0])
+		d, err := routeros.GetTrafficSnapshot(run, ifaces[0])
 		if err != nil {
 			return nil, err
 		}
 		return map[string]routeros.TrafficData{ifaces[0]: *d}, nil
 	}
-	return routeros.GetPortTraffic(client, ifaces)
+	return routeros.GetPortTraffic(run, ifaces)
 }
 
 func (tm *TrafficManager) logThrottled(key, format string, args ...any) {

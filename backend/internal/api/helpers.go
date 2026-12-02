@@ -1,13 +1,17 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/mikrotik-nms/backend/internal/config"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
+	"github.com/mikrotik-nms/backend/internal/devsched"
 	"github.com/mikrotik-nms/backend/internal/poller"
 	"github.com/mikrotik-nms/backend/internal/routeros"
 )
@@ -20,6 +24,59 @@ func writeJSON(w http.ResponseWriter, status int, v interface{}) {
 
 func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+// deviceLink is the link of an on-demand read of deviceID: s.link, or the
+// pooled session when none was wired. nil = no session now.
+func (s *Server) deviceLink(ctx context.Context, deviceID string) routeros.Runner {
+	if s.link != nil {
+		return s.link(ctx, deviceID)
+	}
+	return routeros.PoolExec{Pool: s.pool}.Device(ctx, deviceID)
+}
+
+// writeErrorCode is writeError with a machine-readable code next to the
+// message.
+func writeErrorCode(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg, "code": code})
+}
+
+// Codes of the 429 an on-demand device read answers when the per-device
+// scheduler does not let it through (MIKROTIK_NMS_DEVSCHED=on).
+const (
+	// CodeDeviceBusy: the device's command budget has no room for it now;
+	// Retry-After says when it will.
+	CodeDeviceBusy = "device_busy"
+	// CodeDeviceProtected: protect mode has backed off from the device.
+	CodeDeviceProtected = "device_protected"
+)
+
+// writeSchedRefusal maps a read the per-device scheduler refused to 429 —
+// device_busy with Retry-After when the device's budget is used up (or the
+// read could not have started in time), device_protected while protect mode
+// backs off from it — and reports whether err was one. Nothing was sent to
+// the device in either case.
+func writeSchedRefusal(w http.ResponseWriter, err error) bool {
+	var busy *devsched.BusyError
+	switch {
+	case err == nil:
+		return false
+	case errors.As(err, &busy):
+		w.Header().Set("Retry-After", strconv.Itoa(max(1, int(math.Ceil(busy.RetryAfter.Seconds())))))
+		writeErrorCode(w, http.StatusTooManyRequests, CodeDeviceBusy,
+			"the device's command budget is used up for now — the NMS keeps it from being overloaded; try again shortly")
+		return true
+	case errors.Is(err, devsched.ErrStale):
+		w.Header().Set("Retry-After", "10")
+		writeErrorCode(w, http.StatusTooManyRequests, CodeDeviceBusy,
+			"the device is busy with the NMS's other reads — try again shortly")
+		return true
+	case devsched.IsProtected(err):
+		writeErrorCode(w, http.StatusTooManyRequests, CodeDeviceProtected,
+			"the NMS is backing off from this device (protect mode) — try again once it has recovered")
+		return true
+	}
+	return false
 }
 
 func decodeJSON(r *http.Request, v interface{}) error {
