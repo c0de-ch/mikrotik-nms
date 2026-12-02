@@ -58,6 +58,7 @@ const RANGE_TITLE: Record<DeviceLoadRange, string> = {
 // Why a bucket has no coverage, in words.
 const GAP_TEXT: Record<string, string> = {
   paused: "NMS polling paused",
+  protected: "NMS backed off (protect mode L2: only liveness and the CPU sample)",
   unreachable: "Device unreachable",
   read_failed: "Counter read failed",
   no_session: "No API session to the device",

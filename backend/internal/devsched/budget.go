@@ -95,14 +95,24 @@ var waitingCommands = []string{"/ping", "/tool/traceroute", "/tool/fetch", "/too
 // Cost is the modelled device CPU, in seconds, of command answered with rows
 // reply sentences on a device budgeted as class.
 func Cost(class devclass.Class, command string, rows int) float64 {
-	command = strings.TrimSpace(command)
-	for _, w := range waitingCommands {
-		if command == w || strings.HasPrefix(command, w+"/") || strings.HasPrefix(command, w+" ") {
-			return waitingBase + waitingPerRow*float64(rows)
-		}
+	if waitingCommand(command) {
+		return waitingBase + waitingPerRow*float64(rows)
 	}
 	c := class.Budgeted()
 	return costBase[c] + costPerRow[c]*float64(rows)
+}
+
+// waitingCommand reports a command whose wall time is mostly waiting: it is
+// charged a fixed cost, and its wall time says nothing about how busy the
+// device is (protect mode's latency signal leaves it out).
+func waitingCommand(command string) bool {
+	command = strings.TrimSpace(command)
+	for _, w := range waitingCommands {
+		if command == w || strings.HasPrefix(command, w+"/") || strings.HasPrefix(command, w+" ") {
+			return true
+		}
+	}
+	return false
 }
 
 // Buckets are one device's three token buckets. The command bucket holds up

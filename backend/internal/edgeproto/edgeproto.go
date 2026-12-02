@@ -200,23 +200,38 @@ type DeviceSpec struct {
 	Board        string
 	Architecture string
 	Username     string
+	// MemoryTotal is the device's total memory as the info pass stored it,
+	// in bytes (0 = unknown): protect mode judges free memory against it.
+	MemoryTotal int64
 	// HasDetails: the info pass has stored the device's board and RouterOS
 	// version. A device without them is new to the NMS, and the liveness
 	// check that first reaches it starts its info pass at once.
 	HasDetails bool
 	// Cadence is the interval each tier of the device's plan runs at — the
-	// class cadence, floored by the fleet setting — paused or not: a
-	// staleness rule needs the cadence the rows were written at. A tier
-	// that is not in the plan is absent.
+	// class cadence, floored by the fleet setting, stretched while protect
+	// mode stretches it — paused or not, suspended or not: a staleness rule
+	// needs the cadence the rows were written at. A tier that is not in the
+	// plan is absent.
 	Cadence map[devclass.Tier]time.Duration
+	// Protect is the device's protect state (design 4.5): at L1 some tiers
+	// stretch and some stop, at L2 all but the CPU sample stop
+	// (RunInterval), and while it is at either level its rows do not age
+	// (Frozen).
+	Protect devclass.Protect
 }
 
 // RunInterval is the interval a loop schedules tier at on the device: its
-// cadence, or 0 — the tier does not run — while the device is paused or when
-// the tier is not in its plan.
+// cadence, or 0 — the tier does not run — while the device is paused, while
+// protect mode suspends the tier, or when the tier is not in its plan.
 func (d DeviceSpec) RunInterval(tier devclass.Tier) time.Duration {
-	if d.Paused {
+	if d.Paused || d.Protect.Suspends(tier) {
 		return 0
 	}
 	return d.Cadence[tier]
+}
+
+// Frozen reports whether the device's rows do not age: nobody reads it as its
+// cadence says — it is paused, or protected (L1 or L2).
+func (d DeviceSpec) Frozen() bool {
+	return d.Paused || d.Protect.Protected()
 }

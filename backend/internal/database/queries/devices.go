@@ -74,6 +74,26 @@ type DevicePolling struct {
 	Profile     devclass.Profile     `json:"profile"`
 	PausedUntil *time.Time           `json:"paused_until"`
 	NextRuns    map[string]time.Time `json:"next_runs"`
+	// Protect is the device's protect state while the per-device scheduler
+	// backs off from it, or while its reads get their cadence back after
+	// that; nil otherwise.
+	Protect *DeviceProtect `json:"protect,omitempty"`
+}
+
+// DeviceProtect is a device's protect state (design 4.5) as the API shows it.
+type DeviceProtect struct {
+	// Level is "L1" (reads stretched ×4, the ones that can wait suspended),
+	// "L2" (only liveness and the CPU sample) or "L0" while the reads get
+	// their cadence back.
+	Level string `json:"level"`
+	// Since is when the device entered its level; Reason why.
+	Since  *time.Time `json:"since,omitempty"`
+	Reason string     `json:"reason,omitempty"`
+	// Restoring: the device left L1, and RestoredGroups of Groups groups of
+	// its reads have their cadence back (one more every 5 min).
+	Restoring      bool `json:"restoring,omitempty"`
+	RestoredGroups int  `json:"restored_groups,omitempty"`
+	Groups         int  `json:"groups,omitempty"`
 }
 
 // deviceColumns is the SELECT list every Device scan reads, in scanDevice's

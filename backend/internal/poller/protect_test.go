@@ -1,0 +1,429 @@
+package poller
+
+import (
+	"context"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/mikrotik-nms/backend/internal/database/queries"
+	"github.com/mikrotik-nms/backend/internal/devclass"
+	"github.com/mikrotik-nms/backend/internal/edgeproto"
+	"github.com/mikrotik-nms/backend/internal/hygiene/hygienetest"
+	"github.com/mikrotik-nms/backend/internal/ws"
+)
+
+// Protect mode on the loops' side (design 4.5): what the cadence makes of a
+// device the per-device scheduler backs off from, and that its rows do not
+// age meanwhile — each rule a twin of its pause test.
+
+// protectStates is a settable protect state per device, as the scheduler's
+// Protect answers it.
+type protectStates struct {
+	mu sync.Mutex
+	m  map[string]devclass.Protect
+}
+
+func (p *protectStates) set(id string, pr devclass.Protect) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.m == nil {
+		p.m = map[string]devclass.Protect{}
+	}
+	p.m[id] = pr
+}
+
+func (p *protectStates) of(id string) devclass.Protect {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.m[id]
+}
+
+var (
+	atL1 = devclass.Protect{Level: devclass.ProtectShed, Reason: "test"}
+	atL2 = devclass.Protect{Level: devclass.ProtectMinimal, Reason: "test"}
+)
+
+// The manager's cadence applies the scheduler's protect state: at L1 the
+// stretched tiers run ×4 and the shed ones not at all, at L2 only the CPU
+// sample, every 120 s; while the reads get their cadence back, the groups
+// not yet restored run stretched. Every device spec carries the state.
+func TestCadenceAppliesProtectMode(t *testing.T) {
+	db := pollerTestDB(t)
+	classFleet(t, db, map[string]devclass.Class{"sw": devclass.C1})
+	cs := NewCadence(db, nil)
+	dev, err := queries.GetDevice(db, "sw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	counters := cs.Interval(*dev, devclass.TierCounters, now)
+	arp := cs.Interval(*dev, devclass.TierARP, now)
+	if counters != time.Minute || arp != 30*time.Minute {
+		t.Fatalf("C1 plan: counters %v, ARP %v", counters, arp)
+	}
+	var states protectStates
+	useProtect(cs, states.of)
+
+	states.set("sw", atL1)
+	if got := cs.Interval(*dev, devclass.TierCounters, now); got != 4*counters {
+		t.Errorf("L1 counters interval = %v, want ×4", got)
+	}
+	if got := cs.Interval(*dev, devclass.TierARP, now); got != 4*arp {
+		t.Errorf("L1 ARP interval (what its rows are written at) = %v, want ×4", got)
+	}
+	if runInterval(cs, *dev, devclass.TierARP, now) != 0 || runInterval(cs, *dev, devclass.TierCounters, now) != 4*counters {
+		t.Error("L1: ARP not suspended, or Tier 0 not run stretched")
+	}
+	if !frozen(cs, *dev, now) {
+		t.Error("an L1 device's rows age")
+	}
+	spec := deviceSpec(*dev, cs, now)
+	if spec.Protect.Level != devclass.ProtectShed || !spec.Frozen() || spec.RunInterval(devclass.TierARP) != 0 ||
+		spec.RunInterval(devclass.TierCounters) != 4*counters || spec.RunInterval(devclass.TierCPU) != time.Minute {
+		t.Errorf("L1 spec: protect %+v, ARP %v, counters %v, CPU %v", spec.Protect, spec.RunInterval(devclass.TierARP),
+			spec.RunInterval(devclass.TierCounters), spec.RunInterval(devclass.TierCPU))
+	}
+
+	states.set("sw", atL2)
+	spec = deviceSpec(*dev, cs, now)
+	if spec.RunInterval(devclass.TierCPU) != 2*time.Minute || spec.RunInterval(devclass.TierCounters) != 0 || !spec.Frozen() {
+		t.Errorf("L2 spec: CPU %v, counters %v, frozen %v", spec.RunInterval(devclass.TierCPU), spec.RunInterval(devclass.TierCounters), spec.Frozen())
+	}
+
+	states.set("sw", devclass.Protect{Restoring: true, Restored: 1})
+	spec = deviceSpec(*dev, cs, now)
+	if spec.Frozen() || spec.RunInterval(devclass.TierCounters) != counters || spec.RunInterval(devclass.TierARP) != 4*arp {
+		t.Errorf("restoring spec: frozen %v, counters %v, ARP %v; want Tier 0 back, ARP still stretched",
+			spec.Frozen(), spec.RunInterval(devclass.TierCounters), spec.RunInterval(devclass.TierARP))
+	}
+	if frozen(newFleetCadence(db), *dev, now) || protectOf(newFleetCadence(db), *dev, now).Protected() {
+		t.Error("a cadence without protect mode reports it")
+	}
+}
+
+// The staleness rules of the map, the role graph and the FDB freeze while a
+// device is protected, as they do while it is paused.
+func TestAgeRulesFreezeWhileProtected(t *testing.T) {
+	cs := &stubCadence{iv: map[devclass.Tier]time.Duration{
+		devclass.TierNeighbors: 2 * time.Minute, devclass.TierRoutes: time.Minute, devclass.TierBridgeHosts: 5 * time.Minute,
+	}}
+	dev := queries.Device{ID: "sw"}
+	now := time.Now()
+	if _, frozenRows := NeighborAge(cs)(dev, now); frozenRows {
+		t.Fatal("neighbor rows of an unprotected device frozen")
+	}
+	cs.protect = map[string]devclass.Protect{"sw": atL1}
+	if _, frozenRows := NeighborAge(cs)(dev, now); !frozenRows {
+		t.Error("neighbor rows of an L1 device age")
+	}
+	if _, frozenRows := UplinkAge(cs)(dev, now); !frozenRows {
+		t.Error("egress rows of an L1 device age")
+	}
+	newest := map[string]time.Time{"sw": now.Add(-3 * time.Hour)}
+	cut := portHostsCutoffs(cs, []queries.Device{dev}, newest, now)
+	if want := newest["sw"].Add(-portHostsWindow(cs, dev, now)); !cut["sw"].Equal(want) {
+		t.Errorf("FDB cutoff of an L1 device = %v, want its newest dump less the window (%v)", cut["sw"], want)
+	}
+	// While the reads get their cadence back, nothing is frozen any more —
+	// the neighbor tier still runs stretched, and its rows are judged by it.
+	cs.protect["sw"] = devclass.Protect{Restoring: true, Restored: 1}
+	window, frozenRows := NeighborAge(cs)(dev, now)
+	if frozenRows || window != neighborWindowReads*4*2*time.Minute {
+		t.Errorf("restoring: neighbor window %v (frozen %v), want 3 stretched reads", window, frozenRows)
+	}
+}
+
+// The network-health prune leaves a protected device's rows alone.
+func TestNetworkHealthPruneKeepsAProtectedDevicesRows(t *testing.T) {
+	db := pollerTestDB(t)
+	classFleet(t, db, map[string]devclass.Class{"r3": devclass.C3, "held": devclass.C3})
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, id := range []string{"r3", "held"} {
+		if err := queries.UpsertInterfaceState(db, &queries.InterfaceState{ID: id + ":ether1", DeviceID: id, InterfaceName: "ether1"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(`UPDATE interface_state SET last_polled = ?`, sqlStamp(now.Add(-2*time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	cs := healthCadence(db)
+	var states protectStates
+	states.set("held", atL2)
+	useProtect(cs, states.of)
+	prune := newHealthPrune(db, cs, func(time.Time) time.Duration { return time.Minute })
+	if err := prune.run(context.Background(), now); err != nil {
+		t.Fatal(err)
+	}
+	if n, held := countRows(t, db, `SELECT COUNT(*) FROM interface_state`), countRows(t, db,
+		`SELECT COUNT(*) FROM interface_state WHERE device_id = 'held'`); n != 1 || held != 1 {
+		t.Errorf("interface rows left = %d (%d of the protected device), want only the protected device's", n, held)
+	}
+}
+
+// The neighbor sweep leaves a protected device's rows alone.
+func TestSweepNeighborsKeepsAProtectedDevicesRows(t *testing.T) {
+	db := pollerTestDB(t)
+	mustCreateDevice(t, db, &queries.Device{ID: "sw", Identity: "sw", Address: "192.0.2.10"})
+	mustCreateDevice(t, db, &queries.Device{ID: "held", Identity: "held", Address: "192.0.2.11"})
+	now := time.Now().UTC()
+	for _, id := range []string{"sw", "held"} {
+		if err := queries.UpsertNeighbor(db, &queries.Neighbor{ID: id + ":ether1:x", DeviceID: id, LocalInterface: "ether1", NeighborMAC: "02:00:00:00:10:01"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(`UPDATE neighbors SET last_seen = ?`, sqlStamp(now.Add(-30*time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	cs := NewCadence(db, nil)
+	var states protectStates
+	states.set("held", atL1)
+	useProtect(cs, states.of)
+	(&Manager{db: db, cadence: cs}).sweepNeighbors(now)
+	rows, _ := queries.ListAllNeighbors(db)
+	if len(rows) != 1 || rows[0].DeviceID != "held" {
+		t.Errorf("neighbors left = %+v, want only the protected device's", rows)
+	}
+}
+
+// A switch protect mode backs off from cannot tell a client away: its table
+// is not being read as its cadence says.
+func TestPresenceIgnoresAProtectedSwitch(t *testing.T) {
+	db := pollerTestDB(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	mustCreateDevice(t, db, &queries.Device{ID: "sw", Identity: "sw", Address: "192.0.2.2"})
+	setClass(t, db, "sw", devclass.C1)
+	// Long enough ago that even L1's stretched dump window (3 × 4 × 15 min)
+	// would not hide the absence: only the freeze does.
+	left := now.Add(-13 * time.Hour)
+	arpRead(t, db, leftMAC, "192.0.2.101")
+	dumpBridge(t, db, "sw", left, leftMAC, otherMAC)
+	dumpBridge(t, db, "sw", now.Add(-time.Minute), otherMAC)
+	cs := NewCadence(db, nil)
+	m, err := queries.GetMACLookup(db, leftMAC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := LoadPresence(db, cs, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, away := p.Away(m); !away {
+		t.Fatal("the client is not away from a switch that is read (the test's premise)")
+	}
+	var states protectStates
+	states.set("sw", atL1)
+	useProtect(cs, states.of)
+	if p, err = LoadPresence(db, cs, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, away := p.Away(m); away {
+		t.Error("a protected switch's table told a client away")
+	}
+	if got := ClientInactiveAfter(db, cs, now); got != defaultClientInactiveAfter {
+		t.Errorf("inactive time with only a protected ARP reader = %v, want the default %v", got, defaultClientInactiveAfter)
+	}
+}
+
+// At L1 a device's Tier 0 read runs every fourth counter interval; at L2 it
+// is not read at all, and its snapshot and rates do not expire.
+func TestPortStatsProtectedDeviceStretchesAndNothingAges(t *testing.T) {
+	run := switchRunner("1000")
+	c, clock := newTestPortStats(t, run)
+	cs := &stubCadence{
+		iv:      map[devclass.Tier]time.Duration{devclass.TierCounters: 15 * time.Second, devclass.TierEthernet: 5 * time.Minute},
+		paused:  map[string]bool{},
+		protect: map[string]devclass.Protect{},
+	}
+	c.UseCadence(cs)
+	const iv = 15 * time.Second
+	ctx := context.Background()
+	c.cycle(ctx, iv) // 12:00:05: baseline
+	clock.set(at(12, 0, 20))
+	c.cycle(ctx, iv)
+
+	tier0 := func(from int) int {
+		n := 0
+		for _, call := range run.calls[from:] {
+			if strings.HasPrefix(call, "/interface/print") {
+				n++
+			}
+		}
+		return n
+	}
+	cs.protect["sw"] = atL1
+	before := len(run.calls)
+	for ts := at(12, 0, 35); ts.Before(at(12, 10, 35)); ts = ts.Add(iv) {
+		clock.set(ts)
+		c.cycle(ctx, iv)
+	}
+	if n := tier0(before); n < 9 || n > 11 {
+		t.Errorf("Tier 0 reads in 10 min at L1 = %d, want one a minute (×4 of 15 s)", n)
+	}
+
+	cs.protect["sw"] = atL2
+	before = len(run.calls)
+	_, lastRead, _ := c.DeviceSnapshot("sw")
+	for ts := at(12, 10, 35); ts.Before(at(13, 10, 35)); ts = ts.Add(iv) {
+		clock.set(ts)
+		c.cycle(ctx, iv)
+	}
+	if len(run.calls) != before {
+		t.Errorf("an L2 device was read: %q", run.calls[before:])
+	}
+	if _, readAt, ok := c.DeviceSnapshot("sw"); !ok || !readAt.Equal(lastRead) {
+		t.Errorf("L2 snapshot: ok=%v read at %v, want the last read (%v) still served", ok, readAt, lastRead)
+	}
+	if r := snapshotRate(t, c, "sw", "ether1"); r.DeviceID != "sw" {
+		t.Errorf("L2 rate gone: %+v", r)
+	}
+}
+
+// A protected controller's registration read does not expire and its
+// clients are not taken for gone, as with a paused one.
+func TestWifiTrackerProtectedControllerNoAbsence(t *testing.T) {
+	db := pollerTestDB(t)
+	classFleet(t, db, map[string]devclass.Class{"ap3": devclass.C3, "held": devclass.C3})
+	const x, z = "02:00:00:00:A0:01", "02:00:00:00:A0:03"
+	runners := map[string]*fakeRunner{"ap3": wifiController(x), "held": wifiController(z)}
+	clock := &testClock{t: at(12, 0, 0)}
+	cs := NewCadence(db, nil)
+	var states protectStates
+	useProtect(cs, states.of)
+	seams := monolithSeams(db, nil, ws.NewHub(), cs, clock.now)
+	seams.Exec = scriptedExec(runners)
+	wt := newWifiOn(seams, clock)
+
+	wt.poll(context.Background())
+	if joins := wifiEvents(t, db, "join"); len(joins) != 2 {
+		t.Fatalf("joins after the first reads = %v, want x and z", joins)
+	}
+	states.set("held", atL2)
+	heldCalls := len(runners["held"].calls)
+	for ts := at(12, 0, 30); !ts.After(at(13, 0, 0)); ts = ts.Add(30 * time.Second) {
+		clock.set(ts)
+		wt.poll(context.Background())
+	}
+	if len(runners["held"].calls) != heldCalls {
+		t.Errorf("an L2 controller was read: %q", runners["held"].calls[heldCalls:])
+	}
+	if left := wifiEvents(t, db, "leave"); len(left) != 0 {
+		t.Errorf("leaves = %v, want none: z is on a protected controller", left)
+	}
+	// Its last read stands (a watched client's signal is taken from it).
+	if _, ok := wt.Reading(z); !ok {
+		t.Error("the protected controller's last registration read expired")
+	}
+
+	// A restart: the tracker has only the positions wifi_history restores,
+	// no read of the protected controller — z is unobserved, not absent.
+	wt2 := newWifiOn(seams, clock)
+	wt2.restore() // what Run does first
+	if len(wt2.clients) != 2 {
+		t.Fatalf("restored %d client positions, want x and z", len(wt2.clients))
+	}
+	for ts := at(13, 0, 30); !ts.After(at(14, 0, 0)); ts = ts.Add(30 * time.Second) {
+		clock.set(ts)
+		wt2.poll(context.Background())
+	}
+	if left := wifiEvents(t, db, "leave"); len(left) != 0 {
+		t.Errorf("after a restart: leaves = %v, want none — z's controller is protected, not read", left)
+	}
+}
+
+// Device pings and speed tests are refused at L1 and L2: the probe is
+// skipped without a sample.
+func TestProbesSkipAProtectedDevice(t *testing.T) {
+	devices := map[string]*edgeproto.DeviceSpec{"r": {ID: "r", Name: "r", Online: true, Protect: atL1}}
+	if reason, skip := probingDevice(edgeproto.ProbeSpec{DeviceID: "r"}, devices); reason != "" || !skip {
+		t.Errorf("probe from an L1 device: reason %q, skipped %v; want skipped without a sample", reason, skip)
+	}
+	devices["r"].Protect = devclass.Protect{Restoring: true, Restored: 2}
+	if reason, skip := probingDevice(edgeproto.ProbeSpec{DeviceID: "r"}, devices); reason != "" || skip {
+		t.Errorf("probe from a device back at L0: reason %q, skipped %v", reason, skip)
+	}
+}
+
+// A scheduled audit steps aside while protect mode backs off from the
+// device, and the audit tier is not started at L1.
+func TestScheduledAuditStepsAsideWhileProtected(t *testing.T) {
+	h := newAuditHarness(t)
+	h.add("sw", hygienetest.Load(t, "switch48_clean")) // C1: a read every 20 s
+	h.cs.protect = map[string]devclass.Protect{}
+	h.run(auditStartupDelay + 30*time.Second)
+	if n := h.count("sw"); n < 1 || n > 3 {
+		t.Fatalf("%d audit reads before protect mode, want the pass started", n)
+	}
+	h.cs.protect["sw"] = atL1
+	sent := h.count("sw")
+	h.run(10 * time.Minute)
+	if h.count("sw") != sent || h.a.Running("sw") != edgeproto.AuditKindAudit {
+		t.Fatalf("at L1: %d more reads, running %q; want the audit waiting", h.count("sw")-sent, h.a.Running("sw"))
+	}
+	h.cs.protect["sw"] = devclass.Protect{}
+	h.run(10 * time.Minute)
+	if h.count("sw") <= sent {
+		t.Fatal("the audit did not go on after protect mode")
+	}
+}
+
+// The device-minutes carry the highest protect level of each minute, and a
+// minute without coverage at L2 is a protected gap.
+func TestDeviceMinutesCarryTheProtectLevel(t *testing.T) {
+	db := pollerTestDB(t)
+	mustCreateDevice(t, db, &queries.Device{ID: "sw", Identity: "sw", Address: "192.0.2.5"})
+	r := NewLoadRecorder(db)
+	r.started = at(12, 0, 0)
+	r.NoteProtect("sw", devclass.ProtectShed, at(12, 1, 30))
+	r.NoteProtect("sw", devclass.ProtectMinimal, at(12, 3, 0))
+	r.NoteProtect("sw", devclass.ProtectShed, at(12, 5, 10))
+	cov := []DeviceMinuteCoverage{
+		{DeviceID: "sw", Minute: at(12, 0, 0), PolledSeconds: 60, Reads: 1},
+		{DeviceID: "sw", Minute: at(12, 1, 0), PolledSeconds: 60, Reads: 1},
+	}
+	rows := r.MinuteRows(at(12, 7, 0), cov, func() ([]string, bool) { return []string{"sw"}, true })
+	want := []struct {
+		level int64
+		gap   string
+	}{
+		{0, ""}, {1, ""}, {1, queries.GapNotPolled}, {2, queries.GapProtected}, {2, queries.GapProtected},
+		{2, queries.GapProtected}, {1, queries.GapNotPolled},
+	}
+	if len(rows) != len(want) {
+		t.Fatalf("%d rows, want %d", len(rows), len(want))
+	}
+	for i, w := range want {
+		if rows[i].ProtectLevel != w.level || rows[i].GapReason != w.gap {
+			t.Errorf("minute 12:%02d: level %d gap %q, want %d %q", i, rows[i].ProtectLevel, rows[i].GapReason, w.level, w.gap)
+		}
+	}
+}
+
+// The device page's polling view shows the protect state while the device
+// is protected or its reads get their cadence back, and nothing otherwise.
+func TestPollingViewShowsProtectMode(t *testing.T) {
+	reg := NewScheduleRegistry()
+	dev := queries.Device{ID: "sw"}
+	now := time.Now()
+	if p := reg.Polling(dev, now); p.Protect != nil {
+		t.Fatalf("protect without the scheduler: %+v", p.Protect)
+	}
+	var states protectStates
+	reg.UseProtect(states.of)
+	if p := reg.Polling(dev, now); p.Protect != nil {
+		t.Fatalf("protect at L0: %+v", p.Protect)
+	}
+	since := now.Add(-time.Hour)
+	states.set("sw", devclass.Protect{Level: devclass.ProtectShed, Since: since, Reason: "CPU at or above 70 %"})
+	p := reg.Polling(dev, now)
+	if p.Protect == nil || p.Protect.Level != "L1" || p.Protect.Reason != "CPU at or above 70 %" ||
+		p.Protect.Since == nil || !p.Protect.Since.Equal(since.UTC().Truncate(time.Second)) {
+		t.Fatalf("L1 view = %+v", p.Protect)
+	}
+	states.set("sw", devclass.Protect{Restoring: true, Restored: 3})
+	if p := reg.Polling(dev, now); p.Protect == nil || !p.Protect.Restoring || p.Protect.RestoredGroups != 3 ||
+		p.Protect.Groups != devclass.RestoreGroups() || p.Protect.Level != "L0" {
+		t.Fatalf("restoring view = %+v", p.Protect)
+	}
+}

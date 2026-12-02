@@ -287,7 +287,9 @@ func (cp *ConnectivityPoller) poll(ctx context.Context) {
 
 // probingDevice judges the device a device-sourced probe is to run on: the
 // reason the probe cannot run, or paused when the device's polling is paused
-// (the probe is skipped without a sample, which is logged once per pause).
+// or protect mode backs off from it — it refuses device pings at L1 and L2
+// (the probe is skipped without a sample, which is logged once per pause or
+// episode).
 func probingDevice(p edgeproto.ProbeSpec, devices map[string]*edgeproto.DeviceSpec) (reason string, paused bool) {
 	if p.DeviceID == "" {
 		return "no probing device configured", false
@@ -298,6 +300,9 @@ func probingDevice(p edgeproto.ProbeSpec, devices map[string]*edgeproto.DeviceSp
 		return "probing device no longer exists", false
 	case dev.Paused:
 		pauseLog.skipUntil("connectivity probes", dev.ID, dev.Name, dev.PausedUntil)
+		return "", true
+	case dev.Protect.Protected():
+		pauseLog.skipProtected("connectivity probes", dev.ID, dev.Name, dev.Protect)
 		return "", true
 	case !dev.Online:
 		return "probing device is " + dev.Status, false

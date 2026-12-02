@@ -85,7 +85,7 @@ func (p *healthPrune) run(_ context.Context, now time.Time) error {
 	}
 
 	for _, dev := range devices {
-		if p.cadence.Paused(dev, now) {
+		if frozen(p.cadence, dev, now) { // paused or protected: nothing ages
 			p.pausedSeen[dev.ID] = now
 			continue
 		}

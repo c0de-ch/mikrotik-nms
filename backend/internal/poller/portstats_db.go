@@ -65,13 +65,13 @@ func portHostsWindow(cs CadenceSource, dev queries.Device, now time.Time) time.D
 
 // portHostsCutoffs is, per device, the oldest last_seen of an FDB row that is
 // current at now: now minus the device's window — or, while the device is
-// paused, its newest dump minus the window, so the rows do not age during
-// the pause. Devices without a known dump time are cut at now − window.
+// paused or protected, its newest dump minus the window, so the rows do not
+// age meanwhile. Devices without a known dump time are cut at now − window.
 func portHostsCutoffs(cs CadenceSource, devices []queries.Device, newest map[string]time.Time, now time.Time) map[string]time.Time {
 	cut := make(map[string]time.Time, len(devices))
 	for _, d := range devices {
 		anchor := now
-		if last, ok := newest[d.ID]; ok && cs.Paused(d, now) {
+		if last, ok := newest[d.ID]; ok && frozen(cs, d, now) {
 			anchor = last
 		}
 		cut[d.ID] = anchor.Add(-portHostsWindow(cs, d, now))

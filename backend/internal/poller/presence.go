@@ -60,7 +60,7 @@ func ClientInactiveAfter(db *sql.DB, cs CadenceSource, now time.Time) time.Durat
 	}
 	var slowest time.Duration
 	for _, d := range devices {
-		if d.Status != "online" || cs.Paused(d, now) {
+		if d.Status != "online" || frozen(cs, d, now) { // not read as its cadence says
 			continue
 		}
 		slowest = max(slowest, cs.Interval(d, devclass.TierARP, now))
@@ -118,7 +118,7 @@ func (p *Presence) Away(m *queries.MACLookup) (since time.Time, away bool) {
 		return time.Time{}, false
 	}
 	dev, ok := p.devices[m.L2SeenBy]
-	if !ok || dev.Status != "online" || p.cs.Paused(dev, p.now) {
+	if !ok || dev.Status != "online" || frozen(p.cs, dev, p.now) {
 		return time.Time{}, false
 	}
 	window := portHostsWindow(p.cs, dev, p.now)

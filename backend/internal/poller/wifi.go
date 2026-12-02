@@ -296,7 +296,7 @@ func (wt *WifiTracker) poll(ctx context.Context) {
 			delete(wt.regs, id)
 			continue
 		}
-		if now.Sub(rr.at) > 3*rr.interval && !dev.Paused {
+		if now.Sub(rr.at) > 3*rr.interval && !dev.Frozen() {
 			delete(wt.regs, id)
 			continue
 		}
@@ -384,7 +384,7 @@ func (wt *WifiTracker) poll(ctx context.Context) {
 			state.AbsentSince = time.Time{}
 			continue
 		}
-		if dev, ok := byID[state.Controller]; ok && dev.Paused {
+		if dev, ok := byID[state.Controller]; ok && dev.Frozen() {
 			state.AbsentSince = time.Time{}
 			continue
 		}

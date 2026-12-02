@@ -112,9 +112,13 @@ func deviceSpec(dev queries.Device, cadence CadenceSource, now time.Time) edgepr
 		// HasDetails as the liveness check judged it: board and version.
 		HasDetails: dev.Board != "" && dev.ROSVersion != "",
 		Cadence:    make(map[devclass.Tier]time.Duration),
+		Protect:    protectOf(cadence, dev, now),
 	}
 	if dev.CPUMHzMax != nil {
 		spec.CPUMHzMax = *dev.CPUMHzMax
+	}
+	if dev.MemoryTotal != nil {
+		spec.MemoryTotal = *dev.MemoryTotal
 	}
 	if spec.Paused && dev.PollingPausedUntil != nil {
 		spec.PausedUntil = dev.PollingPausedUntil.UTC()
@@ -237,45 +241,100 @@ func (m *Manager) seamsAt(p devsched.Priority) Seams {
 	return s
 }
 
-// budgetClasses tells the scheduler the class each device is budgeted as
-// (DeviceSpec.BudgetClass: C1 on the light profile or unprobed, a gentler
-// override), from config's device list, read at most every
-// budgetClassesTTL.
-type budgetClasses struct {
+// schedDevices is what the per-device scheduler needs to know of each device:
+// the class it is budgeted as (DeviceSpec.BudgetClass: C1 on the light
+// profile or unprobed, a gentler override), its total memory (protect mode's
+// memory signal) and its name (the protect-mode log lines), from config's
+// device list, read at most every schedDevicesTTL.
+type schedDevices struct {
 	config edgeproto.ConfigSource
 	now    func() time.Time
 
 	mu      sync.Mutex
-	classes map[string]devclass.Class
+	devices map[string]edgeproto.DeviceSpec
 	at      time.Time
 }
 
-// budgetClassesTTL is how long a read of the device list stands: a class
+// schedDevicesTTL is how long a read of the device list stands: a class
 // change, an override or the light profile reaches the budget within it.
-const budgetClassesTTL = 30 * time.Second
+const schedDevicesTTL = 30 * time.Second
 
-// Of is deviceID's budget class; C1 for a device the list does not have, or
-// while the list cannot be read.
-func (b *budgetClasses) Of(deviceID string) devclass.Class {
+// spec is deviceID's spec as last listed; ok is false for a device the list
+// does not have (or while it cannot be read).
+func (b *schedDevices) spec(deviceID string) (edgeproto.DeviceSpec, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := b.now()
-	if b.classes == nil || now.Sub(b.at) >= budgetClassesTTL || now.Before(b.at) {
+	if b.devices == nil || now.Sub(b.at) >= schedDevicesTTL || now.Before(b.at) {
 		devices, err := b.config.Devices()
 		if err == nil {
-			b.classes = make(map[string]devclass.Class, len(devices))
+			b.devices = make(map[string]edgeproto.DeviceSpec, len(devices))
 			for _, d := range devices {
-				b.classes[d.ID] = d.BudgetClass
+				b.devices[d.ID] = d
 			}
 			b.at = now
-		} else if b.classes == nil {
-			log.Printf("devsched: list the devices for their budget classes: %v", err)
+		} else if b.devices == nil {
+			log.Printf("devsched: list the devices: %v", err)
 		}
 	}
-	if c, ok := b.classes[deviceID]; ok {
-		return c.Budgeted()
+	d, ok := b.devices[deviceID]
+	return d, ok
+}
+
+// Of is deviceID's budget class; C1 for a device the list does not have, or
+// while the list cannot be read.
+func (b *schedDevices) Of(deviceID string) devclass.Class {
+	if d, ok := b.spec(deviceID); ok {
+		return d.BudgetClass.Budgeted()
 	}
 	return devclass.C1
+}
+
+// name is what the log calls deviceID.
+func (b *schedDevices) name(deviceID string) string {
+	if d, ok := b.spec(deviceID); ok && d.Name != "" {
+		return d.Name
+	}
+	return deviceID
+}
+
+// protectSamples is the CPU sampler's SampleRecorder with every quiet-window
+// sample also told to the per-device scheduler: protect mode's CPU and
+// memory signals.
+type protectSamples struct {
+	SampleRecorder
+	sched   *devsched.Scheduler
+	devices *schedDevices
+}
+
+// AddSample records the sample and hands it to the scheduler.
+func (p protectSamples) AddSample(deviceID string, t time.Time, s routeros.LoadSample) {
+	p.SampleRecorder.AddSample(deviceID, t, s)
+	var total int64
+	if d, ok := p.devices.spec(deviceID); ok {
+		total = d.MemoryTotal
+	}
+	p.sched.NoteSample(deviceID, t, s.CPULoad, s.FreeMemory, total, s.HasFreeMemory)
+}
+
+// protectTransitions is the scheduler's transition hook: the device-minutes
+// carry the level (rec), and every change is logged.
+func protectTransitions(rec interface {
+	NoteProtect(deviceID string, level devclass.ProtectLevel, t time.Time)
+}, devices *schedDevices) devsched.Transition {
+	return func(deviceID string, from, to devclass.Protect, at time.Time) {
+		rec.NoteProtect(deviceID, to.Level, at)
+		name := devices.name(deviceID)
+		switch {
+		case to.Level > from.Level:
+			log.Printf("devsched: %s enters protect %s: %s", name, to.Level, to.Reason)
+		case to.Level == devclass.ProtectNone:
+			log.Printf("devsched: %s leaves protect %s after %s; its reads get their cadence back group by group, one every %s",
+				name, from.Level, at.Sub(from.Since).Round(time.Second), devclass.ProtectRestoreStep)
+		default:
+			log.Printf("devsched: %s steps down to protect %s: %s", name, to.Level, to.Reason)
+		}
+	}
 }
 
 // externalLeases is the client discovery's external lease source in the

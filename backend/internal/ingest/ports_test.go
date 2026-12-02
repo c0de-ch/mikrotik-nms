@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/mikrotik-nms/backend/internal/database/dbtest"
+	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/edgeproto"
 )
 
@@ -167,5 +168,27 @@ func TestLiveSnapshotIsPublishedOnlyToListeners(t *testing.T) {
 		if slices.Contains(edgeproto.Kinds(), k) {
 			t.Errorf("live kind %q is listed among the stored kinds", k)
 		}
+	}
+}
+
+// A device-minute's protect level is stored with it and read back, and a
+// protected gap says so.
+func TestApplyDeviceMinutesSeenStoresTheProtectLevel(t *testing.T) {
+	db := dbtest.Open(t)
+	addDevices(t, db, "sw")
+	minute := time.Unix(1_800_000_000, 0).UTC().Truncate(time.Minute)
+	devs := edgeproto.Observation{Kind: edgeproto.KindDeviceMinutesSeen, Body: edgeproto.DeviceMinutesSeen{Rows: []edgeproto.DeviceMinute{
+		{DeviceID: "sw", Minute: minute, PolledSeconds: 60, Tier0OK: 1, ProtectLevel: 1},
+		{DeviceID: "sw", Minute: minute.Add(time.Minute), ProtectLevel: 2, GapReason: queries.GapProtected},
+	}}}
+	if err := NewSink(db, nil).Emit(context.Background(), nil, devs); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := queries.ListDeviceMinutes(db, "sw", minute, minute.Add(2*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 || rows[0].ProtectLevel != 1 || rows[1].ProtectLevel != 2 || rows[1].GapReason != "protected" {
+		t.Fatalf("stored minutes = %+v", rows)
 	}
 }

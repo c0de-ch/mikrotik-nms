@@ -1070,8 +1070,9 @@ export type DeviceLoadRange = "1h" | "6h" | "24h" | "7d" | "30d";
 
 // One bucket (a minute up to 24h, an hour beyond). Every measurement is null
 // when it was not taken; gap is null when the device's counters covered the
-// bucket, else why not (paused, unreachable, read_failed, no_session,
-// no_baseline, not_polled, not_covered, or no_data: no row at all).
+// bucket, else why not (paused, protected, unreachable, read_failed,
+// no_session, no_baseline, not_polled, not_covered, or no_data: no row at
+// all).
 export interface DeviceLoadPoint {
   ts: string;
   gap: string | null;

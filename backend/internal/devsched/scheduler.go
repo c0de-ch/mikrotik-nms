@@ -34,6 +34,49 @@ func IsBusy(err error) bool {
 	return errors.As(err, &b)
 }
 
+// ProtectedError refuses a request protect mode does not let through (design
+// 4.5): at L2 everything but the CPU sample, the inventory passes (the
+// diagnose pass among them) and interactive work; at L1 the live streams.
+// Nothing was sent.
+type ProtectedError struct {
+	DeviceID string
+	Level    devclass.ProtectLevel
+}
+
+func (e *ProtectedError) Error() string {
+	return fmt.Sprintf("device %s is in protect mode (%s): the NMS has backed off from it", e.DeviceID, e.Level)
+}
+
+// IsProtected reports a ProtectedError.
+func IsProtected(err error) bool {
+	var p *ProtectedError
+	return errors.As(err, &p)
+}
+
+// refusedAt reports a priority protect level l does not let through.
+func refusedAt(l devclass.ProtectLevel, p Priority) bool {
+	switch l {
+	case devclass.ProtectMinimal:
+		return p == Counters || p == L2State || p == Live
+	case devclass.ProtectShed:
+		return p == Live
+	}
+	return false
+}
+
+// Transition is called when a device's protect level changes, with the state
+// before and after and when it changed. It runs outside the scheduler's lock
+// (it may ask the scheduler, or what asks it, anything), one call at a time
+// and in the order the changes happened.
+type Transition func(deviceID string, from, to devclass.Protect, at time.Time)
+
+// transition is a level change waiting to be told to the hook.
+type transition struct {
+	deviceID string
+	from, to devclass.Protect
+	at       time.Time
+}
+
 // Default deadlines of a request whose turn carries none, by priority: how
 // long it may wait in the device's queue and run.
 var defaultDeadline = map[Priority]time.Duration{
@@ -74,13 +117,28 @@ type ClassOf func(deviceID string) devclass.Class
 
 // Scheduler runs every device's commands through that device's worker. It
 // holds no session and no database: the sessions are those of the
-// DeviceExec / DeviceConnect it wraps, the classes ClassOf's.
+// DeviceExec / DeviceConnect it wraps, the classes ClassOf's — which is never
+// asked under the scheduler's lock, since what answers it (the device list)
+// asks the scheduler for each device's protect state.
 type Scheduler struct {
 	classOf ClassOf
 	clock   Clock
 
-	mu   sync.Mutex
-	devs map[string]*device
+	mu           sync.Mutex
+	devs         map[string]*device
+	onTransition Transition
+	pending      []transition // level changes not yet told to the hook
+
+	// deliverMu serialises the hook's calls, so that they come in order.
+	deliverMu sync.Mutex
+}
+
+// OnTransition installs fn, called at every change of a device's protect
+// level (nil: none). Call before the scheduler is used.
+func (s *Scheduler) OnTransition(fn Transition) {
+	s.mu.Lock()
+	s.onTransition = fn
+	s.mu.Unlock()
 }
 
 // New builds a scheduler; clock nil = the wall clock.
@@ -124,6 +182,7 @@ type device struct {
 	running  bool          // a worker goroutine is alive
 	wake     chan struct{} // a request arrived
 	expected map[string]time.Duration
+	protect  *protectState
 	stats    Stats
 }
 
@@ -134,9 +193,10 @@ type Stats struct {
 	// their total wait.
 	Delayed int
 	Waited  time.Duration
-	// Stale and Busy count the requests dropped and refused.
-	Stale int
-	Busy  int
+	// Stale, Busy and Protected count the requests dropped and refused.
+	Stale     int
+	Busy      int
+	Protected int
 }
 
 // Snapshot is a device's state.
@@ -144,6 +204,7 @@ type Snapshot struct {
 	Class    devclass.Class
 	Balances Balances
 	Queued   int
+	Protect  devclass.Protect
 	Stats    Stats
 }
 
@@ -156,17 +217,68 @@ func (s *Scheduler) Snapshot(deviceID string) (Snapshot, bool) {
 	if d == nil {
 		return Snapshot{}, false
 	}
-	return Snapshot{Class: d.buckets.Class(), Balances: d.buckets.Balances(s.clock.Now()), Queued: len(d.queue), Stats: d.stats}, true
+	now := s.clock.Now()
+	return Snapshot{Class: d.buckets.Class(), Balances: d.buckets.Balances(now), Queued: len(d.queue),
+		Protect: d.protect.view(now), Stats: d.stats}, true
+}
+
+// Protect is deviceID's protect state now, as its schedule applies it; L0
+// for a device the scheduler has not seen.
+func (s *Scheduler) Protect(deviceID string) devclass.Protect {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d := s.devs[deviceID]
+	if d == nil {
+		return devclass.Protect{}
+	}
+	return d.protect.view(s.clock.Now())
+}
+
+// NoteSample tells the scheduler of a quiet-window CPU sample of deviceID
+// taken at at: its CPU load, and — hasMem — its free memory and total memory
+// (total 0 = unknown). Protect mode's CPU and memory signals come from these.
+func (s *Scheduler) NoteSample(deviceID string, at time.Time, cpu int, free, total int64, hasMem bool) {
+	class := s.classOf(deviceID)
+	s.mu.Lock()
+	d := s.deviceLocked(deviceID, at, class)
+	before := d.protect.view(at)
+	if d.protect.noteSample(d.buckets.Class(), at, cpu, free, total, hasMem) {
+		s.transitionLocked(d, before, at)
+	}
+	s.mu.Unlock()
+	s.deliver()
+}
+
+// transitionLocked queues a level change for the hook. s.mu held.
+func (s *Scheduler) transitionLocked(d *device, before devclass.Protect, at time.Time) {
+	if s.onTransition != nil {
+		s.pending = append(s.pending, transition{deviceID: d.id, from: before, to: d.protect.view(at), at: at})
+	}
+}
+
+// deliver tells the hook the queued level changes, in order, outside s.mu.
+// Every path that queues one calls it after unlocking.
+func (s *Scheduler) deliver() {
+	s.deliverMu.Lock()
+	defer s.deliverMu.Unlock()
+	s.mu.Lock()
+	events, hook := s.pending, s.onTransition
+	s.pending = nil
+	s.mu.Unlock()
+	for _, e := range events {
+		hook(e.deviceID, e.from, e.to, e.at)
+	}
 }
 
 // deviceLocked returns deviceID's state, creating it with full buckets, and
-// keeps its class current. s.mu held.
-func (s *Scheduler) deviceLocked(deviceID string, now time.Time) *device {
-	class := s.classOf(deviceID).Budgeted()
+// keeps its class current (class: what ClassOf said, asked before s.mu was
+// taken). s.mu held.
+func (s *Scheduler) deviceLocked(deviceID string, now time.Time, class devclass.Class) *device {
+	class = class.Budgeted()
 	d := s.devs[deviceID]
 	if d == nil {
 		d = &device{id: deviceID, buckets: NewBuckets(class, now), wake: make(chan struct{}, 1),
-			expected: make(map[string]time.Duration)}
+			expected: make(map[string]time.Duration), protect: newProtectState()}
 		s.devs[deviceID] = d
 	} else if d.buckets.Class() != class {
 		d.buckets.SetClass(class, now)
@@ -244,6 +356,7 @@ func (s *Scheduler) submit(ctx context.Context, deviceID string, p Priority, run
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	class := s.classOf(deviceID) // before s.mu: see Scheduler
 	now := s.clock.Now()
 	deadline := now.Add(defaultDeadline[p])
 	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
@@ -253,14 +366,29 @@ func (s *Scheduler) submit(ctx context.Context, deviceID string, p Priority, run
 		done: make(chan result, 1)}
 
 	s.mu.Lock()
-	d := s.deviceLocked(deviceID, now)
+	d := s.deviceLocked(deviceID, now, class)
+	if level := d.protect.level; refusedAt(level, p) {
+		d.stats.Protected++
+		s.mu.Unlock()
+		return nil, &ProtectedError{DeviceID: deviceID, Level: level}
+	}
 	if p == Interactive {
 		// Interactive work runs now or not at all: beyond budget it is
-		// refused at once. (It goes first among what is queued.)
-		if wait := d.buckets.Wait(p, now); wait > 0 {
+		// refused at once. (It goes first among what is queued.) At L1 it
+		// gets interactiveAtL1 commands a minute.
+		wait := d.buckets.Wait(p, now)
+		if d.protect.level == devclass.ProtectShed {
+			if ok, after := d.protect.allowInteractive(now); !ok {
+				wait = max(wait, after)
+			}
+		}
+		if wait > 0 {
 			d.stats.Busy++
 			s.mu.Unlock()
 			return nil, &BusyError{DeviceID: deviceID, RetryAfter: wait}
+		}
+		if d.protect.level == devclass.ProtectShed {
+			d.protect.interactive = append(d.protect.interactive, now)
 		}
 	}
 	d.seq++
@@ -356,6 +484,14 @@ func (s *Scheduler) work(d *device) {
 			s.mu.Unlock()
 			continue
 		}
+		// A level reached while the request waited may not let it through.
+		if level := d.protect.level; refusedAt(level, r.prio) {
+			d.queue = append(d.queue[:i], d.queue[i+1:]...)
+			d.stats.Protected++
+			s.mu.Unlock()
+			r.done <- result{err: &ProtectedError{DeviceID: d.id, Level: level}}
+			continue
+		}
 		wait := d.buckets.Wait(r.prio, now)
 		// A request that cannot start before its deadline, less what its
 		// command takes, is dropped now rather than run late.
@@ -403,7 +539,20 @@ func (s *Scheduler) work(d *device) {
 		} else {
 			d.expected[r.command] = max(wall, 0)
 		}
+		// Protect mode learns from the scheduled reads: how long each took
+		// against what it usually takes, and whether it ran past its
+		// deadline (a command that only waited for the session says nothing
+		// about the device). Interactive work does not count.
+		if r.prio != Interactive {
+			before := d.protect.view(end)
+			var te *routeros.TimeoutError
+			expired := errors.As(err, &te) && !te.Queued
+			if d.protect.noteCommand(d.buckets.Class(), r.command, wall, expired, end) {
+				s.transitionLocked(d, before, end)
+			}
+		}
 		s.mu.Unlock()
+		s.deliver()
 		r.done <- result{reply: reply, err: err}
 	}
 }

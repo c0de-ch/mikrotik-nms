@@ -12,6 +12,9 @@ import (
 const (
 	// GapPaused: an admin pause was in force.
 	GapPaused = "paused"
+	// GapProtected: protect mode had backed off to L2 — nothing but the
+	// liveness check and the CPU sample ran (design 4.5).
+	GapProtected = "protected"
 	// GapUnreachable: the liveness check did not see the device up at any
 	// time in the minute.
 	GapUnreachable = "unreachable"
@@ -39,7 +42,10 @@ type DeviceMinute struct {
 	Tier0OK    int64 // Tier 0 reads that succeeded in the minute
 	ReachableS int64 // seconds the liveness check saw the device up
 	Paused     bool
-	GapReason  string // "" (NULL) when covered
+	// ProtectLevel is the highest protect level of the minute (0 L0, 1 L1,
+	// 2 L2); always 0 without the per-device scheduler.
+	ProtectLevel int64
+	GapReason    string // "" (NULL) when covered
 	// Quiet-window CPU samples: CPUSum and CPUMax are meaningful while
 	// CPUSamples > 0 (stored NULL otherwise).
 	CPUSum, CPUSamples, CPUMax int64
@@ -86,10 +92,10 @@ func UpsertDeviceMinutes(db DBTX, rows []DeviceMinute) error {
 // upsertDeviceMinuteRows writes rows, stopping at the first it cannot store.
 func upsertDeviceMinuteRows(db DBTX, rows []DeviceMinute) error {
 	stmt, err := db.Prepare(
-		`INSERT OR REPLACE INTO device_minutes (device_id, bucket, polled_s, tier0_ok, reachable_s, paused, gap_reason,
+		`INSERT OR REPLACE INTO device_minutes (device_id, bucket, polled_s, tier0_ok, reachable_s, paused, protect_level, gap_reason,
 		    cpu_sum, cpu_samples, cpu_max, cpu_post, free_memory_min, uptime_s, rebooted,
 		    nms_cmds, nms_wall_ms, nms_rows, nms_timeouts, nms_reconnects)
-		 SELECT ?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+		 SELECT ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
 		 WHERE EXISTS (SELECT 1 FROM devices WHERE id = ?)`)
 	if err != nil {
 		return err
@@ -99,7 +105,7 @@ func upsertDeviceMinuteRows(db DBTX, rows []DeviceMinute) error {
 	for _, r := range rows {
 		sampled := r.CPUSamples > 0
 		if _, err := stmt.Exec(
-			r.DeviceID, r.Bucket.UTC().Truncate(time.Minute).Unix(), r.PolledS, r.Tier0OK, r.ReachableS, boolInt(r.Paused), r.GapReason,
+			r.DeviceID, r.Bucket.UTC().Truncate(time.Minute).Unix(), r.PolledS, r.Tier0OK, r.ReachableS, boolInt(r.Paused), r.ProtectLevel, r.GapReason,
 			nullIf(sampled, r.CPUSum), r.CPUSamples, nullIf(sampled, r.CPUMax), r.CPUPost, r.FreeMemoryMin, r.UptimeS, boolInt(r.Rebooted),
 			r.NMSCmds, r.NMSWallMs, r.NMSRows, r.NMSTimeouts, r.NMSReconnects,
 			r.DeviceID,
@@ -110,7 +116,7 @@ func upsertDeviceMinuteRows(db DBTX, rows []DeviceMinute) error {
 	return nil
 }
 
-const deviceMinuteColumns = `device_id, bucket, polled_s, tier0_ok, reachable_s, paused, COALESCE(gap_reason, ''),
+const deviceMinuteColumns = `device_id, bucket, polled_s, tier0_ok, reachable_s, paused, protect_level, COALESCE(gap_reason, ''),
 	COALESCE(cpu_sum, 0), cpu_samples, COALESCE(cpu_max, 0), cpu_post, free_memory_min, uptime_s, rebooted,
 	nms_cmds, nms_wall_ms, nms_rows, nms_timeouts, nms_reconnects`
 
@@ -124,7 +130,7 @@ func listDeviceMinutes(db *sql.DB, query string, args ...any) ([]DeviceMinute, e
 	for rows.Next() {
 		var m DeviceMinute
 		var bucket int64
-		if err := rows.Scan(&m.DeviceID, &bucket, &m.PolledS, &m.Tier0OK, &m.ReachableS, &m.Paused, &m.GapReason,
+		if err := rows.Scan(&m.DeviceID, &bucket, &m.PolledS, &m.Tier0OK, &m.ReachableS, &m.Paused, &m.ProtectLevel, &m.GapReason,
 			&m.CPUSum, &m.CPUSamples, &m.CPUMax, &m.CPUPost, &m.FreeMemoryMin, &m.UptimeS, &m.Rebooted,
 			&m.NMSCmds, &m.NMSWallMs, &m.NMSRows, &m.NMSTimeouts, &m.NMSReconnects); err != nil {
 			return nil, err

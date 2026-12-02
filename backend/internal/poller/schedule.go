@@ -2,6 +2,7 @@ package poller
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mikrotik-nms/backend/internal/database/queries"
@@ -17,6 +18,17 @@ import (
 type ScheduleRegistry struct {
 	mu   sync.Mutex
 	next map[string]map[devclass.Tier]time.Time
+	// protect is where Polling learns a device's protect state (nil: none,
+	// the per-device scheduler is off).
+	protect atomic.Pointer[func(deviceID string) devclass.Protect]
+}
+
+// UseProtect makes Polling report each device's protect state as fn has it
+// (the per-device scheduler's).
+func (r *ScheduleRegistry) UseProtect(fn func(deviceID string) devclass.Protect) {
+	if r != nil && fn != nil {
+		r.protect.Store(&fn)
+	}
 }
 
 // NewScheduleRegistry returns an empty registry (tests; the loops publish into
@@ -87,13 +99,30 @@ func (r *ScheduleRegistry) Retain(keep map[string]bool) {
 }
 
 // Polling is dev's polling view for the API: the effective class and profile,
-// the pause in force, and the next run of every scheduled read, to the second.
-// A paused device lists none: until the pause ends only liveness runs.
+// the pause in force, protect mode while it backs off or the device's reads
+// are still getting their cadence back, and the next run of every scheduled
+// read, to the second. A paused device lists none: until the pause ends only
+// liveness runs.
 func (r *ScheduleRegistry) Polling(dev queries.Device, now time.Time) *queries.DevicePolling {
 	p := &queries.DevicePolling{
 		Class:    dev.EffectiveClass(),
 		Profile:  dev.Profile(),
 		NextRuns: map[string]time.Time{},
+	}
+	if r != nil {
+		if fn := r.protect.Load(); fn != nil {
+			if pr := (*fn)(dev.ID); pr.Protected() || pr.Restoring {
+				view := &queries.DeviceProtect{Level: pr.Level.String(), Reason: pr.Reason, Restoring: pr.Restoring}
+				if !pr.Since.IsZero() {
+					since := pr.Since.UTC().Truncate(time.Second)
+					view.Since = &since
+				}
+				if pr.Restoring {
+					view.RestoredGroups, view.Groups = pr.Restored, devclass.RestoreGroups()
+				}
+				p.Protect = view
+			}
+		}
 	}
 	if dev.PollingPaused(now) {
 		until := dev.PollingPausedUntil.UTC()

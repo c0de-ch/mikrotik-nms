@@ -93,7 +93,7 @@ func DeviceMinuteRow(m edgeproto.DeviceMinute) queries.DeviceMinute {
 	return queries.DeviceMinute{
 		DeviceID: m.DeviceID, Bucket: m.Minute,
 		PolledS: m.PolledSeconds, Tier0OK: m.Tier0OK, ReachableS: m.ReachableSeconds,
-		Paused: m.Paused, GapReason: m.GapReason,
+		Paused: m.Paused, ProtectLevel: m.ProtectLevel, GapReason: m.GapReason,
 		CPUSum: m.CPUSum, CPUSamples: m.CPUSamples, CPUMax: m.CPUMax,
 		CPUPost: nullInt(m.CPUPost), FreeMemoryMin: nullInt(m.FreeMemoryMin), UptimeS: nullInt(m.UptimeSeconds),
 		Rebooted: m.Rebooted,

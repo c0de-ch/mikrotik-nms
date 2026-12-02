@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mikrotik-nms/backend/internal/config"
@@ -60,21 +61,46 @@ const (
 // hands it to every loop; tests substitute a stub.
 type CadenceSource interface {
 	// Interval is the interval tier runs at on dev: the class cadence
-	// floored by the fleet setting; 0 when the device's plan has no such
-	// read. It ignores the pause on purpose — staleness rules need the
-	// cadence the rows were written at, paused or not.
+	// floored by the fleet setting, stretched while protect mode stretches
+	// it (devclass.Protect.Interval); 0 when the device's plan has no such
+	// read. It ignores the pause and protect mode's suspensions on purpose
+	// — staleness rules need the cadence the rows were written at, paused or
+	// not.
 	Interval(dev queries.Device, tier devclass.Tier, now time.Time) time.Duration
 	// Paused reports an admin pause in force at now.
 	Paused(dev queries.Device, now time.Time) bool
 }
 
 // runInterval is the interval a loop schedules tier at: Interval, or 0 (the
-// tier does not run) while the device is paused.
+// tier does not run) while the device is paused or protect mode suspends the
+// tier.
 func runInterval(cs CadenceSource, dev queries.Device, tier devclass.Tier, now time.Time) time.Duration {
-	if cs.Paused(dev, now) {
+	if cs.Paused(dev, now) || protectOf(cs, dev, now).Suspends(tier) {
 		return 0
 	}
 	return cs.Interval(dev, tier, now)
+}
+
+// protectSource is a CadenceSource that knows protect mode (the manager's,
+// with the per-device scheduler on).
+type protectSource interface {
+	Protect(dev queries.Device, now time.Time) devclass.Protect
+}
+
+// protectOf is dev's protect state at now as cs knows it: L0 for a
+// CadenceSource without protect mode.
+func protectOf(cs CadenceSource, dev queries.Device, now time.Time) devclass.Protect {
+	if ps, ok := cs.(protectSource); ok {
+		return ps.Protect(dev, now)
+	}
+	return devclass.Protect{}
+}
+
+// frozen reports whether dev's rows do not age at now: nobody reads the
+// device as its cadence says — an admin pause, or protect mode at L1 or L2
+// (design 4.5: the device's rows do not age while it is protected).
+func frozen(cs CadenceSource, dev queries.Device, now time.Time) bool {
+	return cs.Paused(dev, now) || protectOf(cs, dev, now).Protected()
 }
 
 // floors resolves the fleet-wide interval that floors each tier from the app
@@ -227,14 +253,44 @@ func secondsOr(v string, def time.Duration) time.Duration {
 	return maxFloor
 }
 
-// classCadence is the production CadenceSource: the per-class plan, floored.
-type classCadence struct{ floors *floors }
+// classCadence is the production CadenceSource: the per-class plan, floored,
+// under protect mode when the per-device scheduler judges it.
+type classCadence struct {
+	floors  *floors
+	protect *protectHook
+}
+
+// protectHook is where classCadence learns each device's protect state: the
+// per-device scheduler's, once the manager installs it (useProtect); none
+// before.
+type protectHook struct {
+	fn atomic.Pointer[func(deviceID string) devclass.Protect]
+}
+
+func (h *protectHook) of(deviceID string) devclass.Protect {
+	if h == nil {
+		return devclass.Protect{}
+	}
+	if fn := h.fn.Load(); fn != nil {
+		return (*fn)(deviceID)
+	}
+	return devclass.Protect{}
+}
+
+// useProtect makes cs — the manager's NewCadence — apply protect mode as fn
+// reports it. A CadenceSource of another kind is left as it is.
+func useProtect(cs CadenceSource, fn func(deviceID string) devclass.Protect) {
+	if c, ok := cs.(classCadence); ok && c.protect != nil {
+		c.protect.fn.Store(&fn)
+	}
+}
 
 // NewCadence returns the CadenceSource every loop shares: per device and tier
 // max(devclass.EffectiveInterval(effective class, profile, tier), the fleet
-// floor). cfg supplies the env floors (nil = their defaults).
+// floor), under protect mode once the manager installs it. cfg supplies the
+// env floors (nil = their defaults).
 func NewCadence(db *sql.DB, cfg *config.Config) CadenceSource {
-	return classCadence{floors: newFloors(db, cfg)}
+	return classCadence{floors: newFloors(db, cfg), protect: &protectHook{}}
 }
 
 func (c classCadence) Interval(dev queries.Device, tier devclass.Tier, now time.Time) time.Duration {
@@ -242,7 +298,13 @@ func (c classCadence) Interval(dev queries.Device, tier devclass.Tier, now time.
 	if iv <= 0 {
 		return 0
 	}
-	return max(iv, c.floors.of(tier, now))
+	return c.protect.of(dev.ID).Interval(tier, max(iv, c.floors.of(tier, now)))
+}
+
+// Protect is dev's protect state (L0 until the manager installs protect
+// mode).
+func (c classCadence) Protect(dev queries.Device, _ time.Time) devclass.Protect {
+	return c.protect.of(dev.ID)
 }
 
 func (c classCadence) Paused(dev queries.Device, now time.Time) bool {
@@ -336,6 +398,22 @@ func (p *pauseNotices) skipUntil(consumer, deviceID, name string, until time.Tim
 	p.mu.Unlock()
 	log.Printf("poller: %s skips %s while its polling is paused (until %s)",
 		consumer, name, until.Format(time.RFC3339))
+}
+
+// skipProtected is skipUntil for a device protect mode backs off from: logged
+// once per episode (by when the device entered its level).
+func (p *pauseNotices) skipProtected(consumer, deviceID, name string, pr devclass.Protect) {
+	key := consumer + "|protect|" + deviceID
+	since := pr.Since.UTC()
+	p.mu.Lock()
+	if prev, ok := p.seen[key]; ok && prev.Equal(since) {
+		p.mu.Unlock()
+		return
+	}
+	p.seen[key] = since
+	p.mu.Unlock()
+	log.Printf("poller: %s skips %s while it is protected (%s since %s: %s)",
+		consumer, name, pr.Level, since.Format(time.RFC3339), pr.Reason)
 }
 
 // adoptedKey marks a database whose once-dead settings were adopted.

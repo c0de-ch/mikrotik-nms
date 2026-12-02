@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/mikrotik-nms/backend/internal/database/queries"
+	"github.com/mikrotik-nms/backend/internal/devclass"
 	"github.com/mikrotik-nms/backend/internal/edgeproto"
 	"github.com/mikrotik-nms/backend/internal/routeros"
 )
@@ -100,6 +101,17 @@ type loadDevice struct {
 
 	latest    CPUReading
 	hasLatest bool
+
+	// protect are the device's protect-level changes, oldest first: the one
+	// in force before the window minutes are still built for, and every one
+	// since (NoteProtect).
+	protect []protectMark
+}
+
+// protectMark is a protect-level change: the level from at on.
+type protectMark struct {
+	at    time.Time
+	level devclass.ProtectLevel
 }
 
 // LoadRecorder aggregates, per device and minute, the NMS's own commands
@@ -231,6 +243,44 @@ func (r *LoadRecorder) NotePaused(deviceID string, t time.Time) {
 	r.mu.Lock()
 	r.minuteLocked(deviceID, t).paused = true
 	r.mu.Unlock()
+}
+
+// NoteProtect records that deviceID's protect level became level at t (the
+// per-device scheduler's transitions). A minute's row carries the highest
+// level in force during it; a minute without counter coverage at L2 is a
+// protected gap.
+func (r *LoadRecorder) NoteProtect(deviceID string, level devclass.ProtectLevel, t time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	d := r.deviceLocked(deviceID)
+	d.protect = append(d.protect, protectMark{at: t, level: level})
+	// Forget what no minute still to be built can need: keep the last change
+	// before the backfill window and everything after it.
+	cut := t.Add(-maxLoadBackfill - time.Minute)
+	for len(d.protect) > 1 && !d.protect[1].at.After(cut) {
+		d.protect = d.protect[1:]
+	}
+}
+
+// protectInLocked is the highest protect level in force during [from,
+// from+1 min) on d (nil: L0). r.mu held.
+func protectInLocked(d *loadDevice, from time.Time) devclass.ProtectLevel {
+	if d == nil {
+		return devclass.ProtectNone
+	}
+	to := from.Add(time.Minute)
+	level := devclass.ProtectNone
+	for _, m := range d.protect {
+		if !m.at.Before(to) {
+			break
+		}
+		if !m.at.After(from) {
+			level = m.level // in force at the minute's start (the latest such change wins)
+			continue
+		}
+		level = max(level, m.level) // a change within the minute
+	}
+	return level
 }
 
 // NoteLiveness records a liveness check of deviceID at t. A result stands
@@ -410,7 +460,7 @@ func (r *LoadRecorder) MinuteRows(through time.Time, coverage []DeviceMinuteCove
 	for m := from; m.Before(through); m = m.Add(time.Minute) {
 		accs := r.minutes[m.Unix()]
 		for _, id := range devices {
-			rows = append(rows, deviceMinuteRow(id, m, accs[id], cov[covKey{m.Unix(), id}]))
+			rows = append(rows, deviceMinuteRow(id, m, accs[id], cov[covKey{m.Unix(), id}], protectInLocked(r.devs[id], m)))
 		}
 	}
 	r.flushedThrough = through
@@ -430,8 +480,10 @@ func (r *LoadRecorder) MinuteRows(through time.Time, coverage []DeviceMinuteCove
 }
 
 // deviceMinuteRow builds one row from what the recorder accumulated (acc, nil
-// = nothing happened) and the collector's Tier 0 coverage of the minute.
-func deviceMinuteRow(deviceID string, minute time.Time, acc *loadMinute, cov DeviceMinuteCoverage) edgeproto.DeviceMinute {
+// = nothing happened), the collector's Tier 0 coverage of the minute and the
+// highest protect level in force during it.
+func deviceMinuteRow(deviceID string, minute time.Time, acc *loadMinute, cov DeviceMinuteCoverage,
+	protect devclass.ProtectLevel) edgeproto.DeviceMinute {
 	if acc == nil {
 		acc = &loadMinute{}
 	}
@@ -442,6 +494,7 @@ func deviceMinuteRow(deviceID string, minute time.Time, acc *loadMinute, cov Dev
 		Tier0OK:          int64(cov.Reads),
 		ReachableSeconds: wholeSeconds(acc.reachable),
 		Paused:           acc.paused,
+		ProtectLevel:     int64(protect),
 		CPUSum:           acc.cpuSum, CPUSamples: acc.cpuSamples, CPUMax: acc.cpuMax,
 		CPUPost: nullable(acc.cpuPost), FreeMemoryMin: nullable(acc.freeMin), UptimeSeconds: nullable(acc.uptime),
 		Rebooted: acc.rebooted,
@@ -454,6 +507,8 @@ func deviceMinuteRow(deviceID string, minute time.Time, acc *loadMinute, cov Dev
 	switch {
 	case acc.paused:
 		row.GapReason = queries.GapPaused
+	case protect >= devclass.ProtectMinimal:
+		row.GapReason = queries.GapProtected
 	case acc.liveKnown && row.ReachableSeconds == 0:
 		row.GapReason = queries.GapUnreachable
 	case cov.Failed > 0:
