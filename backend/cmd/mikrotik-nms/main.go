@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -15,6 +16,8 @@ import (
 	"github.com/mikrotik-nms/backend/internal/crypto"
 	"github.com/mikrotik-nms/backend/internal/database"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
+	"github.com/mikrotik-nms/backend/internal/edgehub"
+	"github.com/mikrotik-nms/backend/internal/edgelink"
 	"github.com/mikrotik-nms/backend/internal/flow"
 	"github.com/mikrotik-nms/backend/internal/icmpprobe"
 	"github.com/mikrotik-nms/backend/internal/mailer"
@@ -186,9 +189,35 @@ func main() {
 	router := api.NewRouter(db, hub, cfg, pool, nil, pollerMgr.PortStats(), flows, pollerMgr.Cadence(), pollerMgr.ClientRefresh(), pollerMgr.Audit(),
 		pollerMgr.HostProbe(), pollerMgr.Scheduling())
 
+	// Central's end of the edge link (MIKROTIK_NMS_EDGE_TOKENS): the
+	// endpoint an edge posts its records to, next to the browsers' API.
+	handler := http.Handler(router)
+	if len(cfg.EdgeTokens) > 0 {
+		if !cfg.EdgeOutboxEnabled() {
+			// A database copied from an edge carries that edge's outbox:
+			// it says where the edge's stream continues.
+			// Without that point central would take everything the edge
+			// still holds as new, and store it twice: no start then.
+			if stream, adopted, err := queries.AdoptCopiedOutbox(db, time.Now()); err != nil {
+				log.Fatalf("edge link: this database holds an edge's outbox, and the point its stream continues from "+
+					"could not be taken from it: %v", err)
+			} else if adopted {
+				log.Printf("edge link: this database came from edge %s: its stream (epoch %s) continues after record %d",
+					stream.EdgeID, stream.Epoch, stream.AppliedSeq)
+			}
+		}
+		handler = edgehub.New(db, hub, cfg.EdgeTokens).Before(router)
+		edges := make([]string, 0, len(cfg.EdgeTokens))
+		for id := range cfg.EdgeTokens {
+			edges = append(edges, id)
+		}
+		slices.Sort(edges)
+		log.Printf("edge link: taking records from %s", strings.Join(edges, ", "))
+	}
+
 	srv := &http.Server{
 		Addr:         cfg.Listen,
-		Handler:      router,
+		Handler:      handler,
 		ReadTimeout:  15 * time.Second,
 		WriteTimeout: 15 * time.Second,
 		IdleTimeout:  60 * time.Second,
@@ -197,6 +226,12 @@ func main() {
 	// Graceful shutdown
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// The edge's end (MIKROTIK_NMS_CENTRAL_URL): what the outbox holds goes
+	// to central, until the process stops.
+	if cfg.CentralURL != "" {
+		go edgelink.New(db, cfg.CentralURL, cfg.EdgeID, cfg.EdgeToken).Run(ctx)
+	}
 
 	go func() {
 		log.Printf("MikroTik NMS listening on %s", cfg.Listen)

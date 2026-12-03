@@ -527,3 +527,96 @@ func TestEdgeOutbox(t *testing.T) {
 		}
 	}
 }
+
+// The edge's end of the link: central's address needs the outbox it sends
+// and a token to show, and is an address, not an endpoint.
+func TestCentralURL(t *testing.T) {
+	const token = "a-token-of-thirty-two-characters!!"
+	t.Setenv("MIKROTIK_NMS_JWT_SECRET", "test-secret")
+	t.Setenv("MIKROTIK_NMS_POLLERS", "")
+	t.Setenv("MIKROTIK_NMS_EDGE_ID", "k1m")
+	t.Setenv("MIKROTIK_NMS_EDGE_OUTBOX", "on")
+	t.Setenv("MIKROTIK_NMS_EDGE_TOKEN", token)
+
+	// Unset: an edge that keeps its outbox and sends nothing.
+	t.Setenv("MIKROTIK_NMS_CENTRAL_URL", "")
+	if cfg, err := Load(); err != nil || cfg.CentralURL != "" {
+		t.Fatalf("no central: %q, %v", cfg.CentralURL, err)
+	}
+	for value, want := range map[string]string{
+		"https://central.example":       "https://central.example",
+		" https://central.example/ ":    "https://central.example",
+		"https://central.example:8443/": "https://central.example:8443",
+		"http://127.0.0.1:8080":         "http://127.0.0.1:8080",
+	} {
+		t.Setenv("MIKROTIK_NMS_CENTRAL_URL", value)
+		cfg, err := Load()
+		if err != nil || cfg.CentralURL != want || cfg.EdgeToken != token {
+			t.Errorf("MIKROTIK_NMS_CENTRAL_URL=%q: %q, %v; want %q", value, cfg.CentralURL, err, want)
+		}
+	}
+	for _, bad := range []string{"central.example", "ftp://central.example", "https://", "https://central.example/api/edge/v1/records",
+		"https://central.example?x=1"} {
+		t.Setenv("MIKROTIK_NMS_CENTRAL_URL", bad)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "MIKROTIK_NMS_CENTRAL_URL") {
+			t.Errorf("MIKROTIK_NMS_CENTRAL_URL=%q: %v, want it refused", bad, err)
+		}
+	}
+
+	t.Setenv("MIKROTIK_NMS_CENTRAL_URL", "https://central.example")
+	// Nothing to send without the outbox.
+	t.Setenv("MIKROTIK_NMS_EDGE_OUTBOX", "off")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "MIKROTIK_NMS_EDGE_OUTBOX") {
+		t.Errorf("central without the outbox: %v, want the outbox asked for", err)
+	}
+	t.Setenv("MIKROTIK_NMS_EDGE_OUTBOX", "on")
+	// And nothing to show central without a token worth the name.
+	for _, bad := range []string{"", "short", strings.Repeat("a", MinEdgeTokenLen-1)} {
+		t.Setenv("MIKROTIK_NMS_EDGE_TOKEN", bad)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "MIKROTIK_NMS_EDGE_TOKEN") {
+			t.Errorf("MIKROTIK_NMS_EDGE_TOKEN of %d characters: %v, want it refused", len(bad), err)
+		}
+	}
+}
+
+// Central's end: the edges it takes records from, each with a token of its
+// own. A list that is not exactly that is a startup error — never a
+// narrower or a wider one than was written.
+func TestEdgeTokens(t *testing.T) {
+	a, b := strings.Repeat("a", MinEdgeTokenLen), strings.Repeat("b", MinEdgeTokenLen)
+	t.Setenv("MIKROTIK_NMS_JWT_SECRET", "test-secret")
+	t.Setenv("MIKROTIK_NMS_POLLERS", "")
+
+	t.Setenv("MIKROTIK_NMS_EDGE_TOKENS", "")
+	if cfg, err := Load(); err != nil || len(cfg.EdgeTokens) != 0 {
+		t.Fatalf("no tokens: %v, %v", cfg.EdgeTokens, err)
+	}
+	t.Setenv("MIKROTIK_NMS_EDGE_TOKENS", " k1m = "+a+" , site-2="+b+",")
+	cfg, err := Load()
+	if err != nil || len(cfg.EdgeTokens) != 2 || cfg.EdgeTokens["k1m"] != a || cfg.EdgeTokens["site-2"] != b {
+		t.Fatalf("two edges: %v, %v", cfg.EdgeTokens, err)
+	}
+	// A token may hold an equals sign (base64 padding).
+	t.Setenv("MIKROTIK_NMS_EDGE_TOKENS", "k1m="+a+"==")
+	if cfg, err := Load(); err != nil || cfg.EdgeTokens["k1m"] != a+"==" {
+		t.Errorf("a token ending in ==: %v, %v", cfg.EdgeTokens, err)
+	}
+	for name, bad := range map[string]string{
+		"no token":             "k1m",
+		"no edge":              "=" + a,
+		"a name no edge has":   "K1M=" + a,
+		"a short token":        "k1m=" + a[1:],
+		"an edge named twice":  "k1m=" + a + ",k1m=" + b,
+		"one token, two edges": "k1m=" + a + ",site2=" + a,
+	} {
+		t.Setenv("MIKROTIK_NMS_EDGE_TOKENS", bad)
+		_, err := Load()
+		if err == nil || !strings.Contains(err.Error(), "MIKROTIK_NMS_EDGE_TOKENS") {
+			t.Errorf("%s: %v, want it refused", name, err)
+		}
+		// A refusal never repeats a token.
+		if err != nil && (strings.Contains(err.Error(), a) || strings.Contains(err.Error(), b)) {
+			t.Errorf("%s: the error repeats a token: %v", name, err)
+		}
+	}
+}

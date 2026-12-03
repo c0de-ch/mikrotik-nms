@@ -126,10 +126,36 @@ func OutboxLastSeq(db DBTX) (int64, error) {
 	return seq, err
 }
 
+// AdvanceOutbox moves the outbox's numbering on: the next record gets a
+// number above to. It never moves back. A start calls it with the clock in
+// microseconds, so that a number is never given out twice — not even by a
+// database that was restored from a backup, whose own count stands where it
+// stood when the backup was taken while central may hold what was numbered
+// after it. What the restored database numbers anew then lies above
+// everything it numbered before, and central takes it as new.
+func AdvanceOutbox(db DBTX, to int64) error {
+	return inOwnTx(db, func(tx DBTX) error {
+		if _, err := tx.Exec(`INSERT INTO sqlite_sequence (name, seq) SELECT 'edge_outbox', ?
+			WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'edge_outbox')`, to); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`UPDATE sqlite_sequence SET seq = ? WHERE name = 'edge_outbox' AND seq < ?`, to, to)
+		return err
+	})
+}
+
 // AckOutbox records that central has confirmed every record up to seq. It
 // never moves back.
 func AckOutbox(db DBTX, seq int64) error {
 	_, err := db.Exec(`UPDATE edge_outbox_meta SET acked_seq = MAX(acked_seq, ?) WHERE id = 1`, seq)
+	return err
+}
+
+// RewindOutbox moves what central has confirmed back to seq: central said
+// it holds the stream only up to there (it came back from a backup). The
+// records after seq that the outbox still has are sent again.
+func RewindOutbox(db DBTX, seq int64) error {
+	_, err := db.Exec(`UPDATE edge_outbox_meta SET acked_seq = ? WHERE id = 1 AND acked_seq > ?`, seq, seq)
 	return err
 }
 

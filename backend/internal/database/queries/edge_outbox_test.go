@@ -200,3 +200,88 @@ func TestOutboxLastSeqOfANewOutbox(t *testing.T) {
 		t.Fatalf("last = %d, %v", last, err)
 	}
 }
+
+// The numbering moves on and never back: after a start that moved it past
+// the clock, a record gets a number no record had before — whatever the
+// database's own count was.
+func TestAdvanceOutbox(t *testing.T) {
+	db := dbtest.Open(t)
+	at := time.Unix(1_767_700_000, 0)
+	next := func() int64 {
+		t.Helper()
+		if err := AppendOutbox(db, [][]byte{[]byte("r")}, at); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := OutboxBatch(db, 0, 1000, 1<<20)
+		if err != nil || len(rows) == 0 {
+			t.Fatalf("outbox: %v, %v", rows, err)
+		}
+		return rows[len(rows)-1].Seq
+	}
+	// Before any record: the first one is numbered after the move.
+	if err := AdvanceOutbox(db, 1000); err != nil {
+		t.Fatal(err)
+	}
+	if got := next(); got != 1001 {
+		t.Fatalf("the first record after moving to 1000 is %d, want 1001", got)
+	}
+	if got := next(); got != 1002 {
+		t.Fatalf("the next record is %d, want 1002", got)
+	}
+	// Never back — also not once the records it numbered are trimmed, and
+	// the table itself no longer says how far the numbering went.
+	if _, err := db.Exec(`DELETE FROM edge_outbox`); err != nil {
+		t.Fatal(err)
+	}
+	if err := AdvanceOutbox(db, 10); err != nil {
+		t.Fatal(err)
+	}
+	if got := next(); got != 1003 {
+		t.Fatalf("after a move back to 10 the next record is %d, want 1003", got)
+	}
+	// Not to where it stands either.
+	if err := AdvanceOutbox(db, 1003); err != nil {
+		t.Fatal(err)
+	}
+	if got := next(); got != 1004 {
+		t.Fatalf("after a move to where it stands the next record is %d, want 1004", got)
+	}
+	if err := AdvanceOutbox(db, 5000); err != nil {
+		t.Fatal(err)
+	}
+	if got := next(); got != 5001 {
+		t.Fatalf("after moving on to 5000 the next record is %d, want 5001", got)
+	}
+	if last, err := OutboxLastSeq(db); err != nil || last != 5001 {
+		t.Errorf("last number = %d (%v), want 5001", last, err)
+	}
+}
+
+// Central said it holds less than it once confirmed: the confirmation goes
+// back to there — and only back.
+func TestRewindOutbox(t *testing.T) {
+	db := dbtest.Open(t)
+	if _, err := EnsureOutbox(db, "k1m", func() string { return "e1" }); err != nil {
+		t.Fatal(err)
+	}
+	if err := AckOutbox(db, 40); err != nil {
+		t.Fatal(err)
+	}
+	acked := func() int64 {
+		t.Helper()
+		meta, _, err := GetOutboxMeta(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return meta.AckedSeq
+	}
+	if err := RewindOutbox(db, 25); err != nil || acked() != 25 {
+		t.Fatalf("rewound to 25: %d, %v", acked(), err)
+	}
+	if err := RewindOutbox(db, 30); err != nil || acked() != 25 {
+		t.Fatalf("a rewind to 30 from 25 moved the confirmation to %d (%v): it only goes back", acked(), err)
+	}
+	if err := RewindOutbox(db, 0); err != nil || acked() != 0 {
+		t.Fatalf("rewound to 0: %d, %v", acked(), err)
+	}
+}

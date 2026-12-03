@@ -85,6 +85,51 @@ func TestManagerKeepsWhatItsLoopsReport(t *testing.T) {
 	}
 }
 
+// A start numbers the outbox from the clock on: what is kept after it has a
+// number above every number a start before it could have given out — also
+// when the database was put back to an earlier state in between.
+func TestAStartNumbersTheOutboxFromTheClock(t *testing.T) {
+	at := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	db := pollerTestDB(t)
+	mustCreateDevice(t, db, &queries.Device{ID: "r", Identity: "r", Address: "192.0.2.12", Status: "online"})
+	cfg := pollingOffConfig()
+	cfg.FlowListen, cfg.EdgeOutbox, cfg.EdgeID = nil, config.EdgeOutboxOn, "k1m"
+	lastSeq := func() int64 {
+		t.Helper()
+		rows, err := queries.OutboxBatch(db, 0, 10000, 1<<30)
+		if err != nil || len(rows) == 0 {
+			t.Fatalf("outbox: %d rows, %v", len(rows), err)
+		}
+		return rows[len(rows)-1].Seq
+	}
+
+	before := time.Now().UnixMicro()
+	m := NewManager(db, routeros.NewPool(), ws.NewHub(), cfg)
+	if err := m.seams.Sink.Emit(context.Background(), nil, loadSeen("r", at)); err != nil {
+		t.Fatal(err)
+	}
+	first := lastSeq()
+	if first <= before || first > time.Now().UnixMicro()+1 {
+		t.Fatalf("the first record after a start is numbered %d, want just above the clock in microseconds (%d)", first, before)
+	}
+
+	// The database is put back to before that record, and the NMS started
+	// again: the next record is not numbered as the lost one was.
+	if _, err := db.Exec(`DELETE FROM edge_outbox`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE sqlite_sequence SET seq = 0 WHERE name = 'edge_outbox'`); err != nil {
+		t.Fatal(err)
+	}
+	m = NewManager(db, routeros.NewPool(), ws.NewHub(), cfg)
+	if err := m.seams.Sink.Emit(context.Background(), nil, loadSeen("r", at)); err != nil {
+		t.Fatal(err)
+	}
+	if again := lastSeq(); again <= first {
+		t.Errorf("after the database was put back and the NMS restarted, a record is numbered %d — not above %d, which central may hold", again, first)
+	}
+}
+
 // What an admin's firmware action reads is reported outside the loops; with
 // the outbox on central learns of it all the same.
 func TestFirmwareRereadIsKeptForCentral(t *testing.T) {
