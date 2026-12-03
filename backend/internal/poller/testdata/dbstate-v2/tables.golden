@@ -48,7 +48,7 @@ wifi_history                 5 rows  WifiTracker.store (the tick's history) → 
 
 app_settings                32 rows  the migrations' defaults and NewManager's AdoptIntervalSettings, before the hour; the loops only read it
 edges                        1 rows  the migrations (the pseudo-edge local)
-goose_db_version            39 rows  the migrations
+goose_db_version            40 rows  the migrations
 ownership_tenure             5 rows  queries.CreateDevice (each device's first tenure, under local) and NewManager's EnsureLocalTenures, before the hour
 
 ## Empty after the hour
@@ -57,6 +57,7 @@ alert_silences           written only by the API (an admin's silence)
 alerts                   the alert engine is not part of the hour (Manager.Start runs it; it reads only the database)
 audit_log                the API's admin actions, and ingest.ApplyDeviceInfoSeen when the info pass's class probe changes a class — the hour's probes agree with the stored classes
 device_address_proposals IP auto-follow (auto_follow_ip) is off, and no device is heard at another address
+device_addresses         the address reads (AddressPoller) run only where the flow collector listens, and it is not part of the hour
 dns_servers              written only by the API (settings)
 firmware_releases        the release feed (FirmwareChecker.fetch) is not part of the hour: it reads the internet, not a device
 flow_1h                  the flow collector is not part of the hour (off unless MIKROTIK_NMS_FLOW_LISTEN is set)
@@ -68,7 +69,7 @@ flow_export_watches      the flow collector is not part of the hour (a watch sta
 flow_exporter_ifaces     the flow collector is not part of the hour
 flow_exporters           the flow collector is not part of the hour, and an exporter is added by an admin
 flow_points              the flow collector is not part of the hour
-flow_prefixes            the flow collector is not part of the hour
+flow_prefixes            the flow-plan job builds it from device_addresses, which the hour leaves empty: no plan, never an empty one
 flow_sender_policy       the flow collector is not part of the hour
 flow_templates           the flow collector is not part of the hour
 ingest_quarantine        the ownership fence is off in the hour (MIKROTIK_NMS_TENURE=off) — and with it on every device is owned, so nothing is fenced

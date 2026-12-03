@@ -24,6 +24,9 @@ const (
 	// JobFlowPoints keeps the native observation points' names and facing
 	// current.
 	JobFlowPoints = "flow-points"
+	// JobFlowPlan builds the flow address plan (flow_prefixes) from the
+	// device addresses the address reads stored: on the timer everywhere.
+	JobFlowPlan = "flow-plan"
 	// JobFlowExportWatch starts the CPU watch of a device whose flow
 	// exporter was accepted and ends the watches that are over (polling
 	// instances only: the accepts come from their flow collector).

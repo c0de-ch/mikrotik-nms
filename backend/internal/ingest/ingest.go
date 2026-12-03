@@ -118,6 +118,7 @@ var applyFuncs = map[edgeproto.Kind]applyFunc{
 	edgeproto.KindAuditPassStarted:      silent(ApplyAuditPassStarted),
 	edgeproto.KindAuditPassFinished:     silent(ApplyAuditPassFinished),
 	edgeproto.KindAuditPassesCutOff:     silent(ApplyAuditPassesCutOff),
+	edgeproto.KindAddressesSeen:         silent(ApplyAddressesSeen),
 }
 
 // silent is an apply function whose writes tell the browsers nothing and

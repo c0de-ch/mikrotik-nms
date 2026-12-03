@@ -69,7 +69,7 @@ func broadcastOf(p netip.Prefix) (netip.Addr, bool) {
 	return netip.AddrFrom4([4]byte{byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)}), true
 }
 
-// NewPlan builds a classifier. rows is the collector's address plan;
+// NewPlan builds a classifier. rows is the flow address plan (flow_prefixes);
 // internal / external are the parsed flow_internal_prefixes /
 // flow_external_prefixes; known is the set of IPs present in mac_lookup;
 // self the point's exporter's own addresses (see WithSelf).

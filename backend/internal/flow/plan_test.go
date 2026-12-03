@@ -8,12 +8,11 @@ import (
 
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/flowview"
-	"github.com/mikrotik-nms/backend/internal/routeros"
 )
 
 func TestBuildPlanLab(t *testing.T) {
 	now := tLab
-	rb := planAddrsOf("rb", []routeros.DeviceAddress{
+	rb := planAddrsOf("rb", []queries.DeviceAddress{
 		{Address: "100.101.102.103/10", Interface: "eth1-wan"},
 		{Address: "192.168.60.202/23", Interface: "bridge"},
 		{Address: "192.168.40.202/24", Interface: "net28"},
@@ -22,14 +21,14 @@ func TestBuildPlanLab(t *testing.T) {
 		{Address: "169.254.1.1/16", Interface: "ether9"},
 		{Address: "garbage", Interface: "x"},
 	}, map[string]string{"wg-labnet": "wg", "eth1-wan": "ether"})
-	sw := planAddrsOf("sw", []routeros.DeviceAddress{{Address: "192.168.60.201/23", Interface: "bridge"}}, nil)
-	lte := planAddrsOf("lte", []routeros.DeviceAddress{
+	sw := planAddrsOf("sw", []queries.DeviceAddress{{Address: "192.168.60.201/23", Interface: "bridge"}}, nil)
+	lte := planAddrsOf("lte", []queries.DeviceAddress{
 		{Address: "192.168.30.2/24", Interface: "lte1"},  // WAN of the LTE router
 		{Address: "10.99.0.1/24", Interface: "ether2"},   // a shared WAN below
 		{Address: "192.168.150.2/24", Interface: "wg0"},  // vpn here ...
 		{Address: "192.168.200.1/24", Interface: "wg1"}}, // vpn, inside an external entry
 		map[string]string{"wg0": "wg", "wg1": "wg"})
-	other := planAddrsOf("other", []routeros.DeviceAddress{
+	other := planAddrsOf("other", []queries.DeviceAddress{
 		{Address: "10.99.0.7/24", Interface: "ether1"},
 		{Address: "192.168.150.81/24", Interface: "ether5"}, // ... internal on another device
 		{Address: "192.168.200.9/24", Interface: "ether6"}}, nil)
@@ -100,18 +99,18 @@ func TestBuildPlanLab(t *testing.T) {
 // transit /64, and a LAN client's default route via the LAN router is no
 // uplink (its addresses never become transit, even a lone v6 /64).
 func TestBuildPlanIPv6HostLengthLAN(t *testing.T) {
-	rb := planAddrsOf("rb", []routeros.DeviceAddress{
+	rb := planAddrsOf("rb", []queries.DeviceAddress{
 		{Address: "192.168.60.202/23", Interface: "bridge"},
 		{Address: "100.101.102.103/10", Interface: "eth1-wan"},
 		{Address: "2001:db8:f00:1::1234/128", Interface: "eth1-wan"},
 		{Address: "2001:db8:100:10:80::1/80", Interface: "pool80"},
 	}, nil)
-	sw := planAddrsOf("sw012", []routeros.DeviceAddress{
+	sw := planAddrsOf("sw012", []queries.DeviceAddress{
 		{Address: "192.168.60.19/23", Interface: "bridge"},
 		{Address: "2001:db8:100:10:78::2019/128", Interface: "bridge"},
 	}, nil)
-	iot := planAddrsOf("iot", []routeros.DeviceAddress{{Address: "2001:db8:100:10:78::202a/128", Interface: "ether1"}}, nil)
-	lone := planAddrsOf("lone", []routeros.DeviceAddress{
+	iot := planAddrsOf("iot", []queries.DeviceAddress{{Address: "2001:db8:100:10:78::202a/128", Interface: "ether1"}}, nil)
+	lone := planAddrsOf("lone", []queries.DeviceAddress{
 		{Address: "192.168.60.30/23", Interface: "bridge"},
 		{Address: "2001:db8:100:9::30/128", Interface: "bridge"}, // a /64 no other device holds
 	}, nil)
@@ -286,10 +285,10 @@ func TestStaleUplinks(t *testing.T) {
 	}
 }
 
-// A paused device is not asked for its addresses: its stored plan rows are
-// carried over where the new plan has no row for the prefix, so its subnets
-// keep their class while nobody reads it.
-func TestCarryPausedPrefixes(t *testing.T) {
+// A frozen device — paused, or protected — is not asked for its addresses: its
+// stored plan rows are carried over where the new plan has no row for the
+// prefix, so its subnets keep their class while nobody reads it.
+func TestCarryFrozenPrefixes(t *testing.T) {
 	db := testDB(t)
 	old := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
 	stored := []queries.FlowPrefix{
@@ -302,15 +301,15 @@ func TestCarryPausedPrefixes(t *testing.T) {
 	}
 	fresh := []queries.FlowPrefix{{Prefix: netip.MustParsePrefix("198.51.100.0/24"), Class: "internal", DeviceID: "rb", Iface: "bridge", UpdatedAt: tLab}}
 
-	got := carryPausedPrefixes(db, fresh, map[string]bool{"held": true})
+	got := carryFrozenPrefixes(db, fresh, map[string]bool{"held": true})
 	byPrefix := map[string]queries.FlowPrefix{}
 	for _, p := range got {
 		byPrefix[p.Prefix.String()] = p
 	}
 	if len(got) != 2 || byPrefix["192.0.2.0/24"].DeviceID != "held" || byPrefix["198.51.100.0/24"].DeviceID != "rb" {
-		t.Errorf("plan = %+v, want the fresh row plus the paused device's other prefix", got)
+		t.Errorf("plan = %+v, want the fresh row plus the frozen device's other prefix", got)
 	}
-	if again := carryPausedPrefixes(db, fresh, nil); len(again) != 1 {
-		t.Errorf("without paused devices the plan is untouched: %+v", again)
+	if again := carryFrozenPrefixes(db, fresh, nil); len(again) != 1 {
+		t.Errorf("without frozen devices the plan is untouched: %+v", again)
 	}
 }

@@ -66,6 +66,7 @@ var seamWiring = map[string]string{
 // Seams) or a method of one. One poller is added with each conversion;
 // collectHalfCrossings says what none of them may do.
 var collectHalves = []string{
+	"internal/poller/addresses_poller.go",
 	"internal/poller/audit.go",
 	"internal/poller/audit_facts.go",
 	"internal/poller/client_discovery.go",
@@ -164,6 +165,8 @@ var collectHalfFieldTypes = map[string]string{
 		"a period, and hands out no database or session",
 	"pruneTrigger": "runs the central prune job (Scheduler.Trigger in the monolith) and returns nothing: the job " +
 		"is central's, the collect half only says when",
+	"planTrigger": "runs the central flow-plan job (Scheduler.Trigger in the monolith) after an address pass and " +
+		"returns nothing: the plan is central's, built from the stored rows — the collect half only says when",
 	"map[netip.Addr]bool":     "the NMS's configured source addresses, parsed from the setting, in memory",
 	"map[string]outboundAddr": "the outbound address towards each device, cached in memory",
 	"map[string]loginConfirmation": "when each foreign API login was last confirmed, and with what severity, in " +

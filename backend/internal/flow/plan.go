@@ -1,33 +1,36 @@
 package flow
 
 import (
-	"context"
 	"database/sql"
+	"fmt"
 	"log"
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mikrotik-nms/backend/internal/database/queries"
-	"github.com/mikrotik-nms/backend/internal/routeros"
 	"github.com/mikrotik-nms/backend/internal/topology"
 )
 
-// Plan refresh cadence (§7.1).
+// The address plan's cadence (§7.1): the central job flow-plan builds it
+// PlanFirstDelay after a start and every PlanInterval.
 const (
-	planFirstDelay = 60 * time.Second
-	planInterval   = 15 * time.Minute
-	// planRetry re-runs the plan soon when an answering device's uplink rows
-	// were stale by their device's window (UseUplinkAge). After a restart
-	// that followed a longer
-	// downtime the topology poller refreshes them within about a minute; a
-	// plan built before that classifies WAN prefixes (default-route
-	// interfaces) as internal for a whole planInterval. Bounded by
-	// planMaxRetries so a device whose routes cannot be read does not keep
-	// the plan on a 60 s cadence.
-	planRetry      = 60 * time.Second
-	planMaxRetries = 5
+	PlanFirstDelay = 60 * time.Second
+	PlanInterval   = 15 * time.Minute
+	// PlanRetry re-runs the plan soon when it could not be what it should:
+	// built while a device's uplink rows were stale by their device's window
+	// — after a restart that followed a longer downtime the topology reads
+	// refresh them within about a minute, and a plan built before that
+	// classifies WAN prefixes (default-route interfaces) as internal for a
+	// whole PlanInterval — or, after a start, not built at all because no
+	// device's addresses are stored yet (the first address reads are under
+	// way). Bounded by PlanMaxRetries, so a device whose routes cannot be
+	// read, or an instance no addresses ever reach, does not keep the plan
+	// on a 60 s cadence.
+	PlanRetry      = 60 * time.Second
+	PlanMaxRetries = 5
 )
 
 // planAddr is one address a managed device reported.
@@ -174,7 +177,7 @@ func buildPlan(addrs []planAddr, deviceAddrs map[string]netip.Addr, uplinks []qu
 // lie inside a /128, so the LAN /64 would never be learned and the LAN's
 // IPv6 hosts would classify as external. Other lengths (e.g. a pool /80)
 // are kept as configured.
-func planAddrsOf(deviceID string, list []routeros.DeviceAddress, types map[string]string) []planAddr {
+func planAddrsOf(deviceID string, list []queries.DeviceAddress, types map[string]string) []planAddr {
 	var out []planAddr
 	for _, a := range list {
 		p, err := netip.ParsePrefix(a.Address)
@@ -194,10 +197,13 @@ func planAddrsOf(deviceID string, list []routeros.DeviceAddress, types map[strin
 	return out
 }
 
-// carryPausedPrefixes adds the stored rows of the paused devices whose prefix
-// the new plan lacks: those devices were not asked for their addresses.
-func carryPausedPrefixes(db *sql.DB, plan []queries.FlowPrefix, paused map[string]bool) []queries.FlowPrefix {
-	if len(paused) == 0 {
+// carryFrozenPrefixes adds the stored plan rows of the frozen devices —
+// paused, or protected — whose prefix the new plan lacks: nobody reads those
+// devices' addresses, so what the plan held of them stays. Their stored
+// addresses do not age either (queries.AddressAge), so this only matters for
+// a device frozen since before its addresses were first stored.
+func carryFrozenPrefixes(db *sql.DB, plan []queries.FlowPrefix, frozen map[string]bool) []queries.FlowPrefix {
+	if len(frozen) == 0 {
 		return plan
 	}
 	prev, err := queries.ListFlowPrefixes(db)
@@ -210,7 +216,7 @@ func carryPausedPrefixes(db *sql.DB, plan []queries.FlowPrefix, paused map[strin
 		have[p.Prefix] = true
 	}
 	for _, p := range prev {
-		if paused[p.DeviceID] && !have[p.Prefix] {
+		if frozen[p.DeviceID] && !have[p.Prefix] {
 			plan = append(plan, p)
 			have[p.Prefix] = true
 		}
@@ -218,8 +224,8 @@ func carryPausedPrefixes(db *sql.DB, plan []queries.FlowPrefix, paused map[strin
 	return plan
 }
 
-// staleUplinks reports whether a device that answered the address query
-// has default-route / vpn uplink rows, none of them fresh: its egress
+// staleUplinks reports whether a device whose addresses are in the plan has
+// default-route / vpn uplink rows, none of them fresh: its egress
 // classification (transit / vpn) is then not known yet.
 func staleUplinks(answered map[string]bool, fresh, all []queries.DeviceUplink) bool {
 	hasFresh, hasAny := map[string]bool{}, map[string]bool{}
@@ -239,79 +245,156 @@ func staleUplinks(answered map[string]bool, fresh, all []queries.DeviceUplink) b
 	return false
 }
 
-// refreshPlan reads every online device's addresses and replaces
-// flow_prefixes, keeping the previous plan when no device answered. A device
-// whose polling is paused is not read: its previous rows are carried over,
-// so its prefixes keep their class while nobody reads it. Uplink rows are
-// judged by age (UseUplinkAge). It returns true when the plan was built while
-// an answering device's uplink rows were stale (the caller retries after
-// planRetry).
-func refreshPlan(db *sql.DB, link func(ctx context.Context, deviceID string) routeros.Runner, age queries.UplinkAge, now time.Time) (retry bool) {
-	if db == nil || link == nil {
-		return false
-	}
+// planResult is what one build of the plan came to.
+type planResult struct {
+	// devices is how many devices' stored addresses are current; 0 = no plan
+	// was built, and the previous one stands.
+	devices  int
+	prefixes int
+	// staleUplinks: the plan was built while one of those devices' uplink
+	// rows were stale.
+	staleUplinks bool
+}
+
+// refreshPlan builds the plan from the stored device addresses
+// (device_addresses, written by the address reads' apply half) and replaces
+// flow_prefixes — database only, so any instance can. A device's addresses
+// count while they are current by addrAge: read within its window, or of any
+// age while the device is paused or protected. When no device's are, the
+// previous plan is kept: never an empty plan. Uplink rows are judged by
+// uplinkAge.
+func refreshPlan(db *sql.DB, addrAge queries.AddressAge, uplinkAge queries.UplinkAge, now time.Time) (planResult, error) {
+	var res planResult
 	devices, err := queries.ListDevices(db)
 	if err != nil {
-		log.Printf("flow plan: list devices: %v", err)
-		return false
+		return res, fmt.Errorf("list devices: %w", err)
 	}
 	deviceAddrs := map[string]netip.Addr{}
-	var addrs []planAddr
-	answered := map[string]bool{}
-	paused := map[string]bool{}
-	for _, d := range devices {
+	frozen := map[string]bool{}
+	for i := range devices {
+		d := &devices[i]
 		if a, err := netip.ParseAddr(d.Address); err == nil {
 			deviceAddrs[d.ID] = a.Unmap()
 		}
-		if d.PollingPaused(now) {
-			paused[d.ID] = true
-			continue
+		isFrozen := d.PollingPaused(now)
+		if addrAge != nil {
+			_, isFrozen = addrAge(*d, now)
 		}
-		if d.Status != "online" {
-			continue
+		if isFrozen {
+			frozen[d.ID] = true
 		}
-		run := link(context.Background(), d.ID)
-		if run == nil {
-			continue
+	}
+	stored, err := queries.ListFreshDeviceAddresses(db, addrAge, now)
+	if err != nil {
+		return res, fmt.Errorf("device addresses: %w", err)
+	}
+	byDevice := map[string][]queries.DeviceAddress{}
+	for _, a := range stored {
+		byDevice[a.DeviceID] = append(byDevice[a.DeviceID], a)
+	}
+	// In the device list's order, as when the plan read the devices itself:
+	// of two devices on one network the first is the one the prefix names.
+	var order []string
+	for i := range devices {
+		if len(byDevice[devices[i].ID]) > 0 {
+			order = append(order, devices[i].ID)
 		}
-		list, err := routeros.ListAddresses(run)
-		if err != nil {
-			log.Printf("flow plan: addresses of %s: %v", d.Identity, err)
-			continue
-		}
-		answered[d.ID] = true
+	}
+	if len(order) == 0 {
+		return res, nil
+	}
+	answered := map[string]bool{}
+	var addrs []planAddr
+	for _, id := range order {
+		answered[id] = true
 		types := map[string]string{}
-		if ifs, err := queries.ListInterfacesByDevice(db, d.ID); err == nil {
+		if ifs, err := queries.ListInterfacesByDevice(db, id); err == nil {
 			for _, i := range ifs {
 				types[i.Name] = i.Type
 			}
 		}
-		addrs = append(addrs, planAddrsOf(d.ID, list, types)...)
+		addrs = append(addrs, planAddrsOf(id, byDevice[id], types)...)
 	}
-	if len(answered) == 0 {
-		return false
-	}
-	uplinks, err := queries.ListFreshDeviceUplinks(db, age, now)
+	uplinks, err := queries.ListFreshDeviceUplinks(db, uplinkAge, now)
 	if err != nil {
-		log.Printf("flow plan: uplinks: %v", err)
-		return false
+		return res, fmt.Errorf("uplinks: %w", err)
 	}
 	all, err := queries.ListDeviceUplinks(db, 365*24*time.Hour)
 	if err != nil {
-		log.Printf("flow plan: uplinks: %v", err)
-		return false
+		return res, fmt.Errorf("uplinks: %w", err)
 	}
-	retry = staleUplinks(answered, uplinks, all)
 	plan := buildPlan(addrs, deviceAddrs, uplinks, prefixListSetting(db, "flow_external_prefixes"), now)
-	plan = carryPausedPrefixes(db, plan, paused)
+	plan = carryFrozenPrefixes(db, plan, frozen)
 	if err := queries.ReplaceFlowPrefixes(db, plan); err != nil {
-		log.Printf("flow plan: store: %v", err)
-		return retry
+		return res, fmt.Errorf("store: %w", err)
 	}
-	if retry {
-		log.Printf("flow plan: %d prefixes from %d devices (uplinks not refreshed yet; retrying in %s)", len(plan), len(answered), planRetry)
-	} else {
-		log.Printf("flow plan: %d prefixes from %d devices", len(plan), len(answered))
+	return planResult{devices: len(answered), prefixes: len(plan), staleUplinks: staleUplinks(answered, uplinks, all)}, nil
+}
+
+// Planner builds the flow address plan: the body of the central job
+// flow-plan. It reads and writes the database only — the devices' addresses
+// are stored by the address reads (poller.AddressPoller, where the flow
+// collector listens) — and remembers whether the last build is to be
+// repeated soon (PlanRetry).
+type Planner struct {
+	db        *sql.DB
+	addrAge   queries.AddressAge
+	uplinkAge queries.UplinkAge
+
+	mu      sync.Mutex
+	soon    bool // the next run is PlanRetry away
+	retries int  // repeats in a row for stale uplinks
+	// built: a plan was built since the start; starting counts the repeats
+	// made for want of stored addresses before that.
+	built    bool
+	starting int
+}
+
+// NewPlanner builds the plan on db: a device's addresses current by addrAge
+// (nil: queries.DefaultAddressWindow, a pause honoured), its uplinks by
+// uplinkAge (nil: queries.DefaultUplinkWindow).
+func NewPlanner(db *sql.DB, addrAge queries.AddressAge, uplinkAge queries.UplinkAge) *Planner {
+	return &Planner{db: db, addrAge: addrAge, uplinkAge: uplinkAge}
+}
+
+// Refresh builds the plan at now. An error leaves the previous plan and the
+// period as they are.
+func (p *Planner) Refresh(now time.Time) error {
+	res, err := refreshPlan(p.db, p.addrAge, p.uplinkAge, now)
+	if err != nil {
+		return fmt.Errorf("flow plan: %w", err)
 	}
-	return retry
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	switch {
+	case res.devices == 0:
+		// Nothing to build from. After a start the first address reads may
+		// still be under way: look again soon, a few times.
+		p.retries = 0
+		p.soon = !p.built && p.starting < PlanMaxRetries
+		if p.soon {
+			p.starting++
+		}
+		return nil
+	case res.staleUplinks && p.retries < PlanMaxRetries:
+		p.retries++
+		p.soon = true
+		log.Printf("flow plan: %d prefixes from %d devices (uplinks not refreshed yet; retrying in %s)", res.prefixes, res.devices, PlanRetry)
+	default:
+		p.retries, p.soon = 0, false
+		log.Printf("flow plan: %d prefixes from %d devices", res.prefixes, res.devices)
+	}
+	p.built = true
+	return nil
+}
+
+// Period is how long after the last run the next is due: PlanRetry while the
+// last build is to be repeated, else PlanInterval.
+func (p *Planner) Period() time.Duration {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.soon {
+		return PlanRetry
+	}
+	return PlanInterval
 }

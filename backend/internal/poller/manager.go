@@ -106,6 +106,9 @@ type Manager struct {
 	// instance's flow collector drives it where it listens, the clock
 	// elsewhere.
 	flowRollup *centraljobs.FlowRollup
+	// flowPlan builds the flow address plan from the stored device
+	// addresses: the central job flow-plan.
+	flowPlan *flow.Planner
 	// healthPrune is the network-health prune job, registered only with
 	// polling on (wireCentralJobs).
 	healthPrune *healthPrune
@@ -212,7 +215,7 @@ func NewManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cfg *config.Config
 	// stacking read (Tier 3c) also serves the sync's VLAN rows.
 	m.flows.UseIfaceSource(m.portStats)
 	// The collector's device reads (the export confirmation, the ifIndex
-	// sync, the address plan) go through the scheduler with it on.
+	// sync) go through the scheduler with it on.
 	m.flows.UseDeviceLink(m.Link(devsched.L2State))
 	// The flow plan and point facing judge egress rows as the map does.
 	m.flows.UseUplinkAge(UplinkAge(m.cadence))
@@ -321,7 +324,7 @@ func (m *Manager) Start() {
 	go m.jobs.Run(ctx)
 
 	if !m.cfg.PollersEnabled() {
-		log.Println("poller: device polling is off (MIKROTIK_NMS_POLLERS=off) — only the central jobs run: rollups, retention, the topology pass, the flow points")
+		log.Println("poller: device polling is off (MIKROTIK_NMS_POLLERS=off) — only the central jobs run: rollups, retention, the topology pass, the flow points and address plan")
 		return
 	}
 
@@ -351,6 +354,13 @@ func (m *Manager) Start() {
 	go m.hostReads.Run(ctx)
 
 	go m.flows.Run(ctx)
+	if m.flows.Enabled() {
+		// What the flow address plan is built from: each device's addresses,
+		// read only where the collector listens — the plan classifies what
+		// it receives — and stored for the central job that builds it.
+		addresses := NewAddressPoller(m.seamsAt(devsched.L2State), m.triggerFlowPlan, m.clock)
+		go addresses.Run(ctx)
+	}
 
 	// One /log/print per device per window, shared by the wifi and
 	// network-health pollers, and one capability probe per device for all.
@@ -411,6 +421,12 @@ func (m *Manager) Stop() {
 		m.cancel()
 	}
 	log.Println("poller: stopped")
+}
+
+// triggerFlowPlan builds the flow address plan at now, on the caller's
+// goroutine (the address reads', right after a pass).
+func (m *Manager) triggerFlowPlan(now time.Time) {
+	_ = m.jobs.Trigger(centraljobs.JobFlowPlan, now)
 }
 
 // triggerHealthPrune runs the network-health prune job at now, on the
@@ -555,6 +571,17 @@ func UplinkAge(cs CadenceSource) queries.UplinkAge {
 	return func(dev queries.Device, now time.Time) (time.Duration, bool) {
 		window := uplinkWindowReads * cs.Interval(dev, devclass.TierRoutes, now)
 		return max(window, queries.DefaultUplinkWindow), frozen(cs, dev, now)
+	}
+}
+
+// AddressAge is the device_addresses staleness rule on cs: a device's
+// address rows stay current for three of the address reads (AddressPoller:
+// every addressInterval) and do not age while the device is paused or
+// protected — nobody reads it then, and what it was last seen to hold stays
+// in the flow address plan.
+func AddressAge(cs CadenceSource) queries.AddressAge {
+	return func(dev queries.Device, now time.Time) (time.Duration, bool) {
+		return addressWindowReads * addressInterval, frozen(cs, dev, now)
 	}
 }
 

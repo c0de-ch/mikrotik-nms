@@ -45,10 +45,9 @@ func (c *Collector) UseIfaceSource(src IfaceSource) {
 	}
 }
 
-// UseUplinkAge judges the device_uplinks rows the address plan and the native
-// points' facing read by age (poller.UplinkAge: three of the device's route
-// reads, frozen while it is paused); nil = queries.DefaultUplinkWindow. Call
-// before Run.
+// UseUplinkAge judges the device_uplinks rows the native points' facing reads
+// by age (poller.UplinkAge: three of the device's route reads, frozen while
+// it is paused); nil = queries.DefaultUplinkWindow. Call before Run.
 func (c *Collector) UseUplinkAge(age queries.UplinkAge) {
 	if c != nil {
 		c.uplinkAge = age
@@ -198,16 +197,13 @@ func (c *Collector) pointsAfterSync() {
 }
 
 // maintLoop runs the pool- and DB-heavy side jobs off the worker: ifsync
-// every 5 min (and on demand), the address plan every 15 min (first after
-// 60 s; again after 60 s while uplink rows are stale) and the native-point
-// facing reconcile every 30 s.
+// every 5 min (and on demand), with the native points' reconcile after it,
+// and the export confirmation reads. The address plan is not its: the
+// central job flow-plan builds it from the stored device addresses (Planner).
 func (c *Collector) maintLoop(ctx context.Context) {
 	ifsyncT := time.NewTimer(ifsyncFirstDelay)
-	planT := time.NewTimer(planFirstDelay)
 	defer ifsyncT.Stop()
-	defer planT.Stop()
 	lastOnDemand := map[int64]time.Time{}
-	planRetries := 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -228,16 +224,6 @@ func (c *Collector) maintLoop(ctx context.Context) {
 				c.ifsyncOne(id)
 				c.pointsAfterSync()
 			})
-		case <-planT.C:
-			retry := false
-			safeMaint("plan", func() { retry = refreshPlan(c.db, c.deviceLink(), c.uplinkAge, c.now()) })
-			if retry && planRetries < planMaxRetries {
-				planRetries++
-				planT.Reset(planRetry)
-			} else {
-				planRetries = 0
-				planT.Reset(planInterval)
-			}
 		case id := <-c.exportCheckReq:
 			// The confirmation read of the flow_export_on_switch alert:
 			// the one device read the guardrails add (see checkExport).

@@ -127,6 +127,16 @@ func (m *Manager) wireFlowJobs() {
 		First: flow.PointsInterval,
 		Every: func(time.Time) time.Duration { return flow.PointsInterval },
 	})
+	// The address plan, from the device addresses the address reads stored
+	// (AddressPoller, where this instance's collector listens): database
+	// only, so it is built here whoever reads the devices.
+	m.flowPlan = flow.NewPlanner(m.db, AddressAge(m.cadence), uplinkAge)
+	m.jobs.Add(centraljobs.Job{
+		Name:  centraljobs.JobFlowPlan,
+		Run:   func(_ context.Context, now time.Time) error { return m.flowPlan.Refresh(now) },
+		First: flow.PlanFirstDelay,
+		Every: func(time.Time) time.Duration { return m.flowPlan.Period() },
+	})
 	useFlowJobs(m.flows, m.jobs, m.flowRollup)
 }
 
