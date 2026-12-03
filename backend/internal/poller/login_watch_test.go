@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -142,5 +143,18 @@ func TestLoginWatchAfterDeviceReboot(t *testing.T) {
 	n.readLogs(context.Background(), spec, run, t0.Add(4*time.Minute), 2*time.Minute)
 	if par, ok := findingsByKind(t, db)[FindingParallelAPIPoller]; !ok || par.Severity != "warn" {
 		t.Fatalf("login after the reboot: finding %+v (%v), want a warn", par, ok)
+	}
+}
+
+// The setting's addresses come in the order given, each once, IPv4-mapped
+// ones as IPv4, and junk is skipped.
+func TestConfiguredSourceAddresses(t *testing.T) {
+	got := ConfiguredSourceAddresses(" 198.51.100.7, junk ,2001:db8::7,::ffff:198.51.100.7,198.51.100.8,")
+	want := []netip.Addr{netip.MustParseAddr("198.51.100.7"), netip.MustParseAddr("2001:db8::7"), netip.MustParseAddr("198.51.100.8")}
+	if !slices.Equal(got, want) {
+		t.Errorf("ConfiguredSourceAddresses = %v, want %v", got, want)
+	}
+	if got := ConfiguredSourceAddresses(""); len(got) != 0 {
+		t.Errorf("an empty setting = %v", got)
 	}
 }

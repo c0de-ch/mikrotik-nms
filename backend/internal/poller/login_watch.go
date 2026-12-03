@@ -298,9 +298,21 @@ func (w *LoginWatch) settingValue() string {
 // parseSelfAddresses parses the CSV setting; junk entries are skipped.
 func parseSelfAddresses(csv string) map[netip.Addr]bool {
 	out := make(map[netip.Addr]bool)
+	for _, a := range ConfiguredSourceAddresses(csv) {
+		out[a] = true
+	}
+	return out
+}
+
+// ConfiguredSourceAddresses are the addresses of the nms_source_addresses
+// setting's value — the addresses devices see this NMS under, for a
+// deployment where that is not the outbound address (NAT, several
+// addresses) — in the order given, each once; junk entries are skipped.
+func ConfiguredSourceAddresses(csv string) []netip.Addr {
+	var out []netip.Addr
 	for _, s := range strings.Split(csv, ",") {
-		if a, err := netip.ParseAddr(strings.TrimSpace(s)); err == nil {
-			out[a.Unmap()] = true
+		if a, err := netip.ParseAddr(strings.TrimSpace(s)); err == nil && !slices.Contains(out, a.Unmap()) {
+			out = append(out, a.Unmap())
 		}
 	}
 	return out
