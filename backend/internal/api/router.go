@@ -243,6 +243,9 @@ func NewRouter(db *sql.DB, hub *ws.Hub, cfg *config.Config, pool *routeros.Pool,
 				r.Post("/devices/{id}/polling/pause", s.handlePausePolling)
 				r.Post("/devices/{id}/polling/resume", s.handleResumePolling)
 				r.Put("/devices/{id}/polling", s.handleUpdatePolling)
+				// The plan that moves a device to its own account over
+				// pinned API-SSL: text for the operator, nothing is sent.
+				r.Get("/devices/{id}/hardening", s.handleDeviceHardening)
 				// "Audit now" / "Diagnose now": one of each per device and hour.
 				r.Post("/devices/{id}/hygiene/audit", s.handleAuditNow)
 				r.Post("/devices/{id}/hygiene/diagnose", s.handleDiagnoseNow)
