@@ -57,11 +57,12 @@ func TestSystemShowsTheEdgeLink(t *testing.T) {
 		t.Errorf("an edge shows streams: %v", link["streams"])
 	}
 
-	// Central: the stream it has taken.
+	// Central: the stream it has taken, and how long ago it last moved.
+	moved := time.Now().Add(-90 * time.Second).Truncate(time.Second)
 	if _, err := queries.OpenStream(db, "k1m", "epoch-1", at); err != nil {
 		t.Fatal(err)
 	}
-	if err := queries.SetStreamApplied(db, "k1m", "epoch-1", 42, at.Add(time.Hour)); err != nil {
+	if err := queries.SetStreamApplied(db, "k1m", "epoch-1", 42, moved); err != nil {
 		t.Fatal(err)
 	}
 	link, _ = systemInfo(t, s)["edge_link"].(map[string]any)
@@ -69,8 +70,21 @@ func TestSystemShowsTheEdgeLink(t *testing.T) {
 	if len(streams) != 1 {
 		t.Fatalf("streams = %v, want one", link["streams"])
 	}
-	if st, _ := streams[0].(map[string]any); st["edge_id"] != "k1m" || st["epoch"] != "epoch-1" || st["applied_seq"] != 42.0 ||
-		st["updated_at"] != at.Add(time.Hour).UTC().Format(time.RFC3339) {
+	st, _ := streams[0].(map[string]any)
+	if st["edge_id"] != "k1m" || st["epoch"] != "epoch-1" || st["applied_seq"] != 42.0 ||
+		st["updated_at"] != moved.UTC().Format(time.RFC3339) {
 		t.Errorf("stream = %v, want k1m/epoch-1 applied up to 42", st)
+	}
+	if age, _ := st["age_seconds"].(float64); age < 90 || age > 100 {
+		t.Errorf("age_seconds = %v, want the 90 s since the stream moved", st["age_seconds"])
+	}
+	// A stream stamped ahead of this clock is not of a negative age.
+	if err := queries.SetStreamApplied(db, "k1m", "epoch-1", 43, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	link, _ = systemInfo(t, s)["edge_link"].(map[string]any)
+	streams, _ = link["streams"].([]any)
+	if st, _ := streams[0].(map[string]any); st["age_seconds"] != 0.0 {
+		t.Errorf("age_seconds of a stream stamped ahead = %v, want 0", st["age_seconds"])
 	}
 }

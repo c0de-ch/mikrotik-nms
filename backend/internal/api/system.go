@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"time"
 
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 )
@@ -28,7 +29,8 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 
 // edgeLink is where the edge link stands, as this database has it: on an
 // edge its outbox — how far central has confirmed it and what still waits —,
-// on central the streams it has taken, each with how far it is applied.
+// on central the streams it has taken, each with how far it is applied and
+// how long ago it last moved (age_seconds: what the UI's banner goes by).
 // nil for an instance that is neither (or when the tables cannot be read:
 // the page it is on must not fail for it).
 func (s *Server) edgeLink() map[string]any {
@@ -53,8 +55,9 @@ func (s *Server) edgeLink() map[string]any {
 	if streams, err := queries.ListEdgeStreams(s.db); err == nil && len(streams) > 0 {
 		list := make([]map[string]any, 0, len(streams))
 		for _, st := range streams {
+			// age_seconds on this instance's clock: a browser's may differ.
 			list = append(list, map[string]any{"edge_id": st.EdgeID, "epoch": st.Epoch, "applied_seq": st.AppliedSeq,
-				"updated_at": st.UpdatedAt})
+				"updated_at": st.UpdatedAt, "age_seconds": max(int64(time.Since(st.UpdatedAt).Seconds()), 0)})
 		}
 		out["streams"] = list
 	}

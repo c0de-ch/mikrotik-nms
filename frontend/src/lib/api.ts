@@ -721,6 +721,34 @@ export interface SystemInfo {
   allowed_target_cidrs: string[];
   // Where the NMS host's own pings may go (MIKROTIK_NMS_PROBE_CIDRS).
   probe_cidrs: string[];
+  // Where the edge link stands; null on an instance that is neither an edge
+  // nor fed by one.
+  edge_link?: EdgeLink | null;
+}
+
+// The edge link as this instance's database has it: on an edge its outbox
+// (what waits to be sent to central), on central the streams it has taken.
+export interface EdgeLink {
+  outbox?: {
+    edge_id: string;
+    epoch: string;
+    acked_seq: number;
+    last_seq?: number;
+    pending?: number;
+    oldest_pending?: string;
+    keeping?: boolean;
+    central_url?: string;
+  };
+  streams?: EdgeStream[];
+}
+
+export interface EdgeStream {
+  edge_id: string;
+  epoch: string;
+  applied_seq: number;
+  updated_at: string;
+  // Seconds since the stream last moved, on the server's clock.
+  age_seconds: number;
 }
 
 export interface Device {
