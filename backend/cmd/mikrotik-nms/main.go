@@ -33,6 +33,17 @@ func main() {
 		log.Fatalf("failed to load config: %v", err)
 	}
 
+	// A central that was sent its edge's database (MIKROTIK_NMS_EDGE_SEED)
+	// starts onto it here: the copy waits next to the database, and what was
+	// there before is moved aside, not deleted.
+	if cfg.EdgeSeedFrom != "" {
+		if aside, adopted, err := database.AdoptSeed(cfg.DBPath, time.Now()); err != nil {
+			log.Fatalf("failed to start from the database edge %s sent: %v", cfg.EdgeSeedFrom, err)
+		} else if adopted {
+			log.Printf("starting from the database edge %s sent; what was here before is kept as %s", cfg.EdgeSeedFrom, aside)
+		}
+	}
+
 	db, err := database.Open(cfg.DBPath)
 	if err != nil {
 		log.Fatalf("failed to open database: %v", err)
@@ -189,6 +200,10 @@ func main() {
 	router := api.NewRouter(db, hub, cfg, pool, nil, pollerMgr.PortStats(), flows, pollerMgr.Cadence(), pollerMgr.ClientRefresh(), pollerMgr.Audit(),
 		pollerMgr.HostProbe(), pollerMgr.Scheduling())
 
+	// restart is told when the process is to stop and be started again: a
+	// central that was sent a database starts onto it.
+	restart := make(chan struct{}, 1)
+
 	// Central's end of the edge link (MIKROTIK_NMS_EDGE_TOKENS): the
 	// endpoint an edge posts its records to, next to the browsers' API.
 	handler := http.Handler(router)
@@ -206,7 +221,19 @@ func main() {
 					stream.EdgeID, stream.Epoch, stream.AppliedSeq)
 			}
 		}
-		handler = edgehub.New(db, hub, cfg.EdgeTokens).Before(router)
+		link := edgehub.New(db, hub, cfg.EdgeTokens)
+		if cfg.EdgeSeedFrom != "" {
+			// While this central holds no devices it takes that edge's
+			// database, and starts again onto it.
+			link.UseSeed(edgehub.Seed{From: cfg.EdgeSeedFrom, DBPath: cfg.DBPath, Restart: func() {
+				select {
+				case restart <- struct{}{}:
+				default:
+				}
+			}})
+			log.Printf("edge link: while it holds no devices, this instance takes its database from edge %s", cfg.EdgeSeedFrom)
+		}
+		handler = link.Before(router)
 		edges := make([]string, 0, len(cfg.EdgeTokens))
 		for id := range cfg.EdgeTokens {
 			edges = append(edges, id)
@@ -230,7 +257,9 @@ func main() {
 	// The edge's end (MIKROTIK_NMS_CENTRAL_URL): what the outbox holds goes
 	// to central, until the process stops.
 	if cfg.CentralURL != "" {
-		go edgelink.New(db, cfg.CentralURL, cfg.EdgeID, cfg.EdgeToken).Run(ctx)
+		// A central that holds nothing yet and asks for it is sent a copy
+		// of this database (written next to it, removed once sent).
+		go edgelink.New(db, cfg.CentralURL, cfg.EdgeID, cfg.EdgeToken).UseSnapshots(cfg.DBPath + ".seed-out").Run(ctx)
 	}
 
 	go func() {
@@ -240,8 +269,14 @@ func main() {
 		}
 	}()
 
-	<-ctx.Done()
-	log.Println("shutting down...")
+	restarting := false
+	select {
+	case <-ctx.Done():
+		log.Println("shutting down...")
+	case <-restart:
+		restarting = true
+		log.Println("stopping, to start again onto the database an edge sent...")
+	}
 
 	pollerMgr.Stop()
 	// The flow collector flushes its open minutes on shutdown; let it finish
@@ -264,7 +299,22 @@ func main() {
 			log.Printf("otel shutdown error: %v", err)
 		}
 	}
+
+	if restarting {
+		// A status that is not 0: a supervisor that restarts only what
+		// failed (systemd's Restart=on-failure) starts the process again;
+		// Kubernetes restarts the container either way. os.Exit runs no
+		// deferred call, so the database is closed here.
+		if err := db.Close(); err != nil {
+			log.Printf("close the database: %v", err)
+		}
+		os.Exit(exitToRestart)
+	}
 }
+
+// exitToRestart is the exit status of a process that stopped in order to be
+// started again.
+const exitToRestart = 3
 
 // flowMetrics adapts the flow collector's status to the telemetry snapshot
 // (the flow package never imports telemetry).

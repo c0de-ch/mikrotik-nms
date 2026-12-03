@@ -83,7 +83,7 @@ func summarizeTraceroute(replies []map[string]string) []TracerouteHop {
 		if n, err := strconv.Atoi(strings.TrimSpace(m["sent"])); err == nil {
 			hop.Sent = n
 		}
-		if loss, err := strconv.ParseFloat(strings.TrimSuffix(strings.TrimSpace(m["loss"]), "%"), 64); err == nil {
+		if loss, ok := parseFinite(strings.TrimSuffix(strings.TrimSpace(m["loss"]), "%")); ok {
 			hop.LossPct = loss
 		}
 		hop.LastMs = parseHopMs(m["last"])
@@ -105,7 +105,7 @@ func parseHopMs(v string) *float64 {
 	if ms, ok := parseROSDuration(v); ok {
 		return &ms
 	}
-	if ms, err := strconv.ParseFloat(v, 64); err == nil {
+	if ms, ok := parseFinite(v); ok {
 		return &ms
 	}
 	return nil

@@ -41,6 +41,15 @@ type link struct {
 	posts   atomic.Int32
 	// away: central answers 503 and handles nothing.
 	away atomic.Bool
+	// refuse, when set, answers a request with the status it returns (0:
+	// central handles it) without central seeing it.
+	refuse func(r *http.Request) int
+
+	// For a central over a file of its own (seed_test.go): its path, the
+	// edge it takes a database from, and the restarts a seed asked for.
+	centralPath string
+	seedFrom    string
+	restarts    chan struct{}
 }
 
 // seed is what both databases hold before any record: the device and the
@@ -74,15 +83,30 @@ func newLink(t *testing.T, central *sql.DB) *link {
 	return l
 }
 
-// serve (re)starts central's server over l.central and points the uplink at
-// it.
+// serve (re)starts central's server over l.central and points a new uplink
+// at it.
 func (l *link) serve() {
+	l.listen()
+	l.up = New(l.edge, l.srv.URL, "k1m", token)
+}
+
+// listen (re)starts central's server over l.central.
+func (l *link) listen() {
 	hub := edgehub.New(l.central, nil, map[string]string{"k1m": token})
+	if l.seedFrom != "" {
+		hub.UseSeed(edgehub.Seed{From: l.seedFrom, DBPath: l.centralPath, Restart: func() { l.restarts <- struct{}{} }})
+	}
 	l.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := int(l.posts.Add(1))
 		if l.away.Load() {
 			http.Error(w, "no upstream", http.StatusServiceUnavailable)
 			return
+		}
+		if l.refuse != nil {
+			if status := l.refuse(r); status != 0 {
+				http.Error(w, "refused on the way", status)
+				return
+			}
 		}
 		if l.answers != nil {
 			if status := l.answers(n); status != 0 {
@@ -95,7 +119,6 @@ func (l *link) serve() {
 		hub.ServeHTTP(w, r)
 	}))
 	l.t.Cleanup(l.srv.Close)
-	l.up = New(l.edge, l.srv.URL, "k1m", token)
 }
 
 func down(iface string) edgeproto.Observation {

@@ -2,7 +2,6 @@ package routeros
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -79,7 +78,7 @@ func summarizeFetch(replies []map[string]string, elapsed time.Duration) (SpeedRe
 	}
 
 	res := SpeedResult{}
-	if kib, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(final["downloaded"]), "KiB")), 64); err == nil {
+	if kib, ok := parseFinite(strings.TrimSuffix(strings.TrimSpace(final["downloaded"]), "KiB")); ok && kib > 0 {
 		res.Bytes = int64(kib * 1024)
 	}
 	if ms, ok := parseROSDuration(final["duration"]); ok {

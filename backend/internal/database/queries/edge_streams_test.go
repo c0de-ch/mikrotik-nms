@@ -88,3 +88,38 @@ func TestAdoptCopiedOutbox(t *testing.T) {
 		t.Errorf("the point moved to %d", got)
 	}
 }
+
+// A database with no device and no stream of the edge holds nothing the
+// edge's records could be stored against; a device, or the edge's stream,
+// ends that — another edge's stream does not.
+func TestHoldsNothingFor(t *testing.T) {
+	at := time.Unix(1_767_700_000, 0)
+	holds := func(db DBTX, edge string) bool {
+		t.Helper()
+		nothing, err := HoldsNothingFor(db, edge)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return !nothing
+	}
+	db := dbtest.Open(t)
+	if holds(db, "k1m") {
+		t.Fatal("a new database holds something for k1m")
+	}
+	if _, err := OpenStream(db, "site2", "e1", at); err != nil {
+		t.Fatal(err)
+	}
+	if holds(db, "k1m") {
+		t.Error("site2's stream counts for k1m")
+	}
+	if !holds(db, "site2") {
+		t.Error("site2's stream does not count for site2")
+	}
+	other := dbtest.Open(t)
+	if _, err := other.Exec(`INSERT INTO devices (id, address) VALUES ('d1', '192.0.2.1')`); err != nil {
+		t.Fatal(err)
+	}
+	if !holds(other, "k1m") {
+		t.Error("a database with a device holds nothing for k1m")
+	}
+}

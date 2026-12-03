@@ -363,4 +363,10 @@ func TestBeforeLeavesEveryOtherRequestToTheRouter(t *testing.T) {
 	if len(seen) != 5 {
 		t.Errorf("the edge's post reached the router: %q", seen)
 	}
+	// The seed's path is the handler's too.
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPut, SeedPath+"?offset=0", strings.NewReader("x")))
+	if w.Code != http.StatusUnauthorized || len(seen) != 5 {
+		t.Errorf("a seed request without a token: %d, the router saw %d requests; want the handler's 401", w.Code, len(seen))
+	}
 }

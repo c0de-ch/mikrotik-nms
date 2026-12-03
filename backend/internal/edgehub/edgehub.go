@@ -10,6 +10,9 @@
 //
 //	200 {"applied_seq":150}      the stream is applied up to here
 //	409 {"applied_seq":100,…}    central is behind "after": send again from here
+//	428 {"seed":true|false,…}    central holds nothing to store the records
+//	                             against: it starts from a copy of the edge's
+//	                             database first (seed.go)
 //	400 / 401 / 403 / 413 / 500  {"error":"…"}
 package edgehub
 
@@ -24,8 +27,10 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/ingest"
 )
 
@@ -46,6 +51,14 @@ type Batch struct {
 type Answer struct {
 	AppliedSeq int64  `json:"applied_seq"`
 	Error      string `json:"error,omitempty"`
+	// Seed, with a 428: central takes a copy of this edge's database
+	// (SeedPath); false: it takes none from this edge, and somebody has to
+	// give it one.
+	Seed bool `json:"seed,omitempty"`
+	// Size, in an answer about a seed: how much of it central holds.
+	Size int64 `json:"size,omitempty"`
+	// Restarting: the seed is complete, and central starts again onto it.
+	Restarting bool `json:"restarting,omitempty"`
 }
 
 // Limits of one post: its body as sent and inflated, and the time an
@@ -64,17 +77,25 @@ type Receiver interface {
 	Receive(ctx context.Context, stream ingest.Stream, after int64, batch []ingest.Sequenced, now time.Time) (int64, error)
 }
 
-// Handler serves RecordsPath.
+// Handler serves RecordsPath and SeedPath.
 type Handler struct {
 	recv   Receiver
 	tokens map[string]string // edge → token
 	now    func() time.Time
+	// db, when set, is asked whether central holds anything to store an
+	// edge's records against (queries.HoldsNothingFor).
+	db *sql.DB
+	// seed, when set, lets one edge give an empty central its database.
+	seed   *Seed
+	seedMu sync.Mutex
 }
 
 // New returns the handler over db for the edges in tokens (edge id →
 // token), publishing what it applies on pub (nil: nowhere).
 func New(db *sql.DB, pub ingest.Publisher, tokens map[string]string) *Handler {
-	return NewOn(ingest.NewSink(db, pub), tokens, time.Now)
+	h := NewOn(ingest.NewSink(db, pub), tokens, time.Now)
+	h.db = db
+	return h
 }
 
 // NewOn is New on a given receiver and clock.
@@ -82,12 +103,12 @@ func NewOn(recv Receiver, tokens map[string]string, now func() time.Time) *Handl
 	return &Handler{recv: recv, tokens: tokens, now: now}
 }
 
-// Before returns a handler that serves RecordsPath itself and hands every
-// other request to next unchanged — the browsers' router, which is to see
-// its requests exactly as it would without an edge.
+// Before returns a handler that serves the edge's paths itself and hands
+// every other request to next unchanged — the browsers' router, which is to
+// see its requests exactly as it would without an edge.
 func (h *Handler) Before(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == RecordsPath {
+		if r.URL.Path == RecordsPath || r.URL.Path == SeedPath {
 			h.ServeHTTP(w, r)
 			return
 		}
@@ -119,10 +140,36 @@ func answer(w http.ResponseWriter, status int, a Answer) {
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != RecordsPath {
+	switch r.URL.Path {
+	case RecordsPath:
+		h.records(w, r)
+	case SeedPath:
+		h.seeding(w, r)
+	default:
 		answer(w, http.StatusNotFound, Answer{Error: "no such edge endpoint"})
-		return
 	}
+}
+
+// extend gives an authenticated edge's request more time than a browser's
+// is given (the server's read and write timeouts): a batch, or a part of a
+// database, may take longer to arrive and to be stored. The connection's
+// deadlines are the wall clock's, not h.now's.
+func extend(w http.ResponseWriter) {
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(requestTime))
+	_ = rc.SetWriteDeadline(time.Now().Add(requestTime))
+}
+
+// awaitsCopy reports whether central holds nothing to store edge's records
+// against, and so starts from a copy of the edge's database first.
+func (h *Handler) awaitsCopy(edge string) (bool, error) {
+	if h.db == nil {
+		return false, nil
+	}
+	return queries.HoldsNothingFor(h.db, edge)
+}
+
+func (h *Handler) records(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		answer(w, http.StatusMethodNotAllowed, Answer{Error: "records are posted"})
@@ -133,12 +180,23 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		answer(w, http.StatusUnauthorized, Answer{Error: "no edge has this token"})
 		return
 	}
-	// A batch may take longer to arrive and to apply than a browser's
-	// request is given (the server's read and write timeouts).
-	// (The connection's deadlines are the wall clock's, not h.now's.)
-	rc := http.NewResponseController(w)
-	_ = rc.SetReadDeadline(time.Now().Add(requestTime))
-	_ = rc.SetWriteDeadline(time.Now().Add(requestTime))
+	// A central without a device would set aside every record that names
+	// one, and count the stream as applied: it says so instead, before it
+	// takes anything.
+	switch empty, err := h.awaitsCopy(edge); {
+	case err != nil:
+		log.Printf("edgehub: is there anything to store the records of edge %s against: %v", edge, err)
+		answer(w, http.StatusInternalServerError, Answer{Error: "the batch could not be applied; send it again"})
+		return
+	case empty && h.seedWaits():
+		answer(w, http.StatusServiceUnavailable, Answer{Error: "central is starting again onto the copy it was sent"})
+		return
+	case empty:
+		answer(w, http.StatusPreconditionRequired, Answer{Seed: h.takesSeedFrom(edge),
+			Error: "central holds no devices: it starts from a copy of the edge's database before it takes records"})
+		return
+	}
+	extend(w)
 	batch, status, err := readBatch(w, r)
 	if err != nil {
 		answer(w, status, Answer{Error: err.Error()})

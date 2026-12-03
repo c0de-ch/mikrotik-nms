@@ -620,3 +620,33 @@ func TestEdgeTokens(t *testing.T) {
 		}
 	}
 }
+
+// MIKROTIK_NMS_EDGE_SEED names the one edge whose database an empty central
+// takes: an edge central knows, on an instance that keeps no outbox of its
+// own.
+func TestEdgeSeed(t *testing.T) {
+	token := strings.Repeat("a", MinEdgeTokenLen)
+	t.Setenv("MIKROTIK_NMS_JWT_SECRET", "test-secret")
+	t.Setenv("MIKROTIK_NMS_POLLERS", "")
+	t.Setenv("MIKROTIK_NMS_EDGE_TOKENS", "k1m="+token)
+
+	t.Setenv("MIKROTIK_NMS_EDGE_SEED", "")
+	if cfg, err := Load(); err != nil || cfg.EdgeSeedFrom != "" {
+		t.Fatalf("unset: %q, %v", cfg.EdgeSeedFrom, err)
+	}
+	t.Setenv("MIKROTIK_NMS_EDGE_SEED", " k1m ")
+	if cfg, err := Load(); err != nil || cfg.EdgeSeedFrom != "k1m" {
+		t.Fatalf("k1m: %q, %v", cfg.EdgeSeedFrom, err)
+	}
+	t.Setenv("MIKROTIK_NMS_EDGE_SEED", "site2")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "MIKROTIK_NMS_EDGE_SEED") {
+		t.Errorf("an edge central does not know: %v, want it refused", err)
+	}
+	// An instance that reads devices itself has a database of its own.
+	t.Setenv("MIKROTIK_NMS_EDGE_SEED", "k1m")
+	t.Setenv("MIKROTIK_NMS_EDGE_OUTBOX", "on")
+	t.Setenv("MIKROTIK_NMS_EDGE_ID", "site2")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "MIKROTIK_NMS_EDGE_SEED") {
+		t.Errorf("a seed on an instance with an outbox: %v, want it refused", err)
+	}
+}

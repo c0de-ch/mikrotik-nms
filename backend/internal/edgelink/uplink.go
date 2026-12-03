@@ -24,9 +24,13 @@ import (
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 )
 
-// recordsPath is central's endpoint (edgehub.RecordsPath; not imported: the
-// edge does not link central's apply half).
-const recordsPath = "/api/edge/v1/records"
+// recordsPath and seedPath are central's endpoints (edgehub.RecordsPath,
+// edgehub.SeedPath; not imported: the edge does not link central's apply
+// half).
+const (
+	recordsPath = "/api/edge/v1/records"
+	seedPath    = "/api/edge/v1/seed"
+)
 
 // Defaults of the uplink.
 const (
@@ -46,6 +50,11 @@ const (
 	retryMax   = time.Minute
 	// postTimeout bounds one post, central's apply included.
 	postTimeout = 60 * time.Second
+	// seedPart is how much of a copy of the database goes in one request.
+	seedPart = 8 << 20
+	// seedAgain: a central that asks for a copy again sooner than this after
+	// it was sent one is not sent another — something is wrong there.
+	seedAgain = 15 * time.Minute
 )
 
 // Uplink sends an edge's outbox to central.
@@ -58,6 +67,13 @@ type Uplink struct {
 
 	batchRecords, batchBytes int
 	catchUpAt                int64
+	// snapshot is where a copy of the database is written when central
+	// asks for one ("": this edge sends none); seedPart how much of it goes
+	// in one request; seeded when the last one was sent.
+	snapshot string
+	seedPart int
+	seeded   time.Time
+	now      func() time.Time
 	// sleep waits d or until ctx is done (false then); a test seam.
 	sleep func(ctx context.Context, d time.Duration) bool
 }
@@ -68,6 +84,7 @@ func New(db *sql.DB, centralURL, edge, token string) *Uplink {
 	return &Uplink{db: db, url: centralURL, edge: edge, token: token,
 		client:       &http.Client{Timeout: postTimeout},
 		batchRecords: batchRecords, batchBytes: batchBytes, catchUpAt: catchUpAt,
+		seedPart: seedPart, now: time.Now,
 		sleep: func(ctx context.Context, d time.Duration) bool {
 			t := time.NewTimer(d)
 			defer t.Stop()
@@ -78,6 +95,14 @@ func New(db *sql.DB, centralURL, edge, token string) *Uplink {
 				return true
 			}
 		}}
+}
+
+// UseSnapshots lets the uplink send central a copy of the database when
+// central holds none and asks for it: the copy is written to path (next to
+// the database: it needs as much room), sent, and removed.
+func (u *Uplink) UseSnapshots(path string) *Uplink {
+	u.snapshot = path
+	return u
 }
 
 // post is one batch as central takes it (edgehub.Batch).
@@ -97,11 +122,20 @@ type numbered struct {
 type reply struct {
 	AppliedSeq int64  `json:"applied_seq"`
 	Error      string `json:"error"`
+	Seed       bool   `json:"seed"`
+	Size       int64  `json:"size"`
+	Restarting bool   `json:"restarting"`
 }
 
 // errRefused: central does not take this edge's posts — its token is not
 // one central knows, or not this edge's. Retrying sooner changes nothing.
 var errRefused = errors.New("central refuses this edge: check MIKROTIK_NMS_EDGE_ID and MIKROTIK_NMS_EDGE_TOKEN here and MIKROTIK_NMS_EDGE_TOKENS on central")
+
+// errNoCopy: central holds no devices — nothing to store this edge's
+// records against — and takes no copy of the database from this edge. That
+// is central's configuration, or a copy somebody has to bring it.
+var errNoCopy = errors.New("central holds no devices and takes no copy of this edge's database: " +
+	"set MIKROTIK_NMS_EDGE_SEED to this edge's name on central, or start central from a copy of this database")
 
 // Run sends until ctx is done: a batch, then a short pause in which the next
 // one gathers — or none while a backlog waits —, and a growing pause after a
@@ -122,7 +156,7 @@ func (u *Uplink) Run(ctx context.Context) {
 				failing = msg
 			}
 			wait := retry
-			if errors.Is(err, errRefused) {
+			if errors.Is(err, errRefused) || errors.Is(err, errNoCopy) {
 				wait = retryMax
 			}
 			if !u.sleep(ctx, wait) {
@@ -199,6 +233,15 @@ func (u *Uplink) Pass(ctx context.Context) (sent int, err error) {
 		return 0, nil
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return 0, errRefused
+	case http.StatusPreconditionRequired:
+		// Central holds nothing to store the records against.
+		if !ans.Seed {
+			return 0, errNoCopy
+		}
+		if err := u.seedCentral(ctx); err != nil {
+			return 0, fmt.Errorf("central holds no devices and asked for a copy of this database: %w", err)
+		}
+		return 0, nil
 	case http.StatusRequestEntityTooLarge:
 		if u.batchRecords > 1 {
 			u.batchRecords, u.batchBytes = max(u.batchRecords/2, 1), max(u.batchBytes/2, 1)
