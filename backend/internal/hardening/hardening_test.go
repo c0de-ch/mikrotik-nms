@@ -311,3 +311,52 @@ func TestEveryPlanFollowsTheRules(t *testing.T) {
 		}
 	}
 }
+
+// The login test asks five things at most — a device's burst — and what a
+// read-only account must be refused is checked as a refusal.
+func TestChecks(t *testing.T) {
+	keys := func(cs []Check) []string {
+		var out []string
+		for _, c := range cs {
+			out = append(out, c.Key)
+		}
+		return out
+	}
+	poll := Checks(AccountPoll, "ether1", "192.0.2.34")
+	if got, want := keys(poll), []string{CheckRead, CheckLog, CheckSessions, CheckLive, CheckTest}; !slices.Equal(got, want) {
+		t.Fatalf("checks = %q, want %q", got, want)
+	}
+	if len(poll) > 5 {
+		t.Errorf("%d checks: more than fit the weakest class's burst with one command to spare", len(poll))
+	}
+	for _, c := range poll {
+		if c.What == "" || c.Command == "" {
+			t.Errorf("check %+v lacks its purpose or its command", c)
+		}
+	}
+	live, test := poll[3], poll[4]
+	if !slices.Equal(live.Args, []string{"=interface=ether1", "=once="}) || !slices.Equal(test.Args, []string{"=address=192.0.2.34", "=count=1"}) {
+		t.Errorf("live %q, test %q", live.Args, test.Args)
+	}
+	// nms-poll must not be able to test; nms-probe must.
+	if !test.MustBeDenied || !test.Passed(OutcomeDenied) || test.Passed(OutcomeOK) || test.Passed(OutcomeFailed) {
+		t.Errorf("the read-only account's test check: %+v", test)
+	}
+	probe := Checks(AccountProbe, "ether1", "192.0.2.34")[4]
+	if probe.MustBeDenied || !probe.Passed(OutcomeOK) || probe.Passed(OutcomeDenied) {
+		t.Errorf("the probe account's test check: %+v", probe)
+	}
+	// The print every read stands on must be answered; a command the device
+	// lacks is no failure elsewhere; a refusal or no answer always is.
+	read, log := poll[0], poll[1]
+	if !read.Passed(OutcomeOK) || read.Passed(OutcomeAbsent) || read.Passed(OutcomeDenied) {
+		t.Errorf("the read check passes on the wrong outcomes")
+	}
+	if !log.Passed(OutcomeOK) || !log.Passed(OutcomeAbsent) || log.Passed(OutcomeDenied) || log.Passed(OutcomeFailed) {
+		t.Errorf("the log check passes on the wrong outcomes")
+	}
+	// Without an interface or an address the checks that need them are left out.
+	if got, want := keys(Checks(AccountPoll, "", "")), []string{CheckRead, CheckLog, CheckSessions}; !slices.Equal(got, want) {
+		t.Errorf("checks without an interface and an address = %q, want %q", got, want)
+	}
+}
