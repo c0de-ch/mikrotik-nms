@@ -80,9 +80,15 @@ func writeSchedRefusal(w http.ResponseWriter, err error) bool {
 	case err == nil:
 		return false
 	case errors.As(err, &busy):
-		w.Header().Set("Retry-After", strconv.Itoa(max(1, int(math.Ceil(busy.RetryAfter.Seconds())))))
-		writeErrorCode(w, http.StatusTooManyRequests, CodeDeviceBusy,
-			"the device's command budget is used up for now — the NMS keeps it from being overloaded; try again shortly")
+		seconds := max(1, int(math.Ceil(busy.RetryAfter.Seconds())))
+		w.Header().Set("Retry-After", strconv.Itoa(seconds))
+		msg := "the device's command budget is used up for now — the NMS keeps it from being overloaded; try again shortly"
+		if busy.Why != "" {
+			// One of the slow lane's limits, not the budget: say which, and
+			// when — it can be half an hour.
+			msg = "not started: " + busy.Why + " — try again in " + retryIn(seconds)
+		}
+		writeErrorCode(w, http.StatusTooManyRequests, CodeDeviceBusy, msg)
 		return true
 	case errors.Is(err, devsched.ErrStale):
 		w.Header().Set("Retry-After", "10")
@@ -95,6 +101,15 @@ func writeSchedRefusal(w http.ResponseWriter, err error) bool {
 		return true
 	}
 	return false
+}
+
+// retryIn words a wait of seconds for a person: seconds up to a minute and a
+// half, whole minutes (rounded up) beyond.
+func retryIn(seconds int) string {
+	if seconds < 90 {
+		return strconv.Itoa(seconds) + " s"
+	}
+	return strconv.Itoa((seconds+59)/60) + " min"
 }
 
 func decodeJSON(r *http.Request, v interface{}) error {

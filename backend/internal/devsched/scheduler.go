@@ -17,15 +17,26 @@ import (
 var ErrStale = errors.New("devsched: dropped: it could not start before its deadline")
 
 // BusyError refuses interactive work the device's budget has no room for
-// (design 4.3: an immediate device_busy, never a queue). Nothing was sent.
+// (design 4.3: an immediate device_busy, never a queue), or a slow-lane
+// session one of the lane's limits is in the way of. Nothing was sent.
 type BusyError struct {
 	DeviceID   string
 	RetryAfter time.Duration
+	// Why is what is in the way when it is not the command budget — one of
+	// the slow lane's limits, as a clause a reader can be shown ("a speed
+	// test ran on this device less than 30 minutes ago"). "" = the budget.
+	Why string
 }
 
+// budgetUsedUp is why a request is refused for the command budget.
+const budgetUsedUp = "its command budget is used up for now"
+
 func (e *BusyError) Error() string {
-	return fmt.Sprintf("device %s is busy: its command budget is used up for now (retry after %s)",
-		e.DeviceID, e.RetryAfter.Round(time.Second))
+	why := e.Why
+	if why == "" {
+		why = budgetUsedUp
+	}
+	return fmt.Sprintf("device %s is busy: %s (retry after %s)", e.DeviceID, why, e.RetryAfter.Round(time.Second))
 }
 
 // IsBusy reports a BusyError.

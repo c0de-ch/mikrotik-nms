@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -308,5 +309,87 @@ func TestTurnRunsACallersSessionThroughTheWorker(t *testing.T) {
 	}
 	if snap, _ := s.Snapshot("sw"); snap.Stats.Commands != 6 || snap.Stats.Busy != 1 {
 		t.Fatalf("snapshot = %+v, want 6 commands run and 1 refused", snap)
+	}
+}
+
+// A refusal of the slow lane says which of its limits is in the way — not
+// the command budget, which has nothing to do with it; a refusal for the
+// budget says that.
+func TestSlowLaneRefusalsSayWhy(t *testing.T) {
+	why := func(err error) string {
+		t.Helper()
+		var b *BusyError
+		if !errors.As(err, &b) {
+			t.Fatalf("err = %v, want a BusyError", err)
+		}
+		if b.Why == "" || !strings.Contains(err.Error(), b.Why) || strings.Contains(err.Error(), "budget") {
+			t.Fatalf("refusal %q (why %q): want the limit named, and no word of a budget", err, b.Why)
+		}
+		return b.Why
+	}
+	clock := &fakeClock{now: t0}
+	s := New(func(string) devclass.Class { return devclass.C3 }, clock)
+
+	speed, err := s.Slow("a", SlowSpeedTest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.Slow("a", SlowTraceroute)
+	if got := why(err); got != "a speed test is running on this device" {
+		t.Errorf("beside a running speed test: %q", got)
+	}
+	_, err = s.Slow("b", SlowSpeedTest)
+	if got := why(err); got != whySpeedTestFleet {
+		t.Errorf("a second speed test fleet-wide: %q", got)
+	}
+	speed()
+	_, err = s.Slow("a", SlowSpeedTest)
+	if got := why(err); got != whySpeedTestRecent {
+		t.Errorf("a speed test within 30 min of the last: %q", got)
+	}
+
+	fw, err := s.Hold("a", SlowFirmware)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.Slow("a", SlowTraceroute)
+	if got := why(err); got != "a firmware action is running on this device" {
+		t.Errorf("beside a firmware action: %q", got)
+	}
+	trace, err := s.Slow("b", SlowTraceroute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.Slow("b", SlowSpeedTest)
+	if got := why(err); got != "a traceroute is running on this device" {
+		t.Errorf("beside a running traceroute: %q", got)
+	}
+	_, err = s.Slow("c", SlowTraceroute)
+	if got := why(err); got != whyFleetFull {
+		t.Errorf("a third session fleet-wide: %q", got)
+	}
+	fw.Release()
+	trace()
+	for i := 0; i < tracerouteMaxPerHour-1; i++ { // b ran one already
+		rel, err := s.Slow("b", SlowTraceroute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rel()
+	}
+	_, err = s.Slow("b", SlowTraceroute)
+	if got := why(err); got != whyTraceroutes {
+		t.Errorf("a seventh traceroute in the hour: %q", got)
+	}
+
+	// The budget: no limit of the lane, and the message says so.
+	link := s.Exec(fixedExec{run: &recordingRunner{}}, Interactive).Device(context.Background(), "d")
+	var refused error
+	for i := 0; i < 40 && refused == nil; i++ {
+		_, refused = link.Run("/ip/address/print")
+	}
+	var b *BusyError
+	if !errors.As(refused, &b) || b.Why != "" || !strings.Contains(refused.Error(), "its command budget is used up for now") {
+		t.Errorf("beyond the command budget: %v, want a BusyError naming the budget", refused)
 	}
 }

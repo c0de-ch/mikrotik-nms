@@ -66,6 +66,20 @@ var slowCommand = map[SlowKind]string{
 // but an admin's firmware action.
 func (k SlowKind) fleetLimited() bool { return k != SlowFirmware }
 
+// What is in the way of a refused slow session (BusyError.Why).
+var slowRunning = map[SlowKind]string{
+	SlowSpeedTest:  "a speed test is running on this device",
+	SlowTraceroute: "a traceroute is running on this device",
+	SlowFirmware:   "a firmware action is running on this device",
+}
+
+const (
+	whyFleetFull       = "two long-running sessions are open on other devices already"
+	whySpeedTestFleet  = "another speed test is running, and they run one at a time"
+	whySpeedTestRecent = "a speed test ran on this device less than 30 minutes ago"
+	whyTraceroutes     = "this device has run six traceroutes in the last hour"
+)
+
 // slowState is the slow lane's memory. Guarded by Scheduler.mu.
 type slowState struct {
 	open       map[string]SlowKind  // device → the kind of the session open on it
@@ -153,26 +167,26 @@ func (s *Scheduler) Hold(deviceID string, kind SlowKind) (*Hold, error) {
 	}
 	sl := &s.slow
 	sl.init()
-	busy := func(after time.Duration) (*Hold, error) {
+	busy := func(after time.Duration, why string) (*Hold, error) {
 		d.stats.Busy++
-		return nil, &BusyError{DeviceID: deviceID, RetryAfter: after}
+		return nil, &BusyError{DeviceID: deviceID, RetryAfter: after, Why: why}
 	}
 	if held, taken := sl.open[deviceID]; taken {
 		if held == SlowFirmware {
-			return busy(firmwareBusyRetry)
+			return busy(firmwareBusyRetry, slowRunning[held])
 		}
-		return busy(slowBusyRetry)
+		return busy(slowBusyRetry, slowRunning[held])
 	}
 	if kind.fleetLimited() && len(sl.open) >= slowFleetMax {
-		return busy(slowBusyRetry)
+		return busy(slowBusyRetry, whyFleetFull)
 	}
 	switch kind {
 	case SlowSpeedTest:
 		if sl.byKind[kind] >= speedTestFleetMax {
-			return busy(slowBusyRetry)
+			return busy(slowBusyRetry, whySpeedTestFleet)
 		}
 		if last, ok := sl.lastSpeed[deviceID]; ok && now.Sub(last) < speedTestEvery && !now.Before(last) {
-			return busy(speedTestEvery - now.Sub(last))
+			return busy(speedTestEvery-now.Sub(last), whySpeedTestRecent)
 		}
 		sl.lastSpeed[deviceID] = now
 	case SlowTraceroute:
@@ -184,7 +198,7 @@ func (s *Scheduler) Hold(deviceID string, kind SlowKind) (*Hold, error) {
 		}
 		sl.traceroute[deviceID] = keep
 		if len(keep) >= tracerouteMaxPerHour {
-			return busy(time.Hour - now.Sub(keep[0]))
+			return busy(time.Hour-now.Sub(keep[0]), whyTraceroutes)
 		}
 		sl.traceroute[deviceID] = append(keep, now)
 	}
