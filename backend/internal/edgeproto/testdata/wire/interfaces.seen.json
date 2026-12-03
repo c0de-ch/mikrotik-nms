@@ -1,0 +1,33 @@
+{
+  "kind": "interfaces.seen",
+  "subject": "subject-of-interfaces.seen",
+  "owner_gen": 7,
+  "observed_at": "2026-03-04T05:06:07.987654321Z",
+  "uid": "0195c0de-0000-7000-8000-000000000001",
+  "body": {
+    "Upserts": [
+      {
+        "Name": "s4",
+        "Type": "s5",
+        "MAC": "s6",
+        "MTU": 8,
+        "Running": true,
+        "Disabled": true,
+        "Comment": "s10"
+      },
+      {
+        "Name": "s12",
+        "Type": "s13",
+        "MAC": "s14",
+        "MTU": 16,
+        "Running": true,
+        "Disabled": true,
+        "Comment": "s18"
+      }
+    ],
+    "Keep": [
+      "s20",
+      "s21"
+    ]
+  }
+}

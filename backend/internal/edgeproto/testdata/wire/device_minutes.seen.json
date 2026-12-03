@@ -1,0 +1,57 @@
+{
+  "kind": "device_minutes.seen",
+  "subject": "subject-of-device_minutes.seen",
+  "owner_gen": 7,
+  "observed_at": "2026-03-04T05:06:07.987654321Z",
+  "uid": "0195c0de-0000-7000-8000-000000000001",
+  "body": {
+    "Rows": [
+      {
+        "DeviceID": "s4",
+        "Minute": "2026-03-04T05:11:07.123456789Z",
+        "PolledSeconds": 7,
+        "Tier0OK": 8,
+        "ReachableSeconds": 9,
+        "Paused": true,
+        "ProtectLevel": 11,
+        "GapReason": "s11",
+        "CPUSum": 13,
+        "CPUSamples": 14,
+        "CPUMax": 15,
+        "CPUPost": 17,
+        "FreeMemoryMin": 19,
+        "UptimeSeconds": 21,
+        "UptimeAt": "2026-03-04T05:27:07.123456789Z",
+        "Rebooted": true,
+        "NMSCmds": 24,
+        "NMSWallMs": 25,
+        "NMSRows": 26,
+        "NMSTimeouts": 27,
+        "NMSReconnects": 28
+      },
+      {
+        "DeviceID": "s29",
+        "Minute": "2026-03-04T05:36:07.123456789Z",
+        "PolledSeconds": 32,
+        "Tier0OK": 33,
+        "ReachableSeconds": 34,
+        "Paused": true,
+        "ProtectLevel": 36,
+        "GapReason": "s36",
+        "CPUSum": 38,
+        "CPUSamples": 39,
+        "CPUMax": 40,
+        "CPUPost": 42,
+        "FreeMemoryMin": 44,
+        "UptimeSeconds": 46,
+        "UptimeAt": "2026-03-04T05:52:07.123456789Z",
+        "Rebooted": true,
+        "NMSCmds": 49,
+        "NMSWallMs": 50,
+        "NMSRows": 51,
+        "NMSTimeouts": 52,
+        "NMSReconnects": 53
+      }
+    ]
+  }
+}

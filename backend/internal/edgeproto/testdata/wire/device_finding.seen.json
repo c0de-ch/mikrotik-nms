@@ -1,0 +1,12 @@
+{
+  "kind": "device_finding.seen",
+  "subject": "subject-of-device_finding.seen",
+  "owner_gen": 7,
+  "observed_at": "2026-03-04T05:06:07.987654321Z",
+  "uid": "0195c0de-0000-7000-8000-000000000001",
+  "body": {
+    "Kind": "s2",
+    "Severity": "s3",
+    "Detail": "s4"
+  }
+}

@@ -1,0 +1,83 @@
+{
+  "kind": "bridges.seen",
+  "subject": "subject-of-bridges.seen",
+  "owner_gen": 7,
+  "observed_at": "2026-03-04T05:06:07.987654321Z",
+  "uid": "0195c0de-0000-7000-8000-000000000001",
+  "body": {
+    "Bridges": [
+      {
+        "Name": "s4",
+        "Protocol": "s5",
+        "STPEnabled": true,
+        "BridgeID": "s7",
+        "RootBridgeID": "s8",
+        "RootPathCost": 10,
+        "RootPort": "s10",
+        "TopologyChanges": 12,
+        "LastTopologyChange": "s12",
+        "PortCount": 14,
+        "STPSource": "s14"
+      },
+      {
+        "Name": "s16",
+        "Protocol": "s17",
+        "STPEnabled": true,
+        "BridgeID": "s19",
+        "RootBridgeID": "s20",
+        "RootPathCost": 22,
+        "RootPort": "s22",
+        "TopologyChanges": 24,
+        "LastTopologyChange": "s24",
+        "PortCount": 26,
+        "STPSource": "s26"
+      }
+    ],
+    "Ports": [
+      {
+        "Bridge": "s29",
+        "Interface": "s30",
+        "Role": "s31",
+        "Status": "s32",
+        "Edge": true,
+        "PointToPoint": true,
+        "PathCost": 36,
+        "DesignatedBridge": "s36",
+        "TopologyChanges": 39,
+        "Forwarding": true,
+        "Learning": true,
+        "Inactive": true,
+        "Disabled": true,
+        "HWOffload": true,
+        "HWOffloadGroup": "s49",
+        "HW": true,
+        "Horizon": "s52",
+        "PVID": 55,
+        "PortState": "s55",
+        "EdgeConfig": "s56"
+      },
+      {
+        "Bridge": "s58",
+        "Interface": "s59",
+        "Role": "s60",
+        "Status": "s61",
+        "Edge": true,
+        "PointToPoint": true,
+        "PathCost": 65,
+        "DesignatedBridge": "s65",
+        "TopologyChanges": 68,
+        "Forwarding": true,
+        "Learning": true,
+        "Inactive": true,
+        "Disabled": true,
+        "HWOffload": true,
+        "HWOffloadGroup": "s78",
+        "HW": true,
+        "Horizon": "s81",
+        "PVID": 84,
+        "PortState": "s84",
+        "EdgeConfig": "s85"
+      }
+    ]
+  }
+}

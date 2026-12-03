@@ -1,0 +1,15 @@
+{
+  "kind": "probe.signal",
+  "subject": "subject-of-probe.signal",
+  "owner_gen": 7,
+  "observed_at": "2026-03-04T05:06:07.987654321Z",
+  "uid": "0195c0de-0000-7000-8000-000000000001",
+  "body": {
+    "AP": "s2",
+    "SSID": "s3",
+    "Band": "s4",
+    "SignalDBm": 7,
+    "TxRate": "s7",
+    "RxRate": "s8"
+  }
+}

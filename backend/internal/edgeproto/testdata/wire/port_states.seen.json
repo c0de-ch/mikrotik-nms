@@ -1,0 +1,35 @@
+{
+  "kind": "port_states.seen",
+  "subject": "subject-of-port_states.seen",
+  "owner_gen": 7,
+  "observed_at": "2026-03-04T05:06:07.987654321Z",
+  "uid": "0195c0de-0000-7000-8000-000000000001",
+  "body": {
+    "Ports": [
+      {
+        "Interface": "s4",
+        "Type": "s5",
+        "Running": true,
+        "Disabled": true,
+        "Slave": true,
+        "LastLinkUp": "s9",
+        "LastLinkDown": "s10",
+        "FlapCountWindow": 12,
+        "LoopProtectStatus": "s12",
+        "Comment": "s13"
+      },
+      {
+        "Interface": "s15",
+        "Type": "s16",
+        "Running": true,
+        "Disabled": true,
+        "Slave": true,
+        "LastLinkUp": "s20",
+        "LastLinkDown": "s21",
+        "FlapCountWindow": 23,
+        "LoopProtectStatus": "s23",
+        "Comment": "s24"
+      }
+    ]
+  }
+}
