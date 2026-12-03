@@ -1,0 +1,21 @@
+{
+  "kind": "probe.ping",
+  "subject": "subject-of-probe.ping",
+  "owner_gen": 7,
+  "observed_at": "2026-03-04T05:06:07.987654321Z",
+  "uid": "0195c0de-0000-7000-8000-000000000001",
+  "body": {
+    "FromHost": true,
+    "DeviceID": "s3",
+    "Address": "s4",
+    "Sent": 6,
+    "Received": 7,
+    "LossPct": 7.5,
+    "RTTMinMs": 9.5,
+    "RTTAvgMs": 11.5,
+    "RTTMaxMs": 13.5,
+    "JitterMs": 15.5,
+    "Error": "s16",
+    "AwaySince": "2026-03-04T05:23:07.123456789Z"
+  }
+}

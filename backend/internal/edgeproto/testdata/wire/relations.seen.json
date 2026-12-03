@@ -1,0 +1,25 @@
+{
+  "kind": "relations.seen",
+  "subject": "subject-of-relations.seen",
+  "owner_gen": 7,
+  "observed_at": "2026-03-04T05:06:07.987654321Z",
+  "uid": "0195c0de-0000-7000-8000-000000000001",
+  "body": {
+    "Relations": [
+      {
+        "Interface": "s4",
+        "Kind": "s5",
+        "Parent": "s6"
+      },
+      {
+        "Interface": "s8",
+        "Kind": "s9",
+        "Parent": "s10"
+      }
+    ],
+    "Kept": [
+      "s12",
+      "s13"
+    ]
+  }
+}

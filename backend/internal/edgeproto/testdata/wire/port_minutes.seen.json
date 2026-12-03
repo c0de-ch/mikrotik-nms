@@ -1,0 +1,57 @@
+{
+  "kind": "port_minutes.seen",
+  "subject": "subject-of-port_minutes.seen",
+  "owner_gen": 7,
+  "observed_at": "2026-03-04T05:06:07.987654321Z",
+  "uid": "0195c0de-0000-7000-8000-000000000001",
+  "body": {
+    "Rows": [
+      {
+        "DeviceID": "s4",
+        "Interface": "s5",
+        "Minute": "2026-03-04T05:12:07.123456789Z",
+        "RxBpsAvg": 8,
+        "TxBpsAvg": 9,
+        "RxBpsMax": 10,
+        "TxBpsMax": 11,
+        "RxPpsAvg": 12,
+        "TxPpsAvg": 13,
+        "RxBytes": 14,
+        "TxBytes": 15,
+        "RxPackets": 16,
+        "TxPackets": 17,
+        "Samples": 18,
+        "RxDrop": 20,
+        "TxDrop": 22,
+        "RxError": 24,
+        "TxError": 26,
+        "TxQueueDrop": 28,
+        "LinkDowns": 30,
+        "CoveredSeconds": 31
+      },
+      {
+        "DeviceID": "s32",
+        "Interface": "s33",
+        "Minute": "2026-03-04T05:40:07.123456789Z",
+        "RxBpsAvg": 36,
+        "TxBpsAvg": 37,
+        "RxBpsMax": 38,
+        "TxBpsMax": 39,
+        "RxPpsAvg": 40,
+        "TxPpsAvg": 41,
+        "RxBytes": 42,
+        "TxBytes": 43,
+        "RxPackets": 44,
+        "TxPackets": 45,
+        "Samples": 46,
+        "RxDrop": 48,
+        "TxDrop": 50,
+        "RxError": 52,
+        "TxError": 54,
+        "TxQueueDrop": 56,
+        "LinkDowns": 58,
+        "CoveredSeconds": 59
+      }
+    ]
+  }
+}

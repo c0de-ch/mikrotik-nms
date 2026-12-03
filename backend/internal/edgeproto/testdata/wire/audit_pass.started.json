@@ -1,0 +1,14 @@
+{
+  "kind": "audit_pass.started",
+  "subject": "subject-of-audit_pass.started",
+  "owner_gen": 7,
+  "observed_at": "2026-03-04T05:06:07.987654321Z",
+  "uid": "0195c0de-0000-7000-8000-000000000001",
+  "body": {
+    "Kind": "s2",
+    "Reason": "s3",
+    "AlertID": 5,
+    "RequestedBy": "s5",
+    "StartedAt": "2026-03-04T05:12:07.123456789Z"
+  }
+}

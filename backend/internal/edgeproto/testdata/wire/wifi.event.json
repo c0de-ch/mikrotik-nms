@@ -1,0 +1,22 @@
+{
+  "kind": "wifi.event",
+  "subject": "subject-of-wifi.event",
+  "owner_gen": 7,
+  "observed_at": "2026-03-04T05:06:07.987654321Z",
+  "uid": "0195c0de-0000-7000-8000-000000000001",
+  "body": {
+    "Event": "s2",
+    "Source": "s3",
+    "AP": "s4",
+    "SSID": "s5",
+    "Signal": "s6",
+    "Band": "s7",
+    "Channel": "s8",
+    "TxRate": "s9",
+    "RxRate": "s10",
+    "PrevAP": "s11",
+    "ControllerID": "s12",
+    "Reason": "s13",
+    "LastIP": "s14"
+  }
+}

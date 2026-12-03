@@ -1,0 +1,29 @@
+{
+  "kind": "bridge_vlans.seen",
+  "subject": "subject-of-bridge_vlans.seen",
+  "owner_gen": 7,
+  "observed_at": "2026-03-04T05:06:07.987654321Z",
+  "uid": "0195c0de-0000-7000-8000-000000000001",
+  "body": {
+    "VLANs": [
+      {
+        "Bridge": "s4",
+        "VLANIDs": "s5",
+        "Tagged": "s6",
+        "Untagged": "s7",
+        "CurrentTagged": "s8",
+        "CurrentUntagged": "s9",
+        "Comment": "s10"
+      },
+      {
+        "Bridge": "s12",
+        "VLANIDs": "s13",
+        "Tagged": "s14",
+        "Untagged": "s15",
+        "CurrentTagged": "s16",
+        "CurrentUntagged": "s17",
+        "Comment": "s18"
+      }
+    ]
+  }
+}

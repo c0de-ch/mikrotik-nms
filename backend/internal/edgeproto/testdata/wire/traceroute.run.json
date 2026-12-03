@@ -1,0 +1,37 @@
+{
+  "kind": "traceroute.run",
+  "subject": "subject-of-traceroute.run",
+  "owner_gen": 7,
+  "observed_at": "2026-03-04T05:06:07.987654321Z",
+  "uid": "0195c0de-0000-7000-8000-000000000001",
+  "body": {
+    "FromHost": true,
+    "DeviceID": "s3",
+    "Address": "s4",
+    "Hops": [
+      {
+        "hop": 8,
+        "address": "s8",
+        "loss_pct": 9.5,
+        "sent": 11,
+        "last_ms": 12.5,
+        "avg_ms": 14.5,
+        "best_ms": 16.5,
+        "worst_ms": 18.5,
+        "status": "s19"
+      },
+      {
+        "hop": 22,
+        "address": "s22",
+        "loss_pct": 23.5,
+        "sent": 25,
+        "last_ms": 26.5,
+        "avg_ms": 28.5,
+        "best_ms": 30.5,
+        "worst_ms": 32.5,
+        "status": "s33"
+      }
+    ],
+    "Error": "s34"
+  }
+}
