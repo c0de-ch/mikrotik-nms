@@ -178,6 +178,13 @@ type DeviceSpec struct {
 	// towards it.
 	Address string
 	APIPort int
+	// DialRev changes whenever what a session to the device is dialled with
+	// changes — its address, port, TLS flag, pin or login. A session opened
+	// before the change is gone and none can be reopened from what was
+	// remembered, so the read that opens a device's session (the info pass)
+	// runs again when it sees another DialRev. Opaque, and comparable only
+	// with values of the same process.
+	DialRev string
 	// Version is the RouterOS version the info pass stored, "" before it
 	// read the device: the bridge read picks its print forms by it.
 	Version string

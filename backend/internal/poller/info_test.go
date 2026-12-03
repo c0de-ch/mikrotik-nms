@@ -332,3 +332,131 @@ func TestLivenessEnrichesANewDeviceUnlessPaused(t *testing.T) {
 		t.Fatalf("not enriched: board %q, version %q, class %q", d.Board, d.ROSVersion, d.DeviceClass)
 	}
 }
+
+// A device whose connection was edited — its address, port, TLS flag, pin or
+// login — has no session any more: the pool forgot what it dialled it with,
+// and no other loop can open one. The info pass, the one read that does,
+// runs again at its next tick instead of an inventory interval later; an
+// edit of anything else leaves the schedule alone, and a paused device waits
+// for the end of its pause.
+func TestInfoPassReconnectsADeviceWhoseConnectionChanged(t *testing.T) {
+	db := pollerTestDB(t)
+	mustCreateDevice(t, db, &queries.Device{ID: "r", Identity: "r", Address: "192.0.2.62", Username: "admin", PasswordEnc: "old",
+		Status: "online"})
+	clock := &testClock{t: at(12, 0, 0)}
+	seams := monolithSeams(db, nil, nil, NewCadence(db, nil), clock.now)
+	run := infoDevice(mysteryBoard("1400"))
+	connects := 0
+	seams.Connect = connectFunc(func(string) (routeros.Runner, error) { connects++; return run, nil })
+	p := NewInfoPoller(seams, nil, clock.now)
+	p.clock = newTierClock(NewScheduleRegistry())
+	tick := func() int {
+		t.Helper()
+		clock.set(clock.now().Add(pollerTick))
+		before := connects
+		p.tick(context.Background(), clock.now())
+		return connects - before
+	}
+	edit := func(change func(d *queries.Device)) {
+		t.Helper()
+		d, err := queries.GetDevice(db, "r")
+		if err != nil {
+			t.Fatal(err)
+		}
+		change(d)
+		if err := queries.UpdateDevice(db, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if n := tick(); n != 1 {
+		t.Fatalf("the first look at the device connected %d times, want 1", n)
+	}
+	if n := tick() + tick(); n != 0 {
+		t.Fatalf("%d more passes right after the first, want none before the next inventory read", n)
+	}
+	for what, change := range map[string]func(){
+		"the address":   func() { edit(func(d *queries.Device) { d.Address = "192.0.2.63" }) },
+		"the port":      func() { edit(func(d *queries.Device) { d.APIPort = 8729 }) },
+		"TLS and a pin": func() { edit(func(d *queries.Device) { d.UseTLS, d.PinCertSHA256 = true, strings.Repeat("ab", 32) }) },
+		"the pin":       func() { edit(func(d *queries.Device) { d.PinCertSHA256 = strings.Repeat("cd", 32) }) },
+		"the user name": func() { edit(func(d *queries.Device) { d.Username = "nms-poll" }) },
+		"the password": func() {
+			if err := queries.SetDevicePassword(db, "r", "new"); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		change()
+		if n := tick(); n != 1 {
+			t.Errorf("after an edit of %s the next tick connected %d times, want 1", what, n)
+		}
+		if n := tick() + tick(); n != 0 {
+			t.Errorf("after an edit of %s: %d more passes, want one per change", what, n)
+		}
+	}
+
+	// What is not the connection does not move the schedule.
+	edit(func(d *queries.Device) { d.Notes, d.Identity = "rack 3", "r-renamed" })
+	if n := tick(); n != 0 {
+		t.Errorf("an edit of the notes and the name connected %d times", n)
+	}
+
+	// Paused: nothing but liveness runs; the new connection is taken up when
+	// the pause ends.
+	if err := queries.PauseDevicePolling(db, "r", clock.now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := queries.SetDevicePassword(db, "r", "newer"); err != nil {
+		t.Fatal(err)
+	}
+	if n := tick() + tick(); n != 0 {
+		t.Errorf("a paused device was connected to %d times", n)
+	}
+	clock.set(clock.now().Add(2 * time.Minute))
+	if n := tick(); n != 1 {
+		t.Errorf("after the pause the next tick connected %d times, want 1", n)
+	}
+}
+
+// DialRev names a device's connection without giving it away: equal for the
+// same connection, another value for any other, and nothing of the login to
+// be read off it.
+func TestDialRev(t *testing.T) {
+	base := queries.Device{Address: "192.0.2.62", APIPort: 8728, Username: "admin", PasswordEnc: "s3cret-pass"}
+	rev := dialRev(base)
+	if rev == "" || rev != dialRev(base) {
+		t.Fatalf("dialRev = %q, then %q: want one stable value", rev, dialRev(base))
+	}
+	if strings.Contains(rev, "s3cret") || strings.Contains(rev, "admin") || len(rev) != 16 {
+		t.Errorf("dialRev = %q, want 16 opaque hex digits", rev)
+	}
+	for what, change := range map[string]func(d *queries.Device){
+		"address":  func(d *queries.Device) { d.Address = "192.0.2.63" },
+		"port":     func(d *queries.Device) { d.APIPort = 8729 },
+		"TLS":      func(d *queries.Device) { d.UseTLS = true },
+		"pin":      func(d *queries.Device) { d.PinCertSHA256 = strings.Repeat("ab", 32) },
+		"username": func(d *queries.Device) { d.Username = "nms-poll" },
+		"password": func(d *queries.Device) { d.PasswordEnc = "another" },
+	} {
+		d := base
+		change(&d)
+		if dialRev(d) == rev {
+			t.Errorf("a changed %s left the DialRev as it was", what)
+		}
+	}
+	// Fields that run into each other must not: user "ab" + password "c"
+	// is not user "a" + password "bc".
+	a, b := base, base
+	a.Username, a.PasswordEnc = "ab", "c"
+	b.Username, b.PasswordEnc = "a", "bc"
+	if dialRev(a) == dialRev(b) {
+		t.Error("two different logins have one DialRev")
+	}
+	// What is not the connection does not count.
+	other := base
+	other.Identity, other.Notes, other.Status, other.ROSVersion = "renamed", "rack 3", "offline", "7.25.2"
+	if dialRev(other) != rev {
+		t.Error("the name, notes, status or version changed the DialRev")
+	}
+}
