@@ -473,3 +473,61 @@ func TestHardenedLoginTestMeetsTheDevicesBudget(t *testing.T) {
 		t.Errorf("a test with the burst free = %d %s", code, rec.Body.String())
 	}
 }
+
+// A change of how the NMS logs in to a device is in the audit log with who
+// made it: what changed, old and new — the pin and the password only as
+// "changed", never their values. An edit of anything else leaves no entry.
+func TestConnectionChangesAreAudited(t *testing.T) {
+	db := newTestDB(t)
+	s := &Server{db: db, pool: routeros.NewPool(), cfg: &config.Config{Pollers: config.PollersLocal}}
+	if err := queries.CreateDevice(db, &queries.Device{ID: "d", Identity: "wlan-ap02", Address: "192.0.2.34", APIPort: 8728,
+		Username: "admin", PasswordEnc: "old-secret", Status: "online"}); err != nil {
+		t.Fatal(err)
+	}
+	put := func(body string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPut, "/devices/d", strings.NewReader(body))
+		req.SetPathValue("id", "d")
+		rec := httptest.NewRecorder()
+		s.handleUpdateDevice(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("PUT %s = %d %s", body, rec.Code, rec.Body.String())
+		}
+	}
+	entries := func() []string {
+		t.Helper()
+		es, err := queries.ListAuditLog(db, "d", 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, e := range es {
+			out = append(out, e.Action+": "+e.Detail)
+		}
+		return out
+	}
+
+	put(`{"notes":"rack 3","identity":"wlan-ap02b"}`)
+	if got := entries(); len(got) != 0 {
+		t.Fatalf("an edit of the notes and the name was audited: %q", got)
+	}
+	// The wizard's switch.
+	pin := strings.Repeat("ab", 32)
+	put(`{"username":"nms-poll","password":"new-typed-secret","use_tls":true,"pin_cert_sha256":"` + pin + `","api_port":8729}`)
+	got := entries()
+	want := "device_connection_changed: port 8728 → 8729, TLS on, user admin → nms-poll, certificate pinned, password changed"
+	if len(got) != 1 || got[0] != want {
+		t.Fatalf("audit = %q, want %q", got, want)
+	}
+	if strings.Contains(got[0], "secret") || strings.Contains(got[0], pin) {
+		t.Errorf("the audit entry carries a secret or the pin: %q", got[0])
+	}
+	// Each kind of change is worded.
+	put(`{"address":"192.0.2.35","pin_cert_sha256":"` + strings.Repeat("cd", 32) + `"}`)
+	put(`{"use_tls":false,"pin_cert_sha256":"","api_port":8728}`)
+	got = entries()
+	if len(got) != 3 || !slices.Contains(got, "device_connection_changed: address 192.0.2.34 → 192.0.2.35, pin changed") ||
+		!slices.Contains(got, "device_connection_changed: port 8729 → 8728, TLS off, pin removed") {
+		t.Errorf("audit = %q", got)
+	}
+}

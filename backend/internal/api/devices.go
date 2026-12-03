@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -225,6 +226,7 @@ func (s *Server) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
 		return [5]any{existing.Address, existing.APIPort, existing.UseTLS, existing.Username, existing.PinCertSHA256}
 	}
 	before := dialled()
+	was := *existing
 
 	if req.PinCertSHA256 != nil {
 		pin, err := rosutil.NormalizePin(*req.PinCertSHA256)
@@ -276,9 +278,48 @@ func (s *Server) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
 	if s.pool != nil && (req.Password != "" || before != dialled()) {
 		s.pool.Forget(id)
 	}
+	// How the NMS logs in to a device is the kind of change someone will
+	// ask about later: who moved it to another account, port or pin.
+	if what := connectionChange(was, *existing, req.Password != ""); what != "" {
+		s.audit(r, "device_connection_changed", id, what)
+	}
 	s.invalidateTrafficTopo()
 
 	writeJSON(w, http.StatusOK, existing)
+}
+
+// connectionChange words what an edit changed of how the NMS reaches and
+// logs in to a device, for the audit log ("" = nothing): the address, port,
+// TLS flag and user name with their old and new values, the pin and the
+// password only as "changed" — never a secret, nor a fingerprint someone
+// could paste back.
+func connectionChange(was, now queries.Device, password bool) string {
+	var parts []string
+	if was.Address != now.Address {
+		parts = append(parts, "address "+was.Address+" → "+now.Address)
+	}
+	if was.APIPort != now.APIPort {
+		parts = append(parts, fmt.Sprintf("port %d → %d", was.APIPort, now.APIPort))
+	}
+	if was.UseTLS != now.UseTLS {
+		parts = append(parts, "TLS "+map[bool]string{true: "on", false: "off"}[now.UseTLS])
+	}
+	if was.Username != now.Username {
+		parts = append(parts, "user "+was.Username+" → "+now.Username)
+	}
+	switch {
+	case was.PinCertSHA256 == now.PinCertSHA256:
+	case was.PinCertSHA256 == "":
+		parts = append(parts, "certificate pinned")
+	case now.PinCertSHA256 == "":
+		parts = append(parts, "pin removed")
+	default:
+		parts = append(parts, "pin changed")
+	}
+	if password {
+		parts = append(parts, "password changed")
+	}
+	return strings.Join(parts, ", ")
 }
 
 func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
