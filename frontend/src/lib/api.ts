@@ -256,6 +256,17 @@ export const api = {
     // with their fix, the last passes and when the next audit runs. From the
     // database — reading it costs the device nothing.
     hygiene: (token: string, id: string) => apiFetch<DeviceHygiene>(`/devices/${id}/hygiene`, { token }),
+    // Admin: the plan that moves the device to its own read-only account
+    // over API-TLS with a pinned certificate — text for the operator's
+    // terminal; nothing is sent to the device.
+    hardening: (token: string, id: string) => apiFetch<DeviceHardening>(`/devices/${id}/hardening`, { token }),
+    // Admin: try the new login before the device is switched to it. Changes
+    // nothing; 429 when the device's budget has no room for the checks now.
+    testHardenedLogin: (
+      token: string,
+      id: string,
+      data: { username: string; password: string; port: number; pin_cert_sha256: string },
+    ) => apiFetch<HardeningLoginTest>(`/devices/${id}/hardening/test`, { method: "POST", token, body: JSON.stringify(data) }),
     // Admin: start a pass now. One of each kind per device and hour (429),
     // refused while the device is paused, has no API session or already
     // runs a pass (409), and while polling is off (503).
@@ -887,6 +898,60 @@ export interface HygienePassState {
   next_run?: string;
   // When an admin may next ask for this pass; null = now.
   available_at: string | null;
+}
+
+// One step of a hardening plan: commands for the device's terminal.
+export interface HardeningStep {
+  title: string;
+  text: string;
+  commands: string[];
+  read_only?: boolean;
+  optional?: boolean;
+}
+
+export interface HardeningPlan {
+  // todo: carry it out; done: the device is already on its own account over
+  // pinned TLS; blocked: see blockers — there are no steps.
+  state: "todo" | "done" | "blocked";
+  blockers: string[];
+  warnings: string[];
+  account: string;
+  policy: string;
+  // The NMS's addresses: the only ones the account and API-SSL admit.
+  sources: string[];
+  // What stands for the password in the commands; the browser fills it in.
+  password_placeholder: string;
+  prepare: HardeningStep[];
+  login: { username: string; port: number; use_tls: boolean };
+  tighten: HardeningStep[];
+  rollback: HardeningStep[];
+}
+
+// GET /devices/{id}/hardening
+export interface DeviceHardening {
+  device_id: string;
+  identity: string;
+  current: { username: string; port: number; use_tls: boolean; pinned: boolean };
+  plan: HardeningPlan;
+}
+
+export interface HardeningCheck {
+  key: string;
+  what: string;
+  command: string;
+  must_be_denied?: boolean;
+  outcome: "ok" | "denied" | "absent" | "failed";
+  passed: boolean;
+  detail?: string;
+}
+
+// POST /devices/{id}/hardening/test
+export interface HardeningLoginTest {
+  ok: boolean;
+  // How far the test got.
+  stage: "connect" | "certificate" | "login" | "checks";
+  message: string;
+  checks: HardeningCheck[];
 }
 
 // GET /devices/{id}/hygiene

@@ -24,6 +24,7 @@ import { useWebSocket } from "@/hooks/use-websocket";
 import { EditConnectionDialog, TLSPinMissingBadge, TLSPinMissingNotice } from "@/components/devices/device-connection";
 import { DeviceLoadBadges } from "@/components/devices/device-load";
 import { FindingsCard } from "@/components/devices/findings-card";
+import { HardeningDialog } from "@/components/devices/hardening-wizard";
 import { useDeviceHygiene } from "@/components/devices/hygiene";
 import { LoadCard } from "@/components/devices/load-card";
 import { DeviceLoadTab } from "@/components/devices/load-tab";
@@ -144,7 +145,10 @@ export default function DeviceDetailPage() {
           )}
         </div>
         {token && user?.role === "admin" && (
-          <EditConnectionDialog device={device} token={token} onSaved={() => setReload((n) => n + 1)} />
+          <>
+            <HardeningDialog device={device} token={token} onSwitched={() => setReload((n) => n + 1)} />
+            <EditConnectionDialog device={device} token={token} onSaved={() => setReload((n) => n + 1)} />
+          </>
         )}
         <Button
           variant="outline"
