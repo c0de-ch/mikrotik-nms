@@ -35,13 +35,22 @@ func (s *Server) deviceLink(ctx context.Context, deviceID string) routeros.Runne
 	return routeros.PoolExec{Pool: s.pool}.Device(ctx, deviceID)
 }
 
-// slowGate reserves a slow-lane session of kind on deviceID: s.slow, or one
+// slowHold reserves deviceID's slow lane for work of kind: s.slow, or a lane
 // that lets everything through when none was wired.
-func (s *Server) slowGate(deviceID string, kind devsched.SlowKind) (func(), error) {
+func (s *Server) slowHold(deviceID string, kind devsched.SlowKind) (poller.SlowHold, error) {
 	if s.slow != nil {
 		return s.slow(deviceID, kind)
 	}
-	return func() {}, nil
+	return poller.OpenLane(deviceID, kind)
+}
+
+// slowGate is slowHold for the work of one session: it returns the release.
+func (s *Server) slowGate(deviceID string, kind devsched.SlowKind) (func(), error) {
+	hold, err := s.slowHold(deviceID, kind)
+	if err != nil {
+		return nil, err
+	}
+	return hold.Release, nil
 }
 
 // writeErrorCode is writeError with a machine-readable code next to the

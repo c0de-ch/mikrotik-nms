@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -134,11 +135,13 @@ func (s *Server) handleApproveAddressProposal(w http.ResponseWriter, r *http.Req
 	}
 
 	mv := poller.AddressMove{DeviceID: p.DeviceID, OldAddr: p.OldAddress, NewAddr: p.NewAddress, MAC: p.MAC}
-	summary, err := poller.VerifyAndCommitAddressMove(s.db, s.pool, s.hub, mv)
+	// An approval is carried through even when its browser has gone: the
+	// verification is not cut short by the request's end.
+	summary, err := poller.VerifyAndCommitAddressMove(context.WithoutCancel(r.Context()), s.db, s.pool, s.hub, mv, s.turn)
 	outcome, result := queries.ProposalApproved, summary
 	action, detail, what := "address_move_approved", summary, "the device was moved ("+summary+")"
 	if err != nil {
-		if writeDialPolicyError(w, err) {
+		if writeDialPolicyError(w, err) || writeSchedRefusal(w, err) {
 			return // environment, not a verdict: the proposal stays pending
 		}
 		var me *poller.MoveError

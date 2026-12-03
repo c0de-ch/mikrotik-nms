@@ -53,6 +53,13 @@ func IsProtected(err error) bool {
 	return errors.As(err, &p)
 }
 
+// IsRefusal reports an error with which the scheduler turned a request down
+// before anything was sent: a BusyError, a ProtectedError or ErrStale. It is
+// no answer of the device — what was asked may be asked again.
+func IsRefusal(err error) bool {
+	return IsBusy(err) || IsProtected(err) || errors.Is(err, ErrStale)
+}
+
 // refusedAt reports a priority protect level l does not let through.
 func refusedAt(l devclass.ProtectLevel, p Priority) bool {
 	switch l {
@@ -198,7 +205,8 @@ type Stats struct {
 	Stale     int
 	Busy      int
 	Protected int
-	// Slow counts the slow-lane sessions reserved.
+	// Slow counts the slow-lane sessions charged: one per reservation and
+	// one per further session opened under it (Hold.Session).
 	Slow int
 }
 
@@ -329,6 +337,14 @@ func (c connectAt) Connect(ctx context.Context, deviceID string) (routeros.Runne
 		return run, err
 	}
 	return c.s.handle(ctx, deviceID, c.prio, run), nil
+}
+
+// Turn is run — a session to deviceID its caller opened itself, the
+// address-move verification's at the proposed address — as one turn of
+// deviceID's work at priority p: every command waits for the device's worker,
+// as on Exec's links. Opening and closing the session stay the caller's.
+func (s *Scheduler) Turn(ctx context.Context, deviceID string, p Priority, run routeros.Runner) routeros.Runner {
+	return s.handle(ctx, deviceID, p, run)
 }
 
 // Handle is the link of one turn of reads: each command it runs waits for

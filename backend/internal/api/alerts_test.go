@@ -14,6 +14,7 @@ import (
 	"github.com/mikrotik-nms/backend/internal/auth"
 	"github.com/mikrotik-nms/backend/internal/config"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
+	"github.com/mikrotik-nms/backend/internal/poller"
 )
 
 // fakeAlertTester records the channel a test notification went to.
@@ -43,7 +44,7 @@ func newAlertsFixture(t *testing.T) *alertsFixture {
 	f := &alertsFixture{t: t, tokens: map[string]string{}}
 	f.s = &Server{db: db, cfg: cfg}
 	// The real router, so the role gates are the production ones.
-	r := NewRouter(db, nil, cfg, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	r := NewRouter(db, nil, cfg, nil, nil, nil, nil, nil, nil, nil, nil, poller.Scheduling{})
 	f.h = r
 	for _, role := range []string{"admin", "viewer"} {
 		if err := queries.CreateUser(db, &queries.User{ID: "u-" + role, Username: role, PasswordHash: "x", Role: role}); err != nil {

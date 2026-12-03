@@ -49,7 +49,7 @@ func pinFindings(t *testing.T, db *sql.DB, deviceID string) []string {
 // and commits.
 func TestVerifyAndCommitAddressMove_PinnedTLSCommits(t *testing.T) {
 	db, fake, mv := tlsMoveFixture(t, func(f *routerostest.Device) string { return f.Fingerprint() })
-	if _, err := VerifyAndCommitAddressMove(db, routeros.NewPool(), ws.NewHub(), mv); err != nil {
+	if _, err := verifyMove(db, routeros.NewPool(), ws.NewHub(), mv); err != nil {
 		t.Fatalf("verify: %v", err)
 	}
 	assertAddr(t, db, "d1", "127.0.0.1")
@@ -66,7 +66,7 @@ func TestVerifyAndCommitAddressMove_PinnedTLSCommits(t *testing.T) {
 // mismatch is the device's finding.
 func TestVerifyAndCommitAddressMove_PinMismatchSendsNoCredential(t *testing.T) {
 	db, fake, mv := tlsMoveFixture(t, func(*routerostest.Device) string { return strings.Repeat("ab", 32) })
-	_, err := VerifyAndCommitAddressMove(db, routeros.NewPool(), ws.NewHub(), mv)
+	_, err := verifyMove(db, routeros.NewPool(), ws.NewHub(), mv)
 	var me *MoveError
 	if !errors.As(err, &me) || me.Category != MoveDialFailed || !errors.Is(err, routeros.ErrPinMismatch) {
 		t.Fatalf("err = %v, want a refused move over the pin mismatch", err)
@@ -83,7 +83,7 @@ func TestVerifyAndCommitAddressMove_PinMismatchSendsNoCredential(t *testing.T) {
 // A TLS device without a pin is not moved either: nothing is dialled.
 func TestVerifyAndCommitAddressMove_NoPinNoDial(t *testing.T) {
 	db, fake, mv := tlsMoveFixture(t, func(*routerostest.Device) string { return "" })
-	if _, err := VerifyAndCommitAddressMove(db, routeros.NewPool(), ws.NewHub(), mv); !errors.Is(err, routeros.ErrPinMissing) {
+	if _, err := verifyMove(db, routeros.NewPool(), ws.NewHub(), mv); !errors.Is(err, routeros.ErrPinMissing) {
 		t.Fatalf("err = %v, want ErrPinMissing", err)
 	}
 	if fake.Conns() != 0 {

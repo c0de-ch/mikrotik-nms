@@ -166,3 +166,147 @@ func TestSlowLaneDedicatedWrapper(t *testing.T) {
 		end()
 	}
 }
+
+// An admin's firmware action takes its device's slot like any slow session —
+// no speed test or traceroute beside it, and none of it beside one — but is
+// never refused for the fleet-wide limit, which it counts towards: the probes
+// wait for it, not it for them. What it holds off is told to come back in a
+// minute, not in seconds: it lasts.
+func TestSlowLaneFirmware(t *testing.T) {
+	clock := &fakeClock{now: t0}
+	s := New(func(string) devclass.Class { return devclass.C3 }, clock)
+	fw, err := s.Hold("a", SlowFirmware)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []SlowKind{SlowSpeedTest, SlowTraceroute, SlowFirmware} {
+		if _, err := s.Slow("a", kind); busyAfter(t, err) != firmwareBusyRetry {
+			t.Fatalf("a %s beside a firmware action on its device was not put off for a minute", kind)
+		}
+	}
+	trace, err := s.Slow("b", SlowTraceroute)
+	if err != nil {
+		t.Fatalf("a traceroute elsewhere beside one firmware action: %v", err)
+	}
+	// Two are open fleet-wide: a probe is held back, a firmware action is not.
+	if _, err := s.Slow("c", SlowTraceroute); busyAfter(t, err) != slowBusyRetry {
+		t.Fatal("a third session fleet-wide was not refused")
+	}
+	fw2, err := s.Hold("c", SlowFirmware)
+	if err != nil {
+		t.Fatalf("a firmware action with the fleet's two places taken: %v", err)
+	}
+	// It counts: with the traceroute ended two firmware actions still fill
+	// the fleet.
+	trace()
+	if _, err := s.Slow("d", SlowTraceroute); busyAfter(t, err) != slowBusyRetry {
+		t.Fatal("a traceroute beside two firmware actions was not refused")
+	}
+	fw.Release()
+	fw.Release() // a second release changes nothing
+	if rel, err := s.Slow("d", SlowTraceroute); err != nil {
+		t.Fatalf("after a firmware action ended: %v", err)
+	} else {
+		rel()
+	}
+	// The device's slot: a speed test running holds a firmware action off.
+	speed, err := s.Slow("a", SlowSpeedTest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Hold("a", SlowFirmware); busyAfter(t, err) != slowBusyRetry {
+		t.Fatal("a firmware action beside a running speed test was not refused")
+	}
+	speed()
+	fw2.Release()
+	// Everything was given back: two probes fit again.
+	for _, id := range []string{"a", "c"} {
+		if _, err := s.Slow(id, SlowTraceroute); err != nil {
+			t.Fatalf("a traceroute on %s after every release: %v", id, err)
+		}
+	}
+}
+
+// A release counts once: counted twice, the second would let two speed tests
+// run at the same time.
+func TestSlowReleaseCountsOnce(t *testing.T) {
+	clock := &fakeClock{now: t0}
+	s := New(func(string) devclass.Class { return devclass.C3 }, clock)
+	first, err := s.Slow("a", SlowSpeedTest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first()
+	first()
+	if _, err := s.Slow("b", SlowSpeedTest); err != nil {
+		t.Fatalf("a speed test after the first ended: %v", err)
+	}
+	if _, err := s.Slow("c", SlowSpeedTest); busyAfter(t, err) != slowBusyRetry {
+		t.Fatal("a second speed test at the same time was not refused")
+	}
+}
+
+// A hold is charged as its first session; every further session opened under
+// it is charged the same — login, command, logout — and none once released.
+// Protect mode refuses it.
+func TestSlowHoldChargesEachSession(t *testing.T) {
+	clock := &fakeClock{now: t0}
+	s := New(func(string) devclass.Class { return devclass.C2 }, clock)
+	h, err := s.Hold("a", SlowFirmware)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// C2: 10 commands and 4.0 × 10/30 cost-s held; a firmware command is an
+	// ordinary one (0.03 s).
+	want := func(when string, commands, cost float64, sessions int) {
+		t.Helper()
+		snap, _ := s.Snapshot("a")
+		if snap.Balances.Commands != commands || math.Abs(snap.Balances.CostSec-cost) > 1e-9 || snap.Stats.Slow != sessions {
+			t.Fatalf("%s: %+v, want %v commands, %v cost-s, %d sessions", when, snap, commands, cost, sessions)
+		}
+	}
+	full := 4.0 * 10 / 30
+	want("after the reservation", 7, full-0.03, 1)
+	h.Session()
+	want("after a second session", 4, full-0.06, 2)
+	h.Release()
+	h.Session()
+	want("a session after the release", 4, full-0.06, 2)
+
+	s.mu.Lock()
+	s.devs["a"].protect.level = devclass.ProtectShed
+	s.mu.Unlock()
+	if _, err := s.Hold("a", SlowFirmware); !IsProtected(err) {
+		t.Fatalf("a firmware action at L1: %v, want ProtectedError", err)
+	}
+}
+
+// Turn runs a session its caller opened as the device's own work: on the
+// given session, through the worker, against the device's budget.
+func TestTurnRunsACallersSessionThroughTheWorker(t *testing.T) {
+	clock := &fakeClock{now: t0}
+	s := New(classes(map[string]devclass.Class{"sw": devclass.C1}), clock)
+	pooled, own := &recordingRunner{}, &recordingRunner{}
+	if _, err := s.Exec(fixedExec{run: pooled}, Interactive).Device(context.Background(), "sw").Run("/ip/address/print"); err != nil {
+		t.Fatal(err)
+	}
+	turn := s.Turn(context.Background(), "sw", Interactive, own)
+	for i := 0; i < 5; i++ {
+		if _, err := turn.Run("/system/resource/print"); err != nil {
+			t.Fatalf("command %d: %v", i+1, err)
+		}
+	}
+	// Six commands of the device's burst are gone, whichever session ran them.
+	if err := runWithin(t, turn, "/interface/print"); !IsBusy(err) {
+		t.Fatalf("a seventh command: %v, want a BusyError", err)
+	}
+	if got, want := len(own.commands()), 5; got != want {
+		t.Fatalf("%d commands on the caller's session, want %d", got, want)
+	}
+	if got := len(pooled.commands()); got != 1 {
+		t.Fatalf("%d commands on the pooled session, want 1", got)
+	}
+	if snap, _ := s.Snapshot("sw"); snap.Stats.Commands != 6 || snap.Stats.Busy != 1 {
+		t.Fatalf("snapshot = %+v, want 6 commands run and 1 refused", snap)
+	}
+}

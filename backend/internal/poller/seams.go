@@ -292,19 +292,76 @@ func (m *Manager) seamsFor(p devsched.Priority, kind devsched.SlowKind) Seams {
 	return s
 }
 
-// SlowGate reserves a slow-lane session of kind on a device for the code that
-// opens one itself (the API's run-now traceroute and speed test), and
-// returns its release; the error is the refusal (*devsched.BusyError,
-// *devsched.ProtectedError).
-type SlowGate func(deviceID string, kind devsched.SlowKind) (release func(), err error)
+// SlowHold is a slow-lane reservation as the code outside the loops holds it
+// (a *devsched.Hold): the device takes no other slow session until Release;
+// Session charges one more session opened under it — the reservation stands
+// for the first.
+type SlowHold interface {
+	Session()
+	Release()
+}
 
-// Slow is the scheduler's slow-lane gate; with the scheduler off, one that
-// lets everything through.
-func (m *Manager) Slow() SlowGate {
+// SlowLane reserves the slow lane of a device for the code that opens the
+// session itself — the API's run-now traceroute and speed test, an admin's
+// firmware action; the error is the refusal (*devsched.BusyError,
+// *devsched.ProtectedError).
+type SlowLane func(deviceID string, kind devsched.SlowKind) (SlowHold, error)
+
+// OpenLane is the slow lane without a scheduler: it lets everything through
+// and charges nothing.
+func OpenLane(string, devsched.SlowKind) (SlowHold, error) { return openHold{}, nil }
+
+type openHold struct{}
+
+func (openHold) Session() {}
+func (openHold) Release() {}
+
+// Slow is the scheduler's slow lane; with the scheduler off, OpenLane.
+func (m *Manager) Slow() SlowLane {
 	if m.sched == nil {
-		return func(string, devsched.SlowKind) (func(), error) { return func() {}, nil }
+		return OpenLane
 	}
-	return m.sched.Slow
+	return func(deviceID string, kind devsched.SlowKind) (SlowHold, error) {
+		h, err := m.sched.Hold(deviceID, kind)
+		if err != nil {
+			return nil, err // not a nil *devsched.Hold in the interface
+		}
+		return h, nil
+	}
+}
+
+// SessionTurn makes a session an admin's action opened to a device itself —
+// the address-move verification's, dialled at the proposed address — one turn
+// of that device's work: with the per-device scheduler on its commands wait
+// for the device's worker at a priority and count against its budget (a
+// refusal is devsched.IsRefusal); with it off the session is returned as it
+// is. ctx bounds the turn.
+type SessionTurn func(ctx context.Context, deviceID string, run routeros.Runner) routeros.Runner
+
+// Turn is the session turn at priority p.
+func (m *Manager) Turn(p devsched.Priority) SessionTurn {
+	if m.sched == nil {
+		return func(_ context.Context, _ string, run routeros.Runner) routeros.Runner { return run }
+	}
+	return func(ctx context.Context, deviceID string, run routeros.Runner) routeros.Runner {
+		return m.sched.Turn(ctx, deviceID, p, run)
+	}
+}
+
+// Scheduling is the per-device scheduler as the API reaches it: Link for an
+// on-demand read on the pooled session and Turn for a session an action
+// opened itself, both at interactive priority, and Slow for the sessions of
+// the slow lane. The zero value is no scheduler at all (tests).
+type Scheduling struct {
+	Link DeviceLink
+	Slow SlowLane
+	Turn SessionTurn
+}
+
+// Scheduling is m's scheduler for the API (the same links with the scheduler
+// off, minus its limits).
+func (m *Manager) Scheduling() Scheduling {
+	return Scheduling{Link: m.Link(devsched.Interactive), Slow: m.Slow(), Turn: m.Turn(devsched.Interactive)}
 }
 
 // DeviceLink is a device's link for the code that is no collect half — the

@@ -23,7 +23,6 @@ const devicePackage = "internal/routeros"
 // session, the vendored library has no dialers. They go away as the Runner
 // seam stops exposing library types. Nothing may be added here.
 var libraryImportsToRemove = map[string]string{
-	"internal/poller/firmware.go":                 "*ros.Client of a one-shot firmware session",
 	"internal/hygiene/hygienetest/personality.go": "test support: scripts replies for the Runner seam",
 }
 
