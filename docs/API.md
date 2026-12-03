@@ -1321,6 +1321,7 @@ transaction per batch, and answers how far the stream is applied then:
 |---|---|---|
 | `200` | `{"applied_seq": 1042}` | Applied (or already there). The edge confirms up to `applied_seq`. |
 | `409` | `{"applied_seq": 900, "error": "…"}` | Central holds less than `after` (it was restored from a backup): nothing was applied; send again from `applied_seq`. |
+| `428` | `{"seed": true, "error": "…"}` | Central holds no devices and no stream of this edge: it takes no records before it has a copy of the edge's database. `seed` says whether it takes that copy from this edge (below). |
 | `400` | `{"error": "…"}` | Not a batch: no epoch, numbers that do not grow, a body that is not JSON. |
 | `401` / `403` | `{"error": "…"}` | No edge has this token / the token is another edge's. |
 | `413` | `{"error": "…"}` | Too large: send fewer records at a time. |
@@ -1329,6 +1330,23 @@ transaction per batch, and answers how far the stream is applied then:
 A record central cannot store or understand (a kind of a newer release, a
 malformed body) does not fail its batch: it is kept aside
 (`ingest_quarantine`) and the stream goes on.
+
+**The first database.** The devices, probes and settings an edge's records
+refer to are not in the stream, so a central that holds nothing starts from
+a copy of the edge's database. With `MIKROTIK_NMS_EDGE_SEED=<edge>` it takes
+that copy from the edge itself, which sends it when it is answered `428`
+with `"seed": true`:
+
+| Method | Path | Body | Answer |
+|---|---|---|---|
+| PUT | `/api/edge/v1/seed?offset=N` | The next part of the database file, raw (at most 32 MiB). Offset 0 starts over. | `200 {"size": M}` — central holds M bytes; `409 {"size": M}` — the part does not follow what central holds: start over. |
+| POST | `/api/edge/v1/seed` | `{"size": N, "sha256": "<hex>"}` | `200 {"restarting": true}` — checked and kept: central stops and starts again onto it; `409` — not the file that was sent; `422` — not a database this central can start from (newer schema, no outbox, another edge's). |
+
+Both answer `403` to any other edge, `409` once central holds a device or
+this edge's stream — a database that holds something is never replaced —
+and `503` while a complete copy waits for the restart. The copy carries the
+edge's outbox, so after the restart central continues the stream exactly
+where the copy was taken.
 
 `GET /system` (any logged-in user) shows where the link stands as
 `edge_link`: on an edge `outbox` — `{edge_id, epoch, acked_seq, last_seq,

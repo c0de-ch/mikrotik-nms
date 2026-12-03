@@ -40,6 +40,17 @@ func SetStreamApplied(tx DBTX, edgeID, epoch string, seq int64, at time.Time) er
 	return err
 }
 
+// HoldsNothingFor reports whether this database has nothing an edge's
+// records could be stored against: no device at all, and no stream of
+// edgeID. Such a central does not take the edge's records — the devices,
+// the settings, the probes they refer to are not in the stream — but starts
+// from a copy of the edge's database first.
+func HoldsNothingFor(db DBTX, edgeID string) (bool, error) {
+	var n int
+	err := db.QueryRow(`SELECT (SELECT COUNT(*) FROM devices) + (SELECT COUNT(*) FROM edge_streams WHERE edge_id = ?)`, edgeID).Scan(&n)
+	return n == 0, err
+}
+
 // ListEdgeStreams lists every stream central knows, by edge and the most
 // recently fed first.
 func ListEdgeStreams(db DBTX) ([]EdgeStream, error) {

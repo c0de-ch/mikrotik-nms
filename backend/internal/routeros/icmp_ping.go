@@ -1,6 +1,7 @@
 package routeros
 
 import (
+	"math"
 	"strconv"
 	"strings"
 
@@ -107,7 +108,7 @@ func summarizePing(replies []map[string]string, count int) PingResult {
 			cumulative = true
 			res.Sent = sent
 			res.Received = recv
-			if loss, err := strconv.ParseFloat(strings.TrimSuffix(last["packet-loss"], "%"), 64); err == nil {
+			if loss, ok := parseFinite(strings.TrimSuffix(last["packet-loss"], "%")); ok {
 				res.LossPct = loss
 			} else if sent > 0 {
 				res.LossPct = float64(sent-recv) * 100 / float64(sent)
@@ -183,4 +184,16 @@ func parseROSDuration(s string) (float64, bool) {
 		}
 	}
 	return totalMs, true
+}
+
+// parseFinite parses a number a device printed. "NaN" and "Inf" are numbers
+// to strconv, and none here: a value that is no finite number could not be
+// stored, charted or sent on (JSON has no way to write it), so a device that
+// prints one is read as having printed none.
+func parseFinite(s string) (float64, bool) {
+	v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, false
+	}
+	return v, true
 }

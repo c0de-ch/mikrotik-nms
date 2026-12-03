@@ -84,6 +84,11 @@ type Config struct {
 	// records from, each with its token — "k1m=<token>,site2=<token>". Empty
 	// = it takes none, and the endpoint is not there.
 	EdgeTokens map[string]string
+	// EdgeSeedFrom is MIKROTIK_NMS_EDGE_SEED on central: the edge (one of
+	// EdgeTokens) whose database this instance takes as its own while it
+	// holds no devices — sent over the link, put in place at the next start.
+	// "" = it takes none; a database that holds devices is never replaced.
+	EdgeSeedFrom string
 	// Tenure is MIKROTIK_NMS_TENURE: "enforce" writes a device's records only
 	// under its ownership tenure — the pollers list only the devices this
 	// process owns, and ingest quarantines what was read of a device it no
@@ -285,6 +290,17 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 	cfg.EdgeTokens = tokens
+	cfg.EdgeSeedFrom = strings.TrimSpace(os.Getenv("MIKROTIK_NMS_EDGE_SEED"))
+	if cfg.EdgeSeedFrom != "" {
+		if _, known := tokens[cfg.EdgeSeedFrom]; !known {
+			return nil, fmt.Errorf("MIKROTIK_NMS_EDGE_SEED names an edge that MIKROTIK_NMS_EDGE_TOKENS does not: " +
+				"a database is taken only from an edge central knows")
+		}
+		if cfg.EdgeOutboxEnabled() {
+			return nil, fmt.Errorf("MIKROTIK_NMS_EDGE_SEED is for an instance that reads no devices itself: " +
+				"not together with MIKROTIK_NMS_EDGE_OUTBOX=on")
+		}
+	}
 	switch cfg.Tenure {
 	case TenureOff, TenureEnforce:
 	default:
