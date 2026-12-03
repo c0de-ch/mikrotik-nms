@@ -244,28 +244,31 @@ func (s *Server) firmwareAction(deviceIDs []string, creds *routeros.Credentials,
 			errs = append(errs, name+": "+poller.FirmwareRefusedMessage(name, err))
 			continue
 		}
-		client, err := routeros.DialOnceWith(poller.DialTarget(*dev), creds)
-		if err != nil {
-			hold.Release()
-			if routeros.IsLoginRefused(err) {
-				refusedOn = name
-				errs = append(errs, name+": "+poller.LoginRefusedMessage(name))
-			} else {
-				errs = append(errs, name+": "+err.Error())
+		// In a func of its own, so that the lane and the session are given
+		// back whatever happens to the action on this device.
+		func() {
+			defer hold.Release()
+			client, err := routeros.DialOnceWith(poller.DialTarget(*dev), creds)
+			if err != nil {
+				if routeros.IsLoginRefused(err) {
+					refusedOn = name
+					errs = append(errs, name+": "+poller.LoginRefusedMessage(name))
+				} else {
+					errs = append(errs, name+": "+err.Error())
+				}
+				return
 			}
-			continue
-		}
-		run := routeros.OnceRunner{Client: client}
-		if err := act(dev, run); err != nil {
-			errs = append(errs, name+": "+err.Error())
-		} else {
+			defer client.Close()
+			run := routeros.OnceRunner{Client: client}
+			if err := act(dev, run); err != nil {
+				errs = append(errs, name+": "+err.Error())
+				return
+			}
 			done++
 			if pkg, rb, err := poller.ReadFirmware(run); err == nil {
 				checker.RecordDevice(dev.ID, pkg, rb)
 			}
-		}
-		_ = client.Close()
-		hold.Release()
+		}()
 	}
 	return done, errs
 }
