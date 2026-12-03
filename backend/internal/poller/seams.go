@@ -652,7 +652,7 @@ func (r storedAddressReach) Reach(_ context.Context, deviceID string, timeout ti
 // re-reads the firmware on its own session (FirmwareChecker.RecordDevice).
 // It is not fenced by ownership (MIKROTIK_NMS_TENURE): the admin's action
 // reads the device itself.
-func applyNow(db *sql.DB, hub *ws.Hub, ingestV2 bool, obs ...edgeproto.Observation) error {
+func applyNow(db *sql.DB, hub *ws.Hub, ingestV2, outbox bool, obs ...edgeproto.Observation) error {
 	var publisher ingest.Publisher
 	if hub != nil {
 		publisher = hub // a nil *ws.Hub would not be a nil Publisher
@@ -661,7 +661,45 @@ func applyNow(db *sql.DB, hub *ws.Hub, ingestV2 bool, obs ...edgeproto.Observati
 	if ingestV2 {
 		sink.UseSemantics(ingest.V2)
 	}
+	if outbox {
+		// Central is to learn of this read as of the loops' (useOutbox).
+		sink.UseOutbox(time.Now)
+	}
 	return sink.Emit(context.Background(), nil, obs...)
+}
+
+// newEpoch names a new outbox: 16 random bytes in hex.
+func newEpoch() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		panic("poller: no random epoch: " + err.Error())
+	}
+	return hex.EncodeToString(b)
+}
+
+// useOutbox makes the loops' sink keep what it is emitted for central
+// (MIKROTIK_NMS_EDGE_OUTBOX=on): the outbox is made this edge's
+// (queries.EnsureOutbox — a first use, or a database that came from another
+// edge, starts a new epoch) and every Emit appends to it in its own
+// transaction. Call after the sink is in place (useTenure replaces it).
+func (m *Manager) useOutbox() {
+	meta, err := queries.EnsureOutbox(m.db, m.cfg.EdgeID, newEpoch)
+	if err != nil {
+		// Keeping nothing would lose records without a word; a sink that
+		// cannot append fails its Emits instead, which is loud.
+		log.Printf("poller: edge outbox: %v", err)
+	} else {
+		log.Printf("poller: keeping what is read for central: edge %s, outbox epoch %s, confirmed up to %d",
+			meta.EdgeID, meta.Epoch, meta.AckedSeq)
+	}
+	switch sink := m.seams.Sink.(type) {
+	case *ingest.Sink:
+		sink.UseOutbox(m.clock)
+	case ownerStamp:
+		if inner, ok := sink.inner.(*ingest.Sink); ok {
+			inner.UseOutbox(m.clock)
+		}
+	}
 }
 
 // ingestSemantics is how cfg has ingest stamp its rows
