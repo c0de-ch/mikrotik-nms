@@ -1,0 +1,14 @@
+apiVersion: v2
+name: mikrotik-nms
+description: 'MikroTik NMS, central part: UI, API, database'
+type: application
+# Bump for every chart change; CI publishes each new version to
+# oci://ghcr.io/c0de-ch/charts/mikrotik-nms.
+version: 0.1.0
+# The image tag used when values.image.tag is empty.
+appVersion: "latest"
+home: https://github.com/c0de-ch/mikrotik-nms
+sources:
+  - https://github.com/c0de-ch/mikrotik-nms
+maintainers:
+  - name: c0de-ch

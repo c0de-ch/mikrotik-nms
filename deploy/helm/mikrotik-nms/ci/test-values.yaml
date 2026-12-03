@@ -1,0 +1,32 @@
+# Values for helm lint / helm template in CI: every optional resource on.
+config:
+  MIKROTIK_NMS_ALLOWED_ORIGINS: https://mikrotik-nms.example.com
+secrets:
+  create:
+    MIKROTIK_NMS_JWT_SECRET: test-value-not-a-secret
+extraEnv:
+  - name: MIKROTIK_NMS_OTEL_ENABLED
+    value: "false"
+frontend:
+  extraEnv:
+    - name: EXAMPLE
+      value: "1"
+persistence:
+  labels:
+    c0de.ch/example: "true"
+httpRoutes:
+  - name: lan
+    parentRefs:
+      - name: lan
+        namespace: gateway
+    hostnames: [mikrotik-nms.example.com]
+    forwardedProtoHttps: true
+  - name: short
+    parentRefs:
+      - name: lan
+        namespace: gateway
+    hostnames: [nms.example.com]
+    apiTimeouts:
+      request: 60s
+ingress:
+  enabled: true

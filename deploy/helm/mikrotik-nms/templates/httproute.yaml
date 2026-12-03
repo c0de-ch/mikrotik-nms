@@ -1,0 +1,46 @@
+{{- range .Values.httpRoutes }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ include "mikrotik-nms.fullname" $ }}-{{ .name }}
+  labels:
+    {{- include "mikrotik-nms.labels" $ | nindent 4 }}
+spec:
+  parentRefs:
+    {{- toYaml .parentRefs | nindent 4 }}
+  hostnames:
+    {{- toYaml .hostnames | nindent 4 }}
+  rules:
+    # The REST API and the WebSocket (/api/v1/ws): the backend. No request
+    # timeout unless one is set, or the WebSocket is cut.
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /api
+      {{- if .forwardedProtoHttps }}
+      filters:
+        - type: RequestHeaderModifier
+          requestHeaderModifier:
+            set:
+              - name: X-Forwarded-Proto
+                value: https
+      {{- end }}
+      timeouts:
+        {{- toYaml (default (dict "request" "0s") .apiTimeouts) | nindent 8 }}
+      backendRefs:
+        - name: {{ include "mikrotik-nms.fullname" $ }}
+          port: {{ $.Values.service.apiPort }}
+    # Everything else: the UI.
+    - {{- if .forwardedProtoHttps }}
+      filters:
+        - type: RequestHeaderModifier
+          requestHeaderModifier:
+            set:
+              - name: X-Forwarded-Proto
+                value: https
+      {{- end }}
+      backendRefs:
+        - name: {{ include "mikrotik-nms.fullname" $ }}
+          port: {{ $.Values.service.port }}
+{{- end }}
