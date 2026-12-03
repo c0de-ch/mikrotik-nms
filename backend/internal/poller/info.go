@@ -53,8 +53,10 @@ type InfoPoller struct {
 
 	// busy: a pass of the device is running (the loop and the liveness
 	// check's enrichment of a new device must not run two at once).
-	mu   sync.Mutex
-	busy map[string]bool
+	// dialled is the DialRev each device's session was last asked for with.
+	mu      sync.Mutex
+	busy    map[string]bool
+	dialled map[string]string
 }
 
 // NewInfoPoller builds the info pass on s. closeSession ends a device's
@@ -69,6 +71,7 @@ func NewInfoPoller(s Seams, closeSession func(deviceID string), now func() time.
 		classes: newClassGate(),
 		now:     now,
 		busy:    make(map[string]bool),
+		dialled: make(map[string]string),
 	}
 }
 
@@ -97,6 +100,7 @@ func (p *InfoPoller) tick(ctx context.Context, now time.Time) {
 	keep := specIDs(devices)
 	p.clock.retain(keep)
 	p.classes.forget(keep)
+	p.forgetDialled(keep)
 	for _, dev := range devices {
 		if ctx.Err() != nil {
 			return
@@ -105,6 +109,11 @@ func (p *InfoPoller) tick(ctx context.Context, now time.Time) {
 		due := p.clock.due(dev.ID, devclass.TierInventory, iv, now)
 		if !due && iv > 0 && dev.Class == "" && dev.Online {
 			due = now.Sub(p.clock.lastEnd(dev.ID, devclass.TierInventory)) >= classProbeRetry
+		}
+		if !due && iv > 0 && p.redial(dev) {
+			// Its connection was edited: the session it had is gone, and
+			// only this pass opens the new one.
+			due = true
 		}
 		if due {
 			p.safeRefresh(ctx, dev)
@@ -149,6 +158,33 @@ func (p *InfoPoller) release(deviceID string) {
 	p.mu.Unlock()
 }
 
+// redial reports a device whose session was last asked for with another
+// connection than it has now (DeviceSpec.DialRev). A device no pass has
+// connected to yet is not one: its first pass is due anyway.
+func (p *InfoPoller) redial(dev edgeproto.DeviceSpec) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	last, ok := p.dialled[dev.ID]
+	return ok && last != dev.DialRev
+}
+
+func (p *InfoPoller) noteDialled(dev edgeproto.DeviceSpec) {
+	p.mu.Lock()
+	p.dialled[dev.ID] = dev.DialRev
+	p.mu.Unlock()
+}
+
+// forgetDialled drops the devices that are no longer listed.
+func (p *InfoPoller) forgetDialled(keep map[string]bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for id := range p.dialled {
+		if !keep[id] {
+			delete(p.dialled, id)
+		}
+	}
+}
+
 // refresh is one pass of dev. The attempt counts as the device's Tier 6 run
 // whatever came of it.
 func (p *InfoPoller) refresh(ctx context.Context, dev edgeproto.DeviceSpec) {
@@ -160,6 +196,9 @@ func (p *InfoPoller) refresh(ctx context.Context, dev edgeproto.DeviceSpec) {
 		p.clock.ran(dev.ID, devclass.TierInventory, dev.RunInterval(devclass.TierInventory), p.now())
 	}()
 
+	// Whatever comes of it, the session was asked for with the device's
+	// connection as it is now: from here the pool redials it by itself.
+	p.noteDialled(dev)
 	run, err := p.connect.Connect(ctx, dev.ID)
 	if err != nil {
 		return

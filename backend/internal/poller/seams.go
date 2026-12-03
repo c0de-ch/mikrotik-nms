@@ -2,9 +2,13 @@ package poller
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"log"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -102,6 +106,28 @@ func (c *dbConfig) Devices() ([]edgeproto.DeviceSpec, error) {
 	return specs, nil
 }
 
+// dialRevSalt makes dialRev's values useless outside this process: the login
+// is one of the things they are made of.
+var dialRevSalt = func() []byte {
+	salt := make([]byte, 32)
+	if _, err := rand.Read(salt); err != nil {
+		panic("poller: no random salt: " + err.Error())
+	}
+	return salt
+}()
+
+// dialRev is edgeproto.DeviceSpec.DialRev of dev: a value that changes when
+// any of what its sessions are dialled with does (DialTarget and the login).
+func dialRev(dev queries.Device) string {
+	h := sha256.New()
+	h.Write(dialRevSalt)
+	for _, part := range []string{dev.Address, strconv.Itoa(dev.APIPort), strconv.FormatBool(dev.UseTLS), dev.PinCertSHA256,
+		dev.Username, dev.PasswordEnc} {
+		h.Write([]byte(strconv.Itoa(len(part)) + ":" + part))
+	}
+	return hex.EncodeToString(h.Sum(nil)[:8])
+}
+
 // deviceSpec is dev as the seams describe it at now: its cadence per tier
 // and its pause as cadence judges them (CadenceSource.Interval, .Paused).
 func deviceSpec(dev queries.Device, cadence CadenceSource, now time.Time) edgeproto.DeviceSpec {
@@ -110,6 +136,7 @@ func deviceSpec(dev queries.Device, cadence CadenceSource, now time.Time) edgepr
 		Name:    nonempty(dev.Identity, dev.Address),
 		Address: dev.Address,
 		APIPort: dev.APIPort,
+		DialRev: dialRev(dev),
 		Version: dev.ROSVersion,
 		Online:  dev.Status == "online",
 		Status:  dev.Status,
