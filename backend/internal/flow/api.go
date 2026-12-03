@@ -2,7 +2,8 @@
 // listeners with an exporter allow-list, guarded decoding (flow/decode, the
 // only goflow2 importer), NAT normalisation, per-minute top-N aggregation
 // into flow_1m (+ hourly rollup into flow_1h), template persistence, the
-// ifIndex → name sync, native observation points and the address plan.
+// ifIndex → name sync, native observation points and the address plan (built
+// from the stored device addresses: Planner, the central job flow-plan).
 //
 // Rows are stored per exporter and never summed across exporters: one packet
 // may be seen by several exporters (and twice by one), so every view picks a

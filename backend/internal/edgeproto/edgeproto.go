@@ -43,7 +43,8 @@ func Kinds() []Kind {
 		KindBridgesSeen, KindBridgeVLANsSeen, KindPortStatesSeen, KindLoopEvent, KindDeviceFindingSeen, KindNetworkHealthSummary,
 		KindWifiEvent, KindWifiClientSeen, KindWifiRegistrationsSeen,
 		KindInterfacesSeen, KindPortMinutesSeen, KindDeviceMinutesSeen,
-		KindAuditPassStarted, KindAuditPassFinished, KindAuditPassesCutOff}
+		KindAuditPassStarted, KindAuditPassFinished, KindAuditPassesCutOff,
+		KindAddressesSeen}
 }
 
 // LiveKinds lists the kinds handed over through Sink.Live: they are never

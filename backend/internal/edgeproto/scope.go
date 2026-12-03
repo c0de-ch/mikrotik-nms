@@ -42,6 +42,7 @@ var scopes = map[Kind]Scope{
 	KindInterfacesSeen:        ScopeDevice,
 	KindAuditPassStarted:      ScopeDevice,
 	KindAuditPassFinished:     ScopeDevice,
+	KindAddressesSeen:         ScopeDevice,
 
 	KindPortMinutesSeen:   ScopeRows,
 	KindDeviceMinutesSeen: ScopeRows,

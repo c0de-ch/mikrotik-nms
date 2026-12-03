@@ -77,6 +77,22 @@ type pollingOffDay struct {
 	// exporter is the flow exporter whose minutes arrive with the devices'
 	// (0: none) — received by another instance's listener, stored here.
 	exporter int64
+	// addrs are the devices' addresses as the instance that polls them
+	// reads them, every quarter of an hour (addrFed: the next read).
+	addrs   map[string][]queries.DeviceAddress
+	addrFed time.Time
+}
+
+// arriveAddresses stores every address read due by now.
+func (d *pollingOffDay) arriveAddresses(now time.Time) {
+	d.t.Helper()
+	for ; !d.addrFed.After(now); d.addrFed = d.addrFed.Add(addressInterval) {
+		for id, list := range d.addrs {
+			if err := queries.ReplaceDeviceAddresses(d.db, id, list, d.addrFed); err != nil {
+				d.t.Fatal(err)
+			}
+		}
+	}
 }
 
 // flowMinute is one minute of the exporter: 1000 B from its ifIndex 1 out of
@@ -132,6 +148,7 @@ func (d *pollingOffDay) arrive(now time.Time) {
 			d.t.Fatal(err)
 		}
 	}
+	d.arriveAddresses(now)
 }
 
 func (d *pollingOffDay) exec(q string, args ...any) {
@@ -171,7 +188,13 @@ func neighborPair(a, aIf, aAddr, aMAC, b, bIf, bAddr, bMAC string) []queries.Nei
 // d2's FDB holds on an edge port (the gateway attachment).
 func seedDay(t *testing.T, db *sql.DB, start time.Time) *pollingOffDay {
 	t.Helper()
-	d := &pollingOffDay{t: t, db: db, fed: start.Truncate(time.Hour)}
+	d := &pollingOffDay{t: t, db: db, fed: start.Truncate(time.Hour), addrFed: start}
+	// The devices' addresses, read elsewhere: d1 routes (its WAN on ether1,
+	// where its default route leaves), d2 sits on the LAN.
+	d.addrs = map[string][]queries.DeviceAddress{
+		"d1": {{Address: "192.0.2.1/24", Interface: "bridge", Family: "ip"}, {Address: "203.0.113.2/30", Interface: "ether1", Family: "ip"}},
+		"d2": {{Address: "192.0.2.2/24", Interface: "bridge", Family: "ip"}},
+	}
 	for _, id := range []string{"d1", "d2"} {
 		mustCreateDevice(t, db, &queries.Device{ID: id, Identity: id, Address: map[string]string{"d1": "192.0.2.1", "d2": "192.0.2.2"}[id],
 			ROSVersion: "7.25 (stable)", Status: "online"})
@@ -277,8 +300,9 @@ func seedDay(t *testing.T, db *sql.DB, start time.Time) *pollingOffDay {
 // their minutes still arriving, its history kept here — goes through a whole
 // day on the central jobs alone. The hourly rollups advance hour by hour,
 // each hour whole — the flow minutes' into flow_1h too, though no flow
-// collector listens here — and the observation points follow an interface
-// that gets its name; retention deletes what ages out as the day goes, the
+// collector listens here — the observation points follow an interface that
+// gets its name, and the flow address plan is built from the device addresses
+// that arrive; retention deletes what ages out as the day goes, the
 // flow sweep included; the topology pass — the gateway attachment and
 // auto-follow's proposals with it — rebuilds the graph once per topology
 // interval and takes in a device that appears; nothing tries to reach a
@@ -330,6 +354,10 @@ func TestCentralJobsKeepADayGoingWithPollingOff(t *testing.T) {
 			third = true
 			mustCreateDevice(t, db, &queries.Device{ID: "d3", Identity: "d3", Address: "192.0.2.3", ROSVersion: "7.25 (stable)", Status: "online"})
 			day.neighbors(neighborPair("d2", "ether3", "192.0.2.2", "02:00:00:00:00:02", "d3", "ether1", "192.0.2.3", "02:00:00:00:00:03")...)
+			// Its addresses are read from then on, a VLAN of its own among
+			// them.
+			day.addrs["d3"] = []queries.DeviceAddress{{Address: "192.0.2.3/24", Interface: "bridge", Family: "ip"},
+				{Address: "10.30.0.1/24", Interface: "vlan30", VlanID: "30", Family: "ip"}}
 			// And the exporter's ifIndex 2 gets its name (an interface sync
 			// elsewhere stored it).
 			if err := queries.UpsertDeviceFlowIfaces(db, day.exporter, []queries.FlowIface{{IfIndex: 2, Name: "ether2-wan", Type: "ether"}}); err != nil {
@@ -426,6 +454,27 @@ func TestCentralJobsKeepADayGoingWithPollingOff(t *testing.T) {
 		st[centraljobs.JobFlowPoints].Runs < int64(24*time.Hour/flow.PointsInterval)-2 {
 		t.Errorf("flow jobs with polling off: rollup %+v, points %+v; want both on the clock, the points every %s",
 			st[centraljobs.JobFlowRollup], st[centraljobs.JobFlowPoints], flow.PointsInterval)
+	}
+
+	// The flow address plan was built from the addresses that arrived —
+	// read elsewhere, no device asked here: the router's WAN as transit, the
+	// LAN internal, and the VLAN of the device that joined at noon.
+	plan, err := queries.ListFlowPrefixes(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	classes := map[string]string{}
+	for _, p := range plan {
+		classes[p.Prefix.String()] = p.Class + "/" + p.DeviceID
+	}
+	for prefix, want := range map[string]string{"203.0.113.0/30": "transit/d1", "192.0.2.0/24": "internal/d1",
+		"192.0.2.3/32": "internal/d3", "10.30.0.0/24": "internal/d3"} {
+		if classes[prefix] != want {
+			t.Errorf("flow_prefixes: %s = %q, want %q (plan %v)", prefix, classes[prefix], want, classes)
+		}
+	}
+	if st := jobStatus(m)[centraljobs.JobFlowPlan]; st.Driven || st.Runs < int64(24*time.Hour/flow.PlanInterval)-2 || st.LastError != "" {
+		t.Errorf("flow-plan with polling off: %+v; want it on the clock, every %s, without an error", st, flow.PlanInterval)
 	}
 
 	// Retention, every hour: what aged out is gone, the day is kept.
@@ -648,6 +697,9 @@ func TestFlowJobsArePlannedAsWired(t *testing.T) {
 			}
 			if p := st[centraljobs.JobFlowPoints]; p.Driven || !p.Next.Equal(t0.Add(flow.PointsInterval)) {
 				t.Errorf("flow-points: driven %v, next run %v; want the timer, at %v", p.Driven, p.Next, t0.Add(flow.PointsInterval))
+			}
+			if p := st[centraljobs.JobFlowPlan]; p.Driven || !p.Next.Equal(t0.Add(flow.PlanFirstDelay)) {
+				t.Errorf("flow-plan: driven %v, next run %v; want the timer, at %v", p.Driven, p.Next, t0.Add(flow.PlanFirstDelay))
 			}
 			// The start's catch-up ran with the scheduler's first step, and
 			// the collector reports the job's watermark.

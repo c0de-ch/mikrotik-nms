@@ -29,15 +29,15 @@ const writerWait = 5 * time.Second
 // Goroutines: one reader per socket (allow-list, rate limit, copy, enqueue),
 // ONE worker that owns every decoder and aggregation map (no locks on the
 // hot path), one writer for SQLite, and one maintenance loop (ifIndex sync,
-// address plan, point facing) that talks to devices.
+// export confirmation) that talks to devices.
 type Collector struct {
 	db   *sql.DB
 	pool *routeros.Pool
 	hub  *ws.Hub
 	cfg  Config
 	// link is the device link of the collector's reads (the export
-	// confirmation, the ifIndex sync, the address plan): the per-device
-	// scheduler's with it on (UseDeviceLink); nil = the pooled session.
+	// confirmation, the ifIndex sync): the per-device scheduler's with it on
+	// (UseDeviceLink); nil = the pooled session.
 	link func(ctx context.Context, deviceID string) routeros.Runner
 
 	listenPorts map[uint16]bool // configured listen ports (self-export drop)
@@ -83,8 +83,8 @@ type Collector struct {
 
 	// Maintenance loop. ifaceSrc (UseIfaceSource) serves the ifIndex
 	// sync's interface rows from memory; uplinkAge (UseUplinkAge) judges
-	// the egress rows the plan, the point facing and the device roles
-	// read. Both are set before Run and only read afterwards.
+	// the egress rows the point facing and the device roles read. Both are
+	// set before Run and only read afterwards.
 	ifsyncReq chan int64
 	ifaceSrc  IfaceSource
 	uplinkAge queries.UplinkAge

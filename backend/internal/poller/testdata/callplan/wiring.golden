@@ -4,7 +4,7 @@ ctx, cancel := context.WithCancel(context.Background())
 m.cancel = cancel
 go m.jobs.Run(ctx)
 if !m.cfg.PollersEnabled() {
-log.Println("poller: device polling is off (MIKROTIK_NMS_POLLERS=off) — only the central jobs run: rollups, retention, the topology pass, the flow points")
+log.Println("poller: device polling is off (MIKROTIK_NMS_POLLERS=off) — only the central jobs run: rollups, retention, the topology pass, the flow points and address plan")
 return
 }
 routeros.SetObserver(m.load)
@@ -25,6 +25,10 @@ go liveTraffic.Run(ctx)
 go m.portStats.Run(ctx)
 go m.hostReads.Run(ctx)
 go m.flows.Run(ctx)
+if m.flows.Enabled() {
+addresses := NewAddressPoller(m.seamsAt(devsched.L2State), m.triggerFlowPlan, m.clock)
+go addresses.Run(ctx)
+}
 logs := NewLogReader()
 caps := m.caps
 wifiTracker := NewWifiTracker(m.seamsAt(devsched.L2State), 30*time.Second, m.clock)
