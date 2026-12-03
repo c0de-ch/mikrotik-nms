@@ -9,14 +9,20 @@ import (
 )
 
 // The slow lane (design 4.3, 4.6): sessions of their own for the commands that
-// mostly wait — a speed test's download, a traceroute — which would hold the
-// shared session past every other read's deadline. They are few and long, so
-// they get limits of their own instead of the three buckets: at most one per
-// device and slowFleetMax at once fleet-wide; a speed test at most once per
+// mostly wait — a speed test's download, a traceroute, an admin's firmware
+// action — which would hold the shared session past every other read's
+// deadline. They are few and long, so they get limits of their own instead of
+// the three buckets: at most one per device, whatever its kind, and
+// slowFleetMax at once fleet-wide; a speed test at most once per
 // speedTestEvery per device and one at a time fleet-wide; a traceroute at most
-// tracerouteMaxPerHour per device. Each one's login, command and logout is
-// charged to the device's command bucket, its command's modelled cost to the
-// cost bucket. Protect mode refuses them at L1 and L2.
+// tracerouteMaxPerHour per device. Each session's login, command and logout
+// is charged to the device's command bucket, its command's modelled cost to
+// the cost bucket. Protect mode refuses them at L1 and L2.
+//
+// A firmware action is an admin's, asked for with a login typed for it, and
+// waits for no probe elsewhere: it is refused only while its own device's
+// slot is taken (or the device is protected) — never for the fleet-wide
+// limit, which it counts towards, so the probes wait for it instead.
 
 // SlowKind is what a slow-lane session is for.
 type SlowKind string
@@ -26,6 +32,12 @@ const (
 	SlowSpeedTest SlowKind = "speed_test"
 	// SlowTraceroute is a traceroute (/tool/traceroute).
 	SlowTraceroute SlowKind = "traceroute"
+	// SlowFirmware is an admin's firmware action on a device: an upgrade
+	// job's sessions (the check, the download or install, the wait for the
+	// reboot, the verification) or a channel or RouterBOARD change — held
+	// from its first session to its last (Hold.Session charges each further
+	// one).
+	SlowFirmware SlowKind = "firmware"
 )
 
 const (
@@ -37,29 +49,79 @@ const (
 	// login, its command and its logout.
 	slowCommands = 3
 	// slowBusyRetry is when to try again a session the concurrency limits
-	// refused: they free up as a session ends.
-	slowBusyRetry = 10 * time.Second
+	// refused: they free up as a session ends. firmwareBusyRetry is that for
+	// a device a firmware action holds, which takes minutes, not seconds.
+	slowBusyRetry     = 10 * time.Second
+	firmwareBusyRetry = time.Minute
 )
 
 // slowCommand is the command a session of kind runs, for its modelled cost.
-var slowCommand = map[SlowKind]string{SlowSpeedTest: "/tool/fetch", SlowTraceroute: "/tool/traceroute"}
+var slowCommand = map[SlowKind]string{
+	SlowSpeedTest:  "/tool/fetch",
+	SlowTraceroute: "/tool/traceroute",
+	SlowFirmware:   "/system/package/update/install",
+}
+
+// fleetLimited reports a kind the fleet-wide limit holds back: every kind
+// but an admin's firmware action.
+func (k SlowKind) fleetLimited() bool { return k != SlowFirmware }
 
 // slowState is the slow lane's memory. Guarded by Scheduler.mu.
 type slowState struct {
-	active     map[string]int       // device → sessions open
-	fleet      int                  // sessions open fleet-wide
+	open       map[string]SlowKind  // device → the kind of the session open on it
 	byKind     map[SlowKind]int     // sessions open fleet-wide, by kind
 	lastSpeed  map[string]time.Time // device → when its last speed test started
 	traceroute map[string][]time.Time
 }
 
 func (s *slowState) init() {
-	if s.active == nil {
-		s.active = map[string]int{}
+	if s.open == nil {
+		s.open = map[string]SlowKind{}
 		s.byKind = map[SlowKind]int{}
 		s.lastSpeed = map[string]time.Time{}
 		s.traceroute = map[string][]time.Time{}
 	}
+}
+
+// Hold is a reserved slow-lane slot: its device takes no other slow session
+// until Release.
+type Hold struct {
+	s        *Scheduler
+	deviceID string
+	kind     SlowKind
+	released bool // guarded by s.mu
+}
+
+// Session charges the device one more session opened under the hold — its
+// login, command and logout. The reservation itself stands for the first.
+// Nothing is charged after Release.
+func (h *Hold) Session() {
+	class := h.s.classOf(h.deviceID) // before s.mu: see Scheduler
+	now := h.s.clock.Now()
+	h.s.mu.Lock()
+	defer h.s.mu.Unlock()
+	if h.released {
+		return
+	}
+	h.s.chargeSlowLocked(h.s.deviceLocked(h.deviceID, now, class), h.kind, now)
+}
+
+// Release ends the hold. Calling it again does nothing.
+func (h *Hold) Release() {
+	h.s.mu.Lock()
+	defer h.s.mu.Unlock()
+	if h.released {
+		return
+	}
+	h.released = true
+	delete(h.s.slow.open, h.deviceID)
+	h.s.slow.byKind[h.kind]--
+}
+
+// chargeSlowLocked charges d one slow session of kind. s.mu held.
+func (s *Scheduler) chargeSlowLocked(d *device, kind SlowKind, now time.Time) {
+	d.buckets.Charge(slowCommands, Cost(d.buckets.Class(), slowCommand[kind], 0), now)
+	d.stats.Slow++
 }
 
 // Slow reserves a slow-lane session of kind on deviceID at the scheduler's
@@ -68,6 +130,18 @@ func (s *slowState) init() {
 // be asked again) beyond the limits, or a *ProtectedError at protect level
 // L1 or L2.
 func (s *Scheduler) Slow(deviceID string, kind SlowKind) (release func(), err error) {
+	h, err := s.Hold(deviceID, kind)
+	if err != nil {
+		return nil, err
+	}
+	return h.Release, nil
+}
+
+// Hold is Slow for work that opens several sessions on the device under one
+// reservation (a firmware upgrade: before and after the reboot): the
+// reservation is charged as its first session, Hold.Session charges each
+// further one.
+func (s *Scheduler) Hold(deviceID string, kind SlowKind) (*Hold, error) {
 	class := s.classOf(deviceID) // before s.mu: see Scheduler
 	now := s.clock.Now()
 	s.mu.Lock()
@@ -79,11 +153,17 @@ func (s *Scheduler) Slow(deviceID string, kind SlowKind) (release func(), err er
 	}
 	sl := &s.slow
 	sl.init()
-	busy := func(after time.Duration) (func(), error) {
+	busy := func(after time.Duration) (*Hold, error) {
 		d.stats.Busy++
 		return nil, &BusyError{DeviceID: deviceID, RetryAfter: after}
 	}
-	if sl.active[deviceID] >= 1 || sl.fleet >= slowFleetMax {
+	if held, taken := sl.open[deviceID]; taken {
+		if held == SlowFirmware {
+			return busy(firmwareBusyRetry)
+		}
+		return busy(slowBusyRetry)
+	}
+	if kind.fleetLimited() && len(sl.open) >= slowFleetMax {
 		return busy(slowBusyRetry)
 	}
 	switch kind {
@@ -108,23 +188,10 @@ func (s *Scheduler) Slow(deviceID string, kind SlowKind) (release func(), err er
 		}
 		sl.traceroute[deviceID] = append(keep, now)
 	}
-	sl.active[deviceID]++
-	sl.fleet++
+	sl.open[deviceID] = kind
 	sl.byKind[kind]++
-	d.buckets.Charge(slowCommands, Cost(d.buckets.Class(), slowCommand[kind], 0), now)
-	d.stats.Slow++
-	done := false
-	return func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if done {
-			return
-		}
-		done = true
-		sl.active[deviceID]--
-		sl.fleet--
-		sl.byKind[kind]--
-	}, nil
+	s.chargeSlowLocked(d, kind, now)
+	return &Hold{s: s, deviceID: deviceID, kind: kind}, nil
 }
 
 // Dedicated is inner with every session it opens reserved in the slow lane as

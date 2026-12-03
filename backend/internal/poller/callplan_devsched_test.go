@@ -308,7 +308,7 @@ func TestManagerSlowLaneIsShared(t *testing.T) {
 		cfg := pollingOffConfig()
 		cfg.Devsched, cfg.FlowListen = mode, nil
 		m := NewManager(db, routeros.NewPool(), ws.NewHub(), cfg)
-		release, err := m.Slow()("r", devsched.SlowTraceroute)
+		hold, err := m.Slow()("r", devsched.SlowTraceroute)
 		if err != nil {
 			t.Fatalf("%s: the first reservation: %v", mode, err)
 		}
@@ -318,7 +318,7 @@ func TestManagerSlowLaneIsShared(t *testing.T) {
 			if again, err := m.Slow()("r", devsched.SlowTraceroute); err != nil {
 				t.Errorf("scheduler off: the gate refused (%v)", err)
 			} else {
-				again()
+				again.Release()
 			}
 		} else {
 			_, _, err = m.seamsFor(devsched.L2State, devsched.SlowSpeedTest).Dedicated.Dedicated(context.Background(), "r", time.Second)
@@ -326,7 +326,7 @@ func TestManagerSlowLaneIsShared(t *testing.T) {
 				t.Errorf("scheduler on: a second slow session on the device: %v, want refused before dialling", err)
 			}
 		}
-		release()
+		hold.Release()
 	}
 	Schedule().UseProtect(nil)
 }

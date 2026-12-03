@@ -12,6 +12,7 @@ import (
 
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/devclass"
+	"github.com/mikrotik-nms/backend/internal/devsched"
 	"github.com/mikrotik-nms/backend/internal/routeros"
 	"github.com/mikrotik-nms/backend/internal/ws"
 )
@@ -385,6 +386,13 @@ func (e *MoveError) Unwrap() error { return e.Err }
 // after the staleness check is also written to loop_events, and the address
 // is left untouched.
 //
+// turn (nil: none) makes the verification's reads interactive work of the
+// device in the per-device scheduler, bounded by ctx. A read that was never
+// put to the device — the scheduler turned it down (devsched.IsRefusal: the
+// device's budget, protect mode), or ctx ended first — is no verdict on the
+// move: its error is returned as it is, nothing is recorded, and the proposal
+// can be approved again — never is the MAC check skipped for it.
+//
 // TODO(P0-13 follow-up): pins exist now (devices.pin_cert_sha256) and this
 // dial is pinned like every other: for a TLS device the certificate at
 // mv.NewAddr is checked before any login, so approving such a move can no
@@ -396,7 +404,7 @@ func (e *MoveError) Unwrap() error { return e.Err }
 // a device: it belongs on a device-side path — here, or a device loop that
 // takes up new proposals — never in reconcileAddresses, which runs in a
 // central job. Until then every move is a proposal.
-func VerifyAndCommitAddressMove(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, mv AddressMove) (string, error) {
+func VerifyAndCommitAddressMove(ctx context.Context, db *sql.DB, pool *routeros.Pool, hub *ws.Hub, mv AddressMove, turn SessionTurn) (string, error) {
 	dev, err := queries.GetDevice(db, mv.DeviceID)
 	if err != nil {
 		return "", fmt.Errorf("get device %s: %w", mv.DeviceID, err)
@@ -432,8 +440,22 @@ func VerifyAndCommitAddressMove(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, mv
 		return "", reject(MoveDialFailed, fmt.Sprintf("verify dial failed: %v", err), err)
 	}
 
-	res, err := routeros.GetSystemResource(client)
+	run := routeros.Runner(routeros.ClientRunner{Client: client})
+	if turn != nil {
+		run = turn(ctx, dev.ID, run)
+	}
+	// notAsked: the read failed because it was never put to the device —
+	// the scheduler turned it down, or the turn ended first. That says
+	// nothing about the device at the new address.
+	notAsked := func(err error) bool {
+		return err != nil && (devsched.IsRefusal(err) || ctx.Err() != nil)
+	}
+
+	res, err := routeros.ReadSystemResource(run)
 	if err != nil {
+		if notAsked(err) {
+			return "", err
+		}
 		return "", reject(MoveReadFailed, fmt.Sprintf("read system resource failed: %v", err), err)
 	}
 	if !verifyIdentity(*dev, res) {
@@ -449,7 +471,9 @@ func VerifyAndCommitAddressMove(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, mv
 	// proplisted print (name, type, MAC) on the verify connection: no
 	// snapshot covers a device answering at an address it is not known at.
 	if mv.MAC != "" {
-		if ifaces, ierr := routeros.GetInterfaces(routeros.ClientRunner{Client: client}); ierr != nil {
+		if ifaces, ierr := routeros.GetInterfaces(run); notAsked(ierr) {
+			return "", ierr // not asked is not "could not be read": no move on board and version alone
+		} else if ierr != nil {
 			log.Printf("poller: auto-follow: %s could not list interfaces at %s to confirm MAC: %v (proceeding on board/version)", dev.Identity, mv.NewAddr, ierr)
 		} else if !interfacesContainMAC(ifaces, mv.MAC) {
 			return "", reject(MoveMACMismatch, fmt.Sprintf("matched MAC %s not present on the device answering at %s", mv.MAC, mv.NewAddr), nil)

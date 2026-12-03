@@ -6,8 +6,8 @@ import (
 	"log"
 	"time"
 
-	ros "github.com/go-routeros/routeros/v3"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
+	"github.com/mikrotik-nms/backend/internal/devsched"
 	"github.com/mikrotik-nms/backend/internal/rosversion"
 	"github.com/mikrotik-nms/backend/internal/routeros"
 	"github.com/mikrotik-nms/backend/internal/ws"
@@ -27,13 +27,18 @@ var (
 	// packageCommandTimeout bounds download and install: both fetch the
 	// packages from MikroTik's servers before they answer.
 	packageCommandTimeout = 10 * time.Minute
+	// upgradeLaneWindow is how long a job waits for a device whose slow lane
+	// another long session holds (a speed test's download is capped at two
+	// minutes, a traceroute is shorter).
+	upgradeLaneWindow = 5 * time.Minute
 )
 
 // UpgradeExecutor runs a firmware upgrade job asynchronously. Every device
 // session of the job is a one-shot connection (routeros.DialOnceWith) logged
 // in with the credentials the admin typed for the job — never the pooled
 // poll session and never the stored poll credential — and the credentials
-// are zeroed when the job ends.
+// are zeroed when the job ends. With the per-device scheduler on, each
+// device's sessions are reserved in its slow lane (UseSlowLane).
 type UpgradeExecutor struct {
 	db    *sql.DB
 	pool  *routeros.Pool
@@ -46,11 +51,13 @@ type UpgradeExecutor struct {
 	// firmware, when set, stores the firmware facts the job reads from a
 	// device it upgraded (RecordFirmwareWith).
 	firmware *FirmwareChecker
+	// lane reserves a device's slow lane for its upgrade (UseSlowLane).
+	lane SlowLane
 }
 
 // NewUpgradeExecutor takes ownership of creds: Execute zeroes them.
 func NewUpgradeExecutor(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, creds *routeros.Credentials) *UpgradeExecutor {
-	return &UpgradeExecutor{db: db, pool: pool, hub: hub, creds: creds}
+	return &UpgradeExecutor{db: db, pool: pool, hub: hub, creds: creds, lane: OpenLane}
 }
 
 // RecordFirmwareWith makes the job store the firmware facts of every device
@@ -59,6 +66,46 @@ func NewUpgradeExecutor(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, creds *rou
 // the device's next info pass.
 func (ue *UpgradeExecutor) RecordFirmwareWith(c *FirmwareChecker) {
 	ue.firmware = c
+}
+
+// UseSlowLane makes the job reserve each device's slow lane (the per-device
+// scheduler's, Manager.Slow) from its first session to its last: no speed
+// test or traceroute runs on a device while it is upgraded, the job waits for
+// one that is running, and a device in protect mode is not upgraded. nil
+// keeps the lane it has.
+func (ue *UpgradeExecutor) UseSlowLane(lane SlowLane) {
+	if lane != nil {
+		ue.lane = lane
+	}
+}
+
+// FirmwareRefusedMessage is the per-device outcome of a firmware action the
+// per-device scheduler's slow lane did not let start on identity (err: what
+// SlowLane returned).
+func FirmwareRefusedMessage(identity string, err error) string {
+	if devsched.IsProtected(err) {
+		return fmt.Sprintf("not started: the NMS is backing off from %s (protect mode) — try again once it has recovered", identity)
+	}
+	return fmt.Sprintf("not started: a speed test, a traceroute or another firmware action is running on %s — try again when it has ended", identity)
+}
+
+// reserve takes dev's slow lane for the job: at once, or — while a speed
+// test, a traceroute or another firmware action holds the device — as soon as
+// that has ended, waiting up to upgradeLaneWindow (waiting is called before
+// each wait). A device in protect mode is refused at once.
+func (ue *UpgradeExecutor) reserve(dev *queries.Device, waiting func()) (SlowHold, error) {
+	deadline := time.Now().Add(upgradeLaneWindow)
+	for {
+		hold, err := ue.lane(dev.ID, devsched.SlowFirmware)
+		if err == nil {
+			return hold, nil
+		}
+		if !devsched.IsBusy(err) || !time.Now().Before(deadline) {
+			return nil, err
+		}
+		waiting()
+		time.Sleep(upgradeRetryEvery)
+	}
 }
 
 // jobStatus stores a job's status; a failure is logged (the job goes on —
@@ -127,9 +174,11 @@ func (ue *UpgradeExecutor) skipDevice(jobID string, jd queries.UpgradeJobDevice)
 }
 
 // dial opens a one-shot session to dev with the job's credentials — through
-// the same pinned dial as every other session, and counted against dev.
-func (ue *UpgradeExecutor) dial(dev *queries.Device) (*ros.Client, error) {
-	return routeros.DialOnceWith(DialTarget(*dev), ue.creds)
+// the same pinned dial as every other session, and counted against dev. The
+// caller closes its Client.
+func (ue *UpgradeExecutor) dial(dev *queries.Device) (routeros.OnceRunner, error) {
+	client, err := routeros.DialOnceWith(DialTarget(*dev), ue.creds)
+	return routeros.OnceRunner{Client: client}, err
 }
 
 func (ue *UpgradeExecutor) upgradeDevice(jobID string, jd queries.UpgradeJobDevice, reboot bool) bool {
@@ -150,6 +199,17 @@ func (ue *UpgradeExecutor) upgradeDevice(jobID string, jd queries.UpgradeJobDevi
 		return false
 	}
 
+	// The device's slow lane is the job's from here to the end of its last
+	// session — the reservation stands for the first one.
+	hold, err := ue.reserve(dev, func() {
+		publish("downloading", fmt.Sprintf("Waiting for a speed test, traceroute or other firmware action on %s to end...", dev.Identity))
+	})
+	if err != nil {
+		publish("failed", FirmwareRefusedMessage(dev.Identity, err))
+		return false
+	}
+	defer hold.Release()
+
 	publish("downloading", fmt.Sprintf("Checking update on %s", dev.Identity))
 
 	// The device can be briefly unreachable when the job starts — e.g. still
@@ -158,12 +218,12 @@ func (ue *UpgradeExecutor) upgradeDevice(jobID string, jd queries.UpgradeJobDevi
 	// final (retrying a wrong password only fills the device's log), and so
 	// is a dial this instance refuses — the dial policy, a missing TLS pin,
 	// a certificate that is not the pinned one.
-	client, err := ue.dial(dev)
+	session, err := ue.dial(dev)
 	for deadline := time.Now().Add(upgradeConnectWindow); err != nil && !routeros.IsLoginRefused(err) &&
 		!routeros.IsDialRefusal(err) && time.Now().Before(deadline); {
 		publish("downloading", fmt.Sprintf("Waiting for %s to respond...", dev.Identity))
 		time.Sleep(upgradeRetryEvery)
-		client, err = ue.dial(dev)
+		session, err = ue.dial(dev)
 	}
 	if err != nil {
 		if routeros.IsLoginRefused(err) {
@@ -178,14 +238,14 @@ func (ue *UpgradeExecutor) upgradeDevice(jobID string, jd queries.UpgradeJobDevi
 	closeClient := func() {
 		if !closed {
 			closed = true
-			_ = client.Close()
+			_ = session.Client.Close()
 		}
 	}
 	defer closeClient()
 
 	// check-for-updates is not read-only; it runs here, inside the admin's
 	// job and on its session, never with the poll credential.
-	fw, err := routeros.CheckForUpdates(routeros.OnceRunner{Client: client})
+	fw, err := routeros.CheckForUpdates(session)
 	if err != nil {
 		publish("failed", fmt.Sprintf("update check failed: %v", err))
 		return false
@@ -203,7 +263,7 @@ func (ue *UpgradeExecutor) upgradeDevice(jobID string, jd queries.UpgradeJobDevi
 		return true
 	}
 
-	pkgRun := routeros.OnceRunner{Client: client, Timeout: packageCommandTimeout}
+	pkgRun := routeros.OnceRunner{Client: session.Client, Timeout: packageCommandTimeout}
 	if !reboot {
 		// download fetches the packages and stops there: RouterOS installs
 		// them on the next reboot. install would reboot the device now.
@@ -226,7 +286,10 @@ func (ue *UpgradeExecutor) upgradeDevice(jobID string, jd queries.UpgradeJobDevi
 	publish("rebooting", "Device is rebooting...")
 	ue.pool.Close(dev.ID) // the pooled poll session died with the reboot
 
-	if err := ue.waitForReboot(dev); err != nil {
+	// The session on which the device answers again is the job's second on
+	// it, and the one the upgrade is verified on.
+	verify, err := ue.waitForReboot(dev)
+	if err != nil {
 		if routeros.IsLoginRefused(err) {
 			publish("failed", LoginRefusedMessage(dev.Identity))
 		} else if routeros.IsDialRefusal(err) {
@@ -236,15 +299,11 @@ func (ue *UpgradeExecutor) upgradeDevice(jobID string, jd queries.UpgradeJobDevi
 		}
 		return false
 	}
+	defer verify.Client.Close()
+	hold.Session()
 
 	publish("verifying", "Verifying new version...")
-	verify, err := ue.dial(dev)
-	if err != nil {
-		publish("failed", fmt.Sprintf("post-reboot connection failed: %v", err))
-		return false
-	}
-	defer verify.Close()
-	res, err := routeros.GetSystemResource(verify)
+	res, err := routeros.ReadSystemResource(verify)
 	if err != nil {
 		publish("failed", fmt.Sprintf("post-reboot check failed: %v", err))
 		return false
@@ -256,7 +315,7 @@ func (ue *UpgradeExecutor) upgradeDevice(jobID string, jd queries.UpgradeJobDevi
 		// Two read-only prints on the job's own session, as the channel and
 		// RouterBOARD actions do; whatever the device reports is recorded,
 		// also when it is not the version the job expected.
-		if pkg, rb, err := ReadFirmware(routeros.OnceRunner{Client: verify}); err != nil {
+		if pkg, rb, err := ReadFirmware(verify); err != nil {
 			log.Printf("firmware: read firmware facts of %s after the upgrade: %v", dev.Identity, err)
 		} else {
 			ue.firmware.RecordDevice(dev.ID, pkg, rb)
@@ -270,21 +329,21 @@ func (ue *UpgradeExecutor) upgradeDevice(jobID string, jd queries.UpgradeJobDevi
 	return true
 }
 
-// waitForReboot waits for dev to answer a login again after a reboot.
-func (ue *UpgradeExecutor) waitForReboot(dev *queries.Device) error {
+// waitForReboot waits for dev to answer a login again after a reboot and
+// returns that session, which the caller closes.
+func (ue *UpgradeExecutor) waitForReboot(dev *queries.Device) (routeros.OnceRunner, error) {
 	time.Sleep(rebootGrace)
 	deadline := time.Now().Add(rebootTimeout)
 	for {
-		client, err := ue.dial(dev)
+		session, err := ue.dial(dev)
 		if err == nil {
-			_ = client.Close()
-			return nil
+			return session, nil
 		}
 		if routeros.IsLoginRefused(err) || routeros.IsDialRefusal(err) {
-			return err
+			return session, err
 		}
 		if !time.Now().Before(deadline) {
-			return fmt.Errorf("%s did not come back within %v", dev.Identity, rebootTimeout)
+			return session, fmt.Errorf("%s did not come back within %v", dev.Identity, rebootTimeout)
 		}
 		time.Sleep(upgradeRetryEvery)
 	}

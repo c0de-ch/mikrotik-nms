@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
+	"github.com/mikrotik-nms/backend/internal/devsched"
 	"github.com/mikrotik-nms/backend/internal/firmware"
 	"github.com/mikrotik-nms/backend/internal/poller"
 	"github.com/mikrotik-nms/backend/internal/routeros"
@@ -164,9 +165,11 @@ func (s *Server) handleUpgradeFirmware(w http.ResponseWriter, r *http.Request) {
 	s.auditFirmware(r, "firmware_upgrade_requested", req.DeviceIDs, fmt.Sprintf("job %.8s, %s", jobID, how))
 
 	// The job's sessions are one-shot connections logged in with the typed
-	// credentials, which the executor zeroes when the job ends.
+	// credentials, which the executor zeroes when the job ends; each
+	// device's are reserved in its slow lane.
 	executor := poller.NewUpgradeExecutor(s.db, s.pool, s.hub, creds)
 	executor.RecordFirmwareWith(s.firmwareChecker())
+	executor.UseSlowLane(s.slow)
 	launched = true
 	go executor.Execute(jobID)
 
@@ -214,9 +217,12 @@ func (s *Server) auditFirmware(r *http.Request, action string, deviceIDs []strin
 
 // firmwareAction runs act on a one-shot session per device, logged in with
 // the typed credentials, then re-reads the device's firmware facts on the
-// same session so the page shows the change at once. The first refused
-// login stops the run: the remaining devices are not sent the same wrong
-// password. It returns how many devices act succeeded on and the errors.
+// same session so the page shows the change at once. The session is
+// reserved in the device's slow lane first: a device a speed test, a
+// traceroute or another firmware action is running on, or one in protect
+// mode, is left alone and named in the errors. The first refused login stops
+// the run: the remaining devices are not sent the same wrong password. It
+// returns how many devices act succeeded on and the errors.
 func (s *Server) firmwareAction(deviceIDs []string, creds *routeros.Credentials, act func(*queries.Device, routeros.Runner) error) (int, []string) {
 	var done int
 	errs := []string{}
@@ -233,8 +239,14 @@ func (s *Server) firmwareAction(deviceIDs []string, creds *routeros.Credentials,
 			errs = append(errs, name+": skipped: "+poller.LoginRefusedMessage(refusedOn))
 			continue
 		}
+		hold, err := s.slowHold(dev.ID, devsched.SlowFirmware)
+		if err != nil {
+			errs = append(errs, name+": "+poller.FirmwareRefusedMessage(name, err))
+			continue
+		}
 		client, err := routeros.DialOnceWith(poller.DialTarget(*dev), creds)
 		if err != nil {
+			hold.Release()
 			if routeros.IsLoginRefused(err) {
 				refusedOn = name
 				errs = append(errs, name+": "+poller.LoginRefusedMessage(name))
@@ -246,14 +258,14 @@ func (s *Server) firmwareAction(deviceIDs []string, creds *routeros.Credentials,
 		run := routeros.OnceRunner{Client: client}
 		if err := act(dev, run); err != nil {
 			errs = append(errs, name+": "+err.Error())
-			_ = client.Close()
-			continue
-		}
-		done++
-		if pkg, rb, err := poller.ReadFirmware(run); err == nil {
-			checker.RecordDevice(dev.ID, pkg, rb)
+		} else {
+			done++
+			if pkg, rb, err := poller.ReadFirmware(run); err == nil {
+				checker.RecordDevice(dev.ID, pkg, rb)
+			}
 		}
 		_ = client.Close()
+		hold.Release()
 	}
 	return done, errs
 }

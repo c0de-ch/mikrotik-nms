@@ -52,10 +52,15 @@ type Server struct {
 	// or under protect mode is answered 429 (writeSchedRefusal) — else the
 	// pooled session. nil = the pool's (deviceLink).
 	link poller.DeviceLink
-	// slow reserves the slow-lane session of a run-now traceroute or speed
-	// test before it is accepted (the per-device scheduler's limits and
-	// protect mode; 429 when refused). nil = no limits (slowGate).
-	slow poller.SlowGate
+	// slow reserves the slow lane of a run-now traceroute or speed test
+	// before it is accepted (the per-device scheduler's limits and protect
+	// mode; 429 when refused) and of a firmware action before its first
+	// session. nil = no limits (slowHold).
+	slow poller.SlowLane
+	// turn makes the session an action opens itself — the address-move
+	// verification's, at the proposed address — interactive work of its
+	// device in the per-device scheduler. nil = the session as it is.
+	turn poller.SessionTurn
 
 	// clients is the on-demand client refresh behind POST /clients/refresh.
 	// nil = not wired (tests): the client list is still served from the
@@ -107,10 +112,9 @@ type flowSource interface {
 
 func NewRouter(db *sql.DB, hub *ws.Hub, cfg *config.Config, pool *routeros.Pool, m mailer.Sender,
 	portStats *poller.PortStatsCollector, flows *flow.Collector, cadence poller.CadenceSource,
-	clients *poller.ClientRefresher, auditor *poller.Auditor, probes poller.HostProber, link poller.DeviceLink,
-	slow poller.SlowGate) http.Handler {
-	s := &Server{db: db, hub: hub, cfg: cfg, pool: pool, mailer: m, resolver: resolver.New(db), cadence: cadence, link: link,
-		slow: slow}
+	clients *poller.ClientRefresher, auditor *poller.Auditor, probes poller.HostProber, sched poller.Scheduling) http.Handler {
+	s := &Server{db: db, hub: hub, cfg: cfg, pool: pool, mailer: m, resolver: resolver.New(db), cadence: cadence,
+		link: sched.Link, slow: sched.Slow, turn: sched.Turn}
 	if portStats != nil {
 		s.portStats = portStats
 	}

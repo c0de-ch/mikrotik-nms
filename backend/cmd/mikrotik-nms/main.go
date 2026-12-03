@@ -15,7 +15,6 @@ import (
 	"github.com/mikrotik-nms/backend/internal/crypto"
 	"github.com/mikrotik-nms/backend/internal/database"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
-	"github.com/mikrotik-nms/backend/internal/devsched"
 	"github.com/mikrotik-nms/backend/internal/flow"
 	"github.com/mikrotik-nms/backend/internal/icmpprobe"
 	"github.com/mikrotik-nms/backend/internal/mailer"
@@ -185,7 +184,7 @@ func main() {
 	})
 
 	router := api.NewRouter(db, hub, cfg, pool, nil, pollerMgr.PortStats(), flows, pollerMgr.Cadence(), pollerMgr.ClientRefresh(), pollerMgr.Audit(),
-		pollerMgr.HostProbe(), pollerMgr.Link(devsched.Interactive), pollerMgr.Slow())
+		pollerMgr.HostProbe(), pollerMgr.Scheduling())
 
 	srv := &http.Server{
 		Addr:         cfg.Listen,

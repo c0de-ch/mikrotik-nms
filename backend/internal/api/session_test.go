@@ -13,6 +13,7 @@ import (
 	"github.com/mikrotik-nms/backend/internal/auth"
 	"github.com/mikrotik-nms/backend/internal/config"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
+	"github.com/mikrotik-nms/backend/internal/poller"
 )
 
 const sessSecret = "session-test-secret-session-test-secret"
@@ -31,7 +32,7 @@ func newSessionFixture(t *testing.T) *sessionFixture {
 		t.Fatal(err)
 	}
 	cfg := &config.Config{JWTSecret: sessSecret, AllowedOrigins: []string{"http://x"}}
-	return &sessionFixture{t: t, db: db, h: NewRouter(db, nil, cfg, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)}
+	return &sessionFixture{t: t, db: db, h: NewRouter(db, nil, cfg, nil, nil, nil, nil, nil, nil, nil, nil, poller.Scheduling{})}
 }
 
 func (f *sessionFixture) do(method, path, bearer string, body any) *httptest.ResponseRecorder {
