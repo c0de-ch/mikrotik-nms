@@ -1351,8 +1351,10 @@ where the copy was taken.
 `GET /system` (any logged-in user) shows where the link stands as
 `edge_link`: on an edge `outbox` — `{edge_id, epoch, acked_seq, last_seq,
 pending, oldest_pending, keeping, central_url}` —, on central `streams` —
-`[{edge_id, epoch, applied_seq, updated_at}]`; `null` on an instance that is
-neither.
+`[{edge_id, epoch, applied_seq, updated_at, age_seconds}]` (`age_seconds`:
+how long ago the stream last moved, on the server's clock; the UI warns when
+an edge has been quiet for more than two minutes); `null` on an instance that
+is neither.
 
 ## 4. WebSocket API
 
