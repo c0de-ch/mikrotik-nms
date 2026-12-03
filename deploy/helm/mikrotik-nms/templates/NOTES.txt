@@ -1,0 +1,12 @@
+{{ .Chart.Name }} {{ include "mikrotik-nms.imageTag" . }} is installed as {{ include "mikrotik-nms.fullname" . }}: the central part
+(UI, API, database). It reaches no device; MIKROTIK_NMS_POLLERS is {{ index .Values.config "MIKROTIK_NMS_POLLERS" | quote }}.
+{{- range .Values.httpRoutes }}
+  {{- range .hostnames }}
+  https://{{ . }}
+  {{- end }}
+{{- end }}
+{{- if and (not .Values.httpRoutes) (not .Values.ingress.enabled) }}
+
+No route is configured. The UI and the API are two ports; reach them with:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "mikrotik-nms.fullname" . }} 3000:{{ .Values.service.port }} 8080:{{ .Values.service.apiPort }}
+{{- end }}

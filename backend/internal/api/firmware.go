@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -382,14 +383,39 @@ var instanceID = func() string {
 	return hex.EncodeToString(b)
 }()
 
+// buildCommit is the commit this binary was built from when the build says so
+// (-ldflags "-X …/internal/api.buildCommit=<sha>": the container image, whose
+// build context has no repository). Empty otherwise: commit() then reads the
+// revision Go stamps into a binary built inside a checkout.
+var buildCommit string
+
+// commit is the revision this binary was built from, "" when it is not known
+// (go run, go test, a build with -buildvcs=false).
+func commit() string {
+	if buildCommit != "" {
+		return buildCommit
+	}
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, setting := range info.Settings {
+			if setting.Key == "vcs.revision" {
+				return setting.Value
+			}
+		}
+	}
+	return ""
+}
+
 // handleHealth is unauthenticated, so it carries only what every visitor may
-// know: liveness, the instance id the version watchdog compares, and whether
-// this instance polls at all (the UI shows a banner when it does not). The
-// allow-list of subnets is on the authenticated /system endpoint.
+// know: liveness, the instance id the version watchdog compares, whether
+// this instance polls at all (the UI shows a banner when it does not) and the
+// commit it was built from — the repository is public, and a deploy is
+// confirmed from outside by it. The allow-list of subnets is on the
+// authenticated /system endpoint.
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{
 		"status":      "ok",
 		"instance_id": instanceID,
 		"pollers":     s.pollersMode(),
+		"commit":      commit(),
 	})
 }

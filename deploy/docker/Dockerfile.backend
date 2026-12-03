@@ -10,7 +10,12 @@ COPY go.mod go.sum ./
 COPY third_party ./third_party
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /mikrotik-nms ./cmd/mikrotik-nms
+# The commit the image is built from, reported by /api/v1/health: the build
+# context has no .git, so Go cannot stamp it by itself.
+ARG COMMIT_SHA=""
+RUN CGO_ENABLED=0 go build \
+    -ldflags="-s -w -X github.com/mikrotik-nms/backend/internal/api.buildCommit=${COMMIT_SHA}" \
+    -o /mikrotik-nms ./cmd/mikrotik-nms
 
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates tzdata

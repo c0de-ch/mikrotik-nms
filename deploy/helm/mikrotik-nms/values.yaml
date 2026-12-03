@@ -1,0 +1,148 @@
+# Default values for the mikrotik-nms chart: the central part of MikroTik NMS
+# — the API with the database, the central jobs (rollups, retention, the
+# topology build) and the web UI — as one pod with two containers. It reaches
+# no device: polling is off here, the devices are read where they are.
+
+image:
+  # Two images built from one commit; they share the tag.
+  backend:
+    repository: ghcr.io/c0de-ch/mikrotik-nms/backend
+  frontend:
+    repository: ghcr.io/c0de-ch/mikrotik-nms/frontend
+  # Defaults to the chart's appVersion. CD sets this to the sha-<commit> tag.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# Non-secret settings of the backend, passed as environment variables
+# (MIKROTIK_NMS_*). The defaults below are what makes this the central part;
+# set the site's own next to them (MIKROTIK_NMS_ALLOWED_ORIGINS,
+# MIKROTIK_NMS_TRUSTED_PROXIES, MIKROTIK_NMS_PUBLIC_BASE_URL, ...).
+config:
+  # No device and no UDP I/O from the cluster: the central jobs still run.
+  MIKROTIK_NMS_POLLERS: "off"
+  MIKROTIK_NMS_LISTEN: ":8080"
+  MIKROTIK_NMS_DB_PATH: /data/mikrotik-nms.db
+
+# Secret environment variables of the backend. MIKROTIK_NMS_JWT_SECRET is
+# required; MIKROTIK_NMS_ENCRYPTION_KEY must be the key the device logins in
+# the database were stored under. Either point at an existing Secret (a
+# SealedSecret in GitOps) or let the chart create one from `create` (only for
+# quick installs: the values end up in the release history).
+secrets:
+  existingSecret: ""
+  create: {}
+
+# Extra environment variables of the backend, as a list of EnvVar objects.
+extraEnv: []
+
+backend:
+  port: 8080
+  healthPath: /api/v1/health
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
+
+frontend:
+  port: 3000
+  # The login page needs no session and no backend.
+  healthPath: /login
+  # Extra environment variables of the frontend, as a list of EnvVar objects.
+  extraEnv: []
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+
+# The data volume holds the SQLite database. The app is its only writer: one
+# pod, updated with Recreate, because the volume is ReadWriteOnce.
+persistence:
+  enabled: true
+  existingClaim: ""
+  mountPath: /data
+  size: 10Gi
+  storageClass: ""        # empty: the cluster default
+  accessModes: [ReadWriteOnce]
+  annotations: {}
+  labels: {}
+
+service:
+  type: ClusterIP
+  # The UI on `port`, the API on `apiPort`.
+  port: 80
+  apiPort: 8080
+
+# Gateway API routes. Each entry becomes one HTTPRoute that sends /api (the
+# REST API and the WebSocket) to the backend and everything else to the UI.
+httpRoutes: []
+#  - name: lan
+#    parentRefs:
+#      - name: lan
+#        namespace: gateway
+#    hostnames:
+#      - mikrotik-nms.example.com
+#    # TLS ends in front of the Gateway: tell the app the client used https.
+#    forwardedProtoHttps: true
+#    # Timeouts of the /api rule. The default lets the WebSocket live.
+#    apiTimeouts:
+#      request: "0s"
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: mikrotik-nms.example.com
+  tls: []
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+
+terminationGracePeriodSeconds: 30
+
+probes:
+  # Up to three minutes for the first start (the migrations of a copied
+  # database, the startup catch-up of the rollups).
+  startup:
+    periodSeconds: 5
+    failureThreshold: 36
+  liveness:
+    periodSeconds: 30
+    timeoutSeconds: 5
+    failureThreshold: 3
+  readiness:
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
