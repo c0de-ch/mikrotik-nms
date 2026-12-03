@@ -1292,6 +1292,50 @@ releases, is no longer read or accepted; migration 031 sets it to `false`.
 `instance_id` is regenerated on each backend start, so clients can detect a
 redeploy by comparing it across polls.
 
+### Edge link
+
+Not part of the browsers' API, and not under `/api/v1`: the endpoint an
+**edge** — an instance that reads devices — sends what it read to, on an
+instance that takes it (**central**). It exists only where
+`MIKROTIK_NMS_EDGE_TOKENS` names an edge, and is authenticated by that edge's
+token, not by a user's session.
+
+| Method | Path | Auth | Description |
+|---|---|---|---|
+| POST | `/api/edge/v1/records` | `Authorization: Bearer <the edge's token>` | A batch of the edge's stream, in order. |
+
+Body (JSON, `Content-Encoding: gzip` allowed; at most 32 MiB as sent):
+
+```json
+{"edge": "site1", "epoch": "9f…", "after": 1041,
+ "records": [{"seq": 1042, "record": {"kind": "device_load.seen", "subject": "<device id>",
+                                       "observed_at": "2026-01-05T12:00:03Z", "body": {}}}]}
+```
+
+`after` is how far the edge believes central has the stream; `records` follow
+it with growing `seq`. Central applies each record **once** — one it has
+already applied is skipped, so a batch may be sent again — in one
+transaction per batch, and answers how far the stream is applied then:
+
+| Status | Body | Meaning |
+|---|---|---|
+| `200` | `{"applied_seq": 1042}` | Applied (or already there). The edge confirms up to `applied_seq`. |
+| `409` | `{"applied_seq": 900, "error": "…"}` | Central holds less than `after` (it was restored from a backup): nothing was applied; send again from `applied_seq`. |
+| `400` | `{"error": "…"}` | Not a batch: no epoch, numbers that do not grow, a body that is not JSON. |
+| `401` / `403` | `{"error": "…"}` | No edge has this token / the token is another edge's. |
+| `413` | `{"error": "…"}` | Too large: send fewer records at a time. |
+| `500` | `{"error": "…"}` | Not applied, through no fault of the batch: send it again. |
+
+A record central cannot store or understand (a kind of a newer release, a
+malformed body) does not fail its batch: it is kept aside
+(`ingest_quarantine`) and the stream goes on.
+
+`GET /system` (any logged-in user) shows where the link stands as
+`edge_link`: on an edge `outbox` — `{edge_id, epoch, acked_seq, last_seq,
+pending, oldest_pending, keeping, central_url}` —, on central `streams` —
+`[{edge_id, epoch, applied_seq, updated_at}]`; `null` on an instance that is
+neither.
+
 ## 4. WebSocket API
 
 Connect to:

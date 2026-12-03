@@ -296,8 +296,8 @@ var dbEmptyTables = map[string]string{
 	"audit_log":                "the API's admin actions, and ingest.ApplyDeviceInfoSeen when the info pass's class probe changes a class — the hour's probes agree with the stored classes",
 	"device_address_proposals": "IP auto-follow (auto_follow_ip) is off, and no device is heard at another address",
 	"device_addresses":         "the address reads (AddressPoller) run only where the flow collector listens, and it is not part of the hour",
-	"edge_outbox":              "the edge outbox is off in the hour (MIKROTIK_NMS_EDGE_OUTBOX=off): nothing is kept for central",
-	"edge_outbox_meta":         "the edge outbox is off in the hour: no outbox, so no epoch",
+	"edge_outbox":              "the edge outbox is off in this hour (MIKROTIK_NMS_EDGE_OUTBOX=off): nothing is kept for central — the v2 hour keeps one (testdata/dbstate-v2/edge_outbox.golden)",
+	"edge_outbox_meta":         "the edge outbox is off in this hour: no outbox, so no epoch",
 	"edge_streams":             "central's side of the edge link: no edge sends this instance anything",
 	"dns_servers":              "written only by the API (settings)",
 	"map_positions":            "written only by the API (an admin's saved map layout)",
@@ -380,6 +380,38 @@ type dbCatalogue struct {
 	dir string
 	// v2: the hour ran with MIKROTIK_NMS_INGEST_SEMANTICS=v2.
 	v2 bool
+	// outbox: the hour ran with MIKROTIK_NMS_EDGE_OUTBOX=on — as an edge's
+	// does: every observation is kept for central (dbOutboxTables), and
+	// replayed into a second database (replay_test.go).
+	outbox bool
+}
+
+// dbOutboxTables are the edge's outbox: empty in an hour without one
+// (dbEmptyTables), and in an hour with one shown as edge_outbox.golden — the
+// records by kind; a record is a compressed blob.
+var dbOutboxTables = map[string]string{
+	"edge_outbox":      "ingest.Sink.Emit → queries.AppendOutbox: one record per observation, in the transaction that stores its rows (edge_outbox.golden)",
+	"edge_outbox_meta": "Manager.useOutbox → queries.EnsureOutbox: the edge's name and the epoch of its sequence numbers (random per run)",
+}
+
+// empties are the tables the catalogue's hour leaves empty, with why.
+func (c dbCatalogue) empties() map[string]string {
+	if !c.outbox {
+		return dbEmptyTables
+	}
+	out := maps.Clone(dbEmptyTables)
+	for table := range dbOutboxTables {
+		delete(out, table)
+	}
+	return out
+}
+
+// boxed are the outbox tables the catalogue's hour fills.
+func (c dbCatalogue) boxed() map[string]string {
+	if !c.outbox {
+		return nil
+	}
+	return dbOutboxTables
 }
 
 func v1Catalogue() dbCatalogue {
@@ -411,7 +443,7 @@ func v2Catalogue() dbCatalogue {
 			wall[col] = clock
 		}
 	}
-	return dbCatalogue{tables: tables, wall: wall, dir: filepath.Join("testdata", "dbstate-v2"), v2: true}
+	return dbCatalogue{tables: tables, wall: wall, dir: filepath.Join("testdata", "dbstate-v2"), v2: true, outbox: true}
 }
 
 func (c dbClock) String() string {
@@ -605,10 +637,13 @@ func (h *callPlan) dumpState(seed dbSeed, wallFrom, wallTo time.Time, cat dbCata
 		}
 		st.rows[table] = n
 		_, written := specs[table]
-		_, empty := dbEmptyTables[table]
+		_, empty := cat.empties()[table]
 		_, seeded := dbSeededTables[table]
 		_, kept := dbBookkeeping[table]
-		switch places := btoi(written) + btoi(empty) + btoi(seeded) + btoi(kept); {
+		_, boxed := cat.boxed()[table]
+		switch places := btoi(written) + btoi(empty) + btoi(seeded) + btoi(kept) + btoi(boxed); {
+		case boxed && n == 0:
+			st.fail("table %s is empty after an hour that keeps an outbox (%s)", table, dbOutboxTables[table])
 		case places == 0:
 			st.fail("table %s (%d rows after the hour) is in none of dbTables, dbEmptyTables, dbSeededTables, dbBookkeeping: "+
 				"say what writes it in the hour, or why the hour leaves it empty", table, n)
@@ -622,7 +657,7 @@ func (h *callPlan) dumpState(seed dbSeed, wallFrom, wallTo time.Time, cat dbCata
 				"find out why it no longer does, or move it to dbEmptyTables with the reason", table, strings.Join(specs[table].writers, "; "))
 		}
 	}
-	for _, list := range []map[string]string{dbEmptyTables, dbSeededTables, dbBookkeeping} {
+	for _, list := range []map[string]string{dbEmptyTables, dbSeededTables, dbBookkeeping, dbOutboxTables} {
 		for table := range list {
 			if !inSchema[table] {
 				st.fail("table %s is listed, but the schema has no such table any more: remove the entry", table)
@@ -691,6 +726,13 @@ func (h *callPlan) dumpState(seed dbSeed, wallFrom, wallTo time.Time, cat dbCata
 		st.files[spec.name+".golden"] = body
 	}
 	st.files["tables.golden"] = d.index(names, specs)
+	if cat.outbox {
+		body, err := outboxGolden(h.db)
+		if err != nil {
+			st.fail("db state: the outbox: %v", err)
+		}
+		st.files["edge_outbox.golden"] = body
+	}
 
 	// device_minutes.nms_cmds, for the cross-check with the call plans.
 	rows, err := h.db.Query(`SELECT device_id, bucket, nms_cmds FROM device_minutes`)
@@ -1360,9 +1402,17 @@ func (d *dumper) index(names []string, specs map[string]dbTable) string {
 			fmt.Fprintf(&b, "%-24s %5d rows  %s\n", table, d.st.rows[table], why)
 		}
 	}
+	if boxed := d.cat.boxed(); len(boxed) > 0 {
+		fmt.Fprintf(&b, "\n## The edge's outbox (MIKROTIK_NMS_EDGE_OUTBOX=on in this hour): what is kept for central\n\n")
+		for _, table := range names {
+			if why, ok := boxed[table]; ok {
+				fmt.Fprintf(&b, "%-24s %5d rows  %s\n", table, d.st.rows[table], why)
+			}
+		}
+	}
 	fmt.Fprintf(&b, "\n## Empty after the hour\n\n")
 	for _, table := range names {
-		if why, ok := dbEmptyTables[table]; ok {
+		if why, ok := d.cat.empties()[table]; ok {
 			fmt.Fprintf(&b, "%-24s %s\n", table, why)
 		}
 	}
@@ -1389,7 +1439,7 @@ func (d *dumper) index(names []string, specs map[string]dbTable) string {
 	}
 	fmt.Fprintf(&b, "\n## Columns of the tables the hour leaves empty whose default is the wall clock (the schema's)\n\n")
 	for _, table := range names {
-		if _, ok := dbEmptyTables[table]; !ok {
+		if _, ok := d.cat.empties()[table]; !ok {
 			continue
 		}
 		cols, err := tableColumns(d.db, table)

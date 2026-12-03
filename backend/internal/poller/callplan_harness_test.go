@@ -60,6 +60,9 @@ type fleetHour struct {
 	problems []string
 	// state is what the loops stored, normalised (dbstate_test.go).
 	state *dbState
+	// replay is the hour's outbox applied to a second database, in an hour
+	// that keeps one (replay_test.go); nil otherwise.
+	replay *hourReplay
 }
 
 var (
@@ -78,11 +81,13 @@ func fleetHourOf(t *testing.T) *fleetHour {
 	return simulateFleetHour(t, &fleetOnce, &fleet, v1Catalogue(), nil)
 }
 
-// fleetHourV2Of is fleetHourOf's hour run with ingest semantics v2.
+// fleetHourV2Of is fleetHourOf's hour run as an edge runs it: with ingest
+// semantics v2, and keeping every observation in the outbox for central.
 func fleetHourV2Of(t *testing.T) *fleetHour {
 	t.Helper()
 	return simulateFleetHour(t, &fleetV2Once, &fleetV2, v2Catalogue(), func(cfg *config.Config) {
 		cfg.IngestSemantics = config.IngestV2
+		cfg.EdgeOutbox, cfg.EdgeID = config.EdgeOutboxOn, hourEdge
 	})
 }
 
@@ -97,6 +102,11 @@ func simulateFleetHour(t *testing.T, once *sync.Once, fh *fleetHour, cat dbCatal
 		wallFrom := time.Now()
 		h := newCallPlan(t, configure)
 		before := h.captureSeed()
+		var central *sql.DB
+		if cat.outbox {
+			// Central starts from the database as it is before the hour.
+			central = h.copyForCentral()
+		}
 		// One minute past the hour: the hourly inventory pass comes round
 		// then, and with it the only command of the pool's own (its
 		// keep-alive).
@@ -109,6 +119,9 @@ func simulateFleetHour(t *testing.T, once *sync.Once, fh *fleetHour, cat dbCatal
 		}
 		fh.problems = h.checkOutcome()
 		fh.state = h.dumpState(before, wallFrom, time.Now(), cat)
+		if cat.outbox {
+			fh.replay = h.replayOutbox(central, cat, wallFrom)
+		}
 		fh.done = true
 	})
 	if !fh.done {

@@ -5,6 +5,7 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -72,6 +73,17 @@ type Config struct {
 	// central by (lower-case letters, digits and hyphens, at most 32).
 	// Required with the outbox on.
 	EdgeID string
+	// CentralURL is MIKROTIK_NMS_CENTRAL_URL: where this instance, as an
+	// edge, sends what its outbox holds (https://central.example, no path).
+	// "" = it sends nothing. It needs the outbox on and EdgeToken.
+	CentralURL string
+	// EdgeToken is MIKROTIK_NMS_EDGE_TOKEN: the secret this edge shows
+	// central (at least MinEdgeTokenLen characters).
+	EdgeToken string
+	// EdgeTokens is MIKROTIK_NMS_EDGE_TOKENS on central: the edges it takes
+	// records from, each with its token — "k1m=<token>,site2=<token>". Empty
+	// = it takes none, and the endpoint is not there.
+	EdgeTokens map[string]string
 	// Tenure is MIKROTIK_NMS_TENURE: "enforce" writes a device's records only
 	// under its ownership tenure — the pollers list only the devices this
 	// process owns, and ingest quarantines what was read of a device it no
@@ -188,6 +200,8 @@ func Load() (*Config, error) {
 		Devsched:              strings.ToLower(strings.TrimSpace(envOr("MIKROTIK_NMS_DEVSCHED", DevschedOff))),
 		EdgeOutbox:            strings.ToLower(strings.TrimSpace(envOr("MIKROTIK_NMS_EDGE_OUTBOX", EdgeOutboxOff))),
 		EdgeID:                strings.TrimSpace(os.Getenv("MIKROTIK_NMS_EDGE_ID")),
+		CentralURL:            strings.TrimRight(strings.TrimSpace(os.Getenv("MIKROTIK_NMS_CENTRAL_URL")), "/"),
+		EdgeToken:             strings.TrimSpace(os.Getenv("MIKROTIK_NMS_EDGE_TOKEN")),
 		Tenure:                strings.ToLower(strings.TrimSpace(envOr("MIKROTIK_NMS_TENURE", TenureOff))),
 		IngestSemantics:       strings.ToLower(strings.TrimSpace(envOr("MIKROTIK_NMS_INGEST_SEMANTICS", IngestV1))),
 		HealthInterval:        envDurationOr("MIKROTIK_NMS_HEALTH_INTERVAL", 30*time.Second),
@@ -251,6 +265,26 @@ func Load() (*Config, error) {
 	if cfg.EdgeOutbox == EdgeOutboxOn && cfg.EdgeID == "" {
 		return nil, fmt.Errorf("MIKROTIK_NMS_EDGE_OUTBOX=on needs MIKROTIK_NMS_EDGE_ID: the name central knows this instance by")
 	}
+	if cfg.CentralURL != "" {
+		u, err := url.Parse(cfg.CentralURL)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" {
+			return nil, fmt.Errorf("MIKROTIK_NMS_CENTRAL_URL must be central's address, like https://central.example, without a path")
+		}
+		if !cfg.EdgeOutboxEnabled() {
+			return nil, fmt.Errorf("MIKROTIK_NMS_CENTRAL_URL needs MIKROTIK_NMS_EDGE_OUTBOX=on: what is sent to central is what the outbox holds")
+		}
+		if len(cfg.EdgeToken) < MinEdgeTokenLen {
+			return nil, fmt.Errorf("MIKROTIK_NMS_CENTRAL_URL needs MIKROTIK_NMS_EDGE_TOKEN, a secret of at least %d characters", MinEdgeTokenLen)
+		}
+		if ip := net.ParseIP(u.Hostname()); u.Scheme == "http" && u.Hostname() != "localhost" && (ip == nil || !ip.IsLoopback()) {
+			log.Printf("WARNING: MIKROTIK_NMS_CENTRAL_URL is plain http: the edge's token and everything it reads travel unencrypted")
+		}
+	}
+	tokens, err := parseEdgeTokens(os.Getenv("MIKROTIK_NMS_EDGE_TOKENS"))
+	if err != nil {
+		return nil, err
+	}
+	cfg.EdgeTokens = tokens
 	switch cfg.Tenure {
 	case TenureOff, TenureEnforce:
 	default:
@@ -340,6 +374,38 @@ func (c *Config) IngestV2() bool {
 // (tests) keeps no outbox.
 func (c *Config) EdgeOutboxEnabled() bool {
 	return c.EdgeOutbox == EdgeOutboxOn
+}
+
+// MinEdgeTokenLen is the least length of an edge's token: it is the only
+// thing that lets a process write into central's database.
+const MinEdgeTokenLen = 32
+
+// parseEdgeTokens parses MIKROTIK_NMS_EDGE_TOKENS: "edge=token,edge=token".
+// A name no edge may have, a token that is too short, an edge or a token
+// named twice is an error — never a silently narrower or wider list.
+func parseEdgeTokens(v string) (map[string]string, error) {
+	out := map[string]string{}
+	seen := map[string]bool{}
+	for _, part := range strings.Split(v, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		id, token, ok := strings.Cut(part, "=")
+		id, token = strings.TrimSpace(id), strings.TrimSpace(token)
+		switch {
+		case !ok || !validEdgeID(id):
+			return nil, fmt.Errorf("MIKROTIK_NMS_EDGE_TOKENS: an entry is not edge=token with a valid edge name")
+		case len(token) < MinEdgeTokenLen:
+			return nil, fmt.Errorf("MIKROTIK_NMS_EDGE_TOKENS: the token of edge %q is shorter than %d characters", id, MinEdgeTokenLen)
+		case out[id] != "":
+			return nil, fmt.Errorf("MIKROTIK_NMS_EDGE_TOKENS: edge %q is named twice", id)
+		case seen[token]:
+			return nil, fmt.Errorf("MIKROTIK_NMS_EDGE_TOKENS: two edges share one token: a token is one edge's")
+		}
+		out[id], seen[token] = token, true
+	}
+	return out, nil
 }
 
 // validEdgeID reports a name an edge may have: 1 to 32 lower-case letters,

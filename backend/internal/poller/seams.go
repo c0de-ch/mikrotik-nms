@@ -692,6 +692,13 @@ func (m *Manager) useOutbox() {
 		log.Printf("poller: keeping what is read for central: edge %s, outbox epoch %s, confirmed up to %d",
 			meta.EdgeID, meta.Epoch, meta.AckedSeq)
 	}
+	// Each start numbers from the clock on (the wall clock, whatever the
+	// loops run on): a database restored from a backup must not give out
+	// again the numbers it gave out after the backup, which central holds.
+	if err := queries.AdvanceOutbox(m.db, time.Now().UnixMicro()); err != nil {
+		log.Printf("poller: edge outbox: move the numbering past the clock: %v — a database restored from a backup "+
+			"could number records as central already has others", err)
+	}
 	switch sink := m.seams.Sink.(type) {
 	case *ingest.Sink:
 		sink.UseOutbox(m.clock)

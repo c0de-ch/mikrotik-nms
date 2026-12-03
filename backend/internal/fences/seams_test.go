@@ -46,6 +46,8 @@ var ingestMayImport = map[string]string{
 // why: a collect half reports to its Sink and never applies anything itself.
 var ingestImporters = map[string]string{
 	"internal/poller/seams.go": "the monolith's seams: the in-process Sink applies through ingest",
+	"internal/edgehub/edgehub.go": "central's end of the edge link: what an edge sends is applied through ingest " +
+		"(Sink.Receive); it reads no device",
 }
 
 // seamWiring are the files that declare or hold the seams without being a

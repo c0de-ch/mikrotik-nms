@@ -1,0 +1,49 @@
+# The edge's outbox after the fleet's hour: the records kept for central, by kind.
+#
+# The v2 hour runs as an edge does (MIKROTIK_NMS_EDGE_OUTBOX=on): every observation its loops emit is
+# one record, appended in the transaction that stores its rows. Applied to a copy of the database from
+# before the hour — through central's receiving end — the records give the same rows
+# (TestTheHoursOutboxGivesCentralTheSameDatabase). A changed count is a change in what an edge sends.
+#
+# The hour:   the call-plan fleet of 5 fake devices (callplan_harness_test.go), every scheduled loop,
+#             one simulated hour and a minute from 2026-01-05 12:00 UTC; the devices' counters, CPU,
+#             memory and uptime move with the clock (callplan_motion_test.go)
+#
+# A change in this file is a change in what the pollers store.
+# Rewrite it with: go test ./internal/poller -run TestDBState -update
+
+kind                         records  subjects
+audit_pass.finished                5  5
+audit_pass.started                 5  5
+audit_passes.cut_off               1  1
+bridge_presence.seen              38  5
+bridge_vlans.seen                 44  5
+bridges.seen                     114  5
+client.seen                       43  9
+device.liveness                  610  5
+device_info.seen                  10  5
+device_load.seen                 300  5
+device_minutes.seen               60  1
+firmware.seen                     10  5
+interfaces.seen                   10  5
+neighbor.seen                    150  5
+network_health.summary            61  1
+port_hosts.seen                   38  5
+port_minutes.seen                 60  1
+port_states.seen                 305  5
+probe.ping                       366  3
+probe.signal                     122  1
+relations.seen                    36  5
+uplinks.seen                     158  5
+wifi.event                         5  5
+wifi_client.seen                 363  3
+wifi_registrations.seen          135  2
+all                             3049
+
+## Kinds the hour does not emit
+
+addresses.seen
+device_finding.seen
+loop_event
+speed_test.run
+traceroute.run
