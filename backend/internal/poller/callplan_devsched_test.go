@@ -18,7 +18,10 @@ import (
 
 // schedReplay is what a device's hour of the call plan would have met in the
 // per-device scheduler: each command, one at a time, from when it was sent,
-// as a scheduled read (the strictest: it leaves the headroom free).
+// as a scheduled read of its loop's priority (the CPU sample, the counter
+// reads; everything else as a state read). The fakes answer at once, so a
+// command's wall time is not known and it is charged the whole modelled cost
+// — the most the scheduler ever charges it.
 type schedReplay struct {
 	delayed   int
 	maxWait   time.Duration
@@ -27,21 +30,44 @@ type schedReplay struct {
 	cost      float64   // modelled device CPU of the hour, seconds
 	costPerMn []float64 // … per minute
 	rowsPerMn []int
+	// longest is the longest wait of each priority after the start-up
+	// minutes, sampleAt and countersAt when it began.
+	longest              map[devsched.Priority]time.Duration
+	sampleAt, countersAt time.Duration
+}
+
+// replayStartUp is how long the start-up burst — every tier's first read,
+// the capability probes, the inventory pass — is left out of the per-priority
+// waits: the reads of a start are bunched by design and spread by the budget.
+const replayStartUp = 2 * time.Minute
+
+// replayPriority is the priority the scheduler runs a recorded command at:
+// that of the loop that sends it.
+func replayPriority(c planCall) devsched.Priority {
+	switch {
+	case c.key == "/system/resource/print [3 fields]", c.key == "/system/resource/print [1 field]":
+		return devsched.Heartbeat // the quiet-window sample and the post-poll one
+	case c.command == "/interface/print", c.command == "/interface/ethernet/print":
+		return devsched.Counters // Tier 0 and Tier 4a
+	}
+	return devsched.L2State
 }
 
 func replayThroughScheduler(class devclass.Class, calls []planCall, hour time.Duration) schedReplay {
 	calls = append([]planCall(nil), calls...)
 	sort.SliceStable(calls, func(i, j int) bool { return calls[i].at < calls[j].at })
-	r := schedReplay{costPerMn: make([]float64, int(hour/time.Minute)), rowsPerMn: make([]int, int(hour/time.Minute))}
+	r := schedReplay{costPerMn: make([]float64, int(hour/time.Minute)), rowsPerMn: make([]int, int(hour/time.Minute)),
+		longest: map[devsched.Priority]time.Duration{}}
 	b := devsched.NewBuckets(class, callPlanStart)
 	free := callPlanStart
 	for _, c := range calls {
+		prio := replayPriority(c)
 		sent := callPlanStart.Add(c.at)
 		start := sent
 		if free.After(start) {
 			start = free
 		}
-		start = start.Add(b.Wait(devsched.L2State, start))
+		start = start.Add(b.Wait(prio, start))
 		b.Start(start)
 		b.Done(c.command, c.rows, start, start) // the fake answers at once
 		free = start
@@ -57,28 +83,52 @@ func replayThroughScheduler(class devclass.Class, calls []planCall, hour time.Du
 			if w > r.maxWait {
 				r.maxWait, r.maxAt = w, c.at
 			}
+			if c.at >= replayStartUp && w > r.longest[prio] {
+				r.longest[prio] = w
+				switch prio {
+				case devsched.Heartbeat:
+					r.sampleAt = c.at
+				case devsched.Counters:
+					r.countersAt = c.at
+				}
+			}
 		}
 	}
 	return r
 }
 
 // The scheduled plan fits the per-device scheduler (MIKROTIK_NMS_DEVSCHED):
-// replayed through each class's buckets, no read waits long, the capable
-// classes never wait, and the modelled device CPU and reply rows stay well
-// inside the class ceilings (design 4.4: C1 ≈0.8–1.1 cost-s a minute of
-// 2.0). A weak device's reads are spread only where the plan bunches them —
-// the start-up minute, the hourly inventory pass.
+// replayed through each class's buckets, no read waits long — the CPU sample
+// and the counter reads, whose lateness shows as a minute without a sample
+// or a gap, least of all — the capable classes never wait, and the modelled
+// device CPU and reply rows stay well inside the class ceilings (design 4.4:
+// C1 ≈0.8–1.1 cost-s a minute of 2.0). A weak device's reads are spread only
+// where the plan bunches them — the start-up minute, the hourly inventory
+// pass. The personalities' tables are small; what a production core switch's
+// tables do to the budget is devsched's TestBigTablesDoNotStarveAWeakDevice.
 func TestCallPlansFitTheScheduler(t *testing.T) {
 	h := fleetHourOf(t)
 	const hour = time.Hour
 	for _, d := range h.devices {
 		r := replayThroughScheduler(d.p.Class, h.calls[d.id], hour)
 		budget := devclass.BudgetOf(d.p.Class)
-		t.Logf("%-6s %s: %.2f cost-s/min (max minute %.2f of %.1f), %d delayed (max %v at +%v, total %v)",
-			d.id, d.p.Class, r.cost/hour.Minutes(), maxOf(r.costPerMn), budget.CostSecPerMin, r.delayed, r.maxWait, r.maxAt, r.waited)
+		t.Logf("%-6s %s: %.2f cost-s/min (max minute %.2f of %.1f), %d delayed (max %v at +%v, total %v); after start-up the sample waits at most %v, a counter read %v, a state read %v",
+			d.id, d.p.Class, r.cost/hour.Minutes(), maxOf(r.costPerMn), budget.CostSecPerMin, r.delayed, r.maxWait, r.maxAt, r.waited,
+			r.longest[devsched.Heartbeat], r.longest[devsched.Counters], r.longest[devsched.L2State])
 		if r.maxWait > time.Minute {
 			t.Errorf("%s (class %s): a read would wait %v for the budget (at +%v); the plan bunches more than the class can take",
 				d.id, d.p.Class, r.maxWait, r.maxAt)
+		}
+		// The reads whose lateness shows: a CPU sample is dropped 30 s after
+		// its slot (the minute then has none), and a counter read that comes
+		// much later than its interval leaves its minute a gap.
+		if w := r.longest[devsched.Heartbeat]; w > 10*time.Second {
+			t.Errorf("%s (class %s): a CPU sample would wait %v for the budget (at +%v); it is dropped after 30 s",
+				d.id, d.p.Class, w, r.sampleAt)
+		}
+		if w := r.longest[devsched.Counters]; w > 15*time.Second {
+			t.Errorf("%s (class %s): a counter read would wait %v for the budget (at +%v); its minute would be a gap",
+				d.id, d.p.Class, w, r.countersAt)
 		}
 		if d.p.Class.Budgeted() != devclass.C1 && r.waited > 5*time.Second {
 			t.Errorf("%s (class %s): its reads would wait %v in all for the budget; a capable device's plan should never meet it",

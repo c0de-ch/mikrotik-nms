@@ -62,6 +62,14 @@ func (p Priority) String() string {
 // only while the command bucket is above scheduledFloor of its capacity.
 func (p Priority) scheduled() bool { return p != Interactive && p != Live }
 
+// waitsOutDebt reports a priority that does not start while the cost or the
+// rows bucket is in debt: every one but the CPU sample. The sample is one row
+// a minute, and it is what tells protect mode — and whoever looks at the
+// device — how the device is doing while the NMS holds everything else back;
+// a debt that silenced it would blind the scheduler exactly when it backs
+// off.
+func (p Priority) waitsOutDebt() bool { return p != Heartbeat }
+
 const (
 	// scheduledFloor is the share of the command bucket a scheduled read
 	// leaves for interactive and live work.
@@ -79,6 +87,16 @@ const (
 // there; the faster classes scale down. Commands that mostly wait — a ping,
 // a traceroute, a download, a profile, a once-only traffic monitor — cost a
 // fixed amount whatever their wall time.
+//
+// The per-row cost is the counter print's, whose rows are the dearest a
+// device prints (some thirty fields, the counters among them). A plain table
+// — the bridge hosts, the neighbors, the log — costs a fraction of that per
+// row, and until the coefficients are measured per command (design 4.3) the
+// model has no way to know: so a command is charged the model's figure but
+// never more than its wall time (charge) — it cannot have kept the device's
+// CPU busy for longer than it took to answer. The wall time only ever lowers
+// a charge: a slow answer costs what the model says, not what the network or
+// a busy device added.
 var (
 	costBase   = map[devclass.Class]float64{devclass.C1: 0.05, devclass.C2: 0.03, devclass.C3: 0.01}
 	costPerRow = map[devclass.Class]float64{devclass.C1: 0.009, devclass.C2: 0.004, devclass.C3: 0.001}
@@ -102,6 +120,17 @@ func Cost(class devclass.Class, command string, rows int) float64 {
 	return costBase[c] + costPerRow[c]*float64(rows)
 }
 
+// charge is what a command that took wall to answer is charged: its modelled
+// cost, capped at its wall time. A wall time that is not known (zero: a
+// replay of recorded commands) leaves the model's figure.
+func charge(class devclass.Class, command string, rows int, wall time.Duration) float64 {
+	cost := Cost(class, command, rows)
+	if wall > 0 && wall.Seconds() < cost {
+		return wall.Seconds()
+	}
+	return cost
+}
+
 // waitingCommand reports a command whose wall time is mostly waiting: it is
 // charged a fixed cost, and its wall time says nothing about how busy the
 // device is (protect mode's latency signal leaves it out).
@@ -120,7 +149,7 @@ func waitingCommand(command string) bool {
 // buckets hold the same share of a minute's budget and refill at theirs.
 // A command takes one command token when it starts and is charged its cost
 // and rows when it ends — those two may go into debt, and nothing scheduled
-// starts until the debt is repaid.
+// but the CPU sample starts until the debt is repaid.
 type Buckets struct {
 	class  devclass.Class
 	budget devclass.Budget
@@ -193,11 +222,13 @@ func (b *Buckets) Wait(p Priority, now time.Time) time.Duration {
 	if b.cmds < need {
 		wait = (need - b.cmds) / b.cmdRate()
 	}
-	if b.cost < 0 {
-		wait = max(wait, -b.cost/b.costRate())
-	}
-	if b.rows < 0 {
-		wait = max(wait, -b.rows/b.rowRate())
+	if p.waitsOutDebt() {
+		if b.cost < 0 {
+			wait = max(wait, -b.cost/b.costRate())
+		}
+		if b.rows < 0 {
+			wait = max(wait, -b.rows/b.rowRate())
+		}
 	}
 	d := secondsCeil(wait)
 	if p.scheduled() && b.paceUntil.After(now) {
@@ -222,12 +253,14 @@ func (b *Buckets) Start(now time.Time) {
 }
 
 // Done charges a command that ran from start to end with rows reply
-// sentences, and sets C1's pacing.
+// sentences — its modelled cost, at most its wall time (charge) — and sets
+// C1's pacing.
 func (b *Buckets) Done(command string, rows int, start, end time.Time) {
 	b.refill(end)
-	b.cost -= Cost(b.class, command, rows)
+	wall := end.Sub(start)
+	b.cost -= charge(b.class, command, rows, wall)
 	b.rows -= float64(rows)
-	if wall := end.Sub(start); b.class == devclass.C1 && wall > pacingThreshold {
+	if b.class == devclass.C1 && wall > pacingThreshold {
 		if until := end.Add(pacingFactor * wall); until.After(b.paceUntil) {
 			b.paceUntil = until
 		}

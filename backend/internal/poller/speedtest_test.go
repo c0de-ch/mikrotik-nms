@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/mikrotik-nms/backend/internal/database/queries"
+	"github.com/mikrotik-nms/backend/internal/devclass"
+	"github.com/mikrotik-nms/backend/internal/devsched"
 	"github.com/mikrotik-nms/backend/internal/edgeproto"
 	"github.com/mikrotik-nms/backend/internal/routeros"
 	"github.com/mikrotik-nms/backend/internal/routeros/routerostest"
@@ -373,5 +375,171 @@ func TestStoredLoginDialEndClosesTheSession(t *testing.T) {
 	}
 	if got := fake.Commands(); len(got) != 1 {
 		t.Fatalf("commands = %q, want the one before the end", got)
+	}
+}
+
+// schedClock is the per-device scheduler's clock on a testClock: time moves
+// only when the test moves it.
+type schedClock struct{ k *testClock }
+
+func (c schedClock) Now() time.Time                         { return c.k.now() }
+func (c schedClock) After(d time.Duration) <-chan time.Time { return time.After(d) }
+
+// Two speed tests on one device (two source addresses): the slow lane lets a
+// device run one per 30 minutes, so the second is refused right after the
+// first. It is put off and run once the lane has room — not skipped until
+// the next cycle, where it would be refused the same way and never run
+// (production, 2026-12-02: nine cycles, no sample).
+func TestSpeedTestPutOffByTheSlowLaneRunsLater(t *testing.T) {
+	db := pollerTestDB(t)
+	mustCreateDevice(t, db, &queries.Device{ID: "rtr", Address: "192.0.2.30", Status: "online"})
+	for _, st := range []queries.SpeedTest{
+		{ID: "lan", DeviceID: "rtr", URL: "http://192.0.2.1/x", SrcAddress: "192.0.2.30", Enabled: true},
+		{ID: "guest", DeviceID: "rtr", URL: "http://192.0.2.1/x", SrcAddress: "198.51.100.1", Enabled: true},
+	} {
+		if err := queries.CreateSpeedTest(db, &st); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clock := &testClock{t: at(12, 0, 0)}
+	sched := devsched.New(func(string) devclass.Class { return devclass.C3 }, schedClock{clock})
+	link := &fakeRunner{byCmd: map[string]fakeReply{"/tool/fetch": rep(finishedFetch()...)}}
+	inner := &countedDedicated{link: link}
+	rec := &emitRecorder{}
+	seams := monolithSeams(db, nil, nil, NewCadence(db, nil), clock.now)
+	sp := NewSpeedTestPoller(Seams{Config: seams.Config, Dedicated: sched.Dedicated(inner, devsched.SlowSpeedTest), Sink: rec},
+		time.Hour, clock.now)
+	sp.settle = 0
+	ran := func() []string {
+		var ids []string
+		for _, e := range rec.emits {
+			ids = append(ids, e[0].Subject)
+		}
+		return ids
+	}
+
+	pending := sp.poll(context.Background())
+	if got := ran(); len(got) != 1 {
+		t.Fatalf("first pass ran %v, want one test (the lane's 30 minutes hold the other)", got)
+	}
+	first := ran()[0]
+	if len(pending) != 1 || pending[0].test.ID == first || !pending[0].at.Equal(at(12, 30, 0)) {
+		t.Fatalf("put off = %+v, want the other test at 12:30", pending)
+	}
+	other := pending[0].test.ID
+
+	// Before the lane has room nothing is asked for, and nothing is lost.
+	clock.set(at(12, 29, 0))
+	pending = sp.runDue(context.Background(), pending)
+	if len(pending) != 1 || len(ran()) != 1 || inner.ended != 1 {
+		t.Fatalf("at 12:29: pending %+v, ran %v, sessions %d; want it still waiting", pending, ran(), inner.ended)
+	}
+
+	clock.set(at(12, 30, 0))
+	pending = sp.runDue(context.Background(), pending)
+	if got := ran(); len(pending) != 0 || len(got) != 2 || got[1] != other || inner.ended != 2 {
+		t.Fatalf("at 12:30: pending %+v, ran %v, sessions %d; want %s run", pending, got, inner.ended, other)
+	}
+	run := rec.emits[1][0].Body.(edgeproto.SpeedTestRun)
+	if run.Mbps == nil || run.Error != "" || !rec.emits[1][0].ObservedAt.Equal(at(12, 30, 0).UTC()) {
+		t.Fatalf("the put-off run = %+v at %v, want a measurement at 12:30", run, rec.emits[1][0].ObservedAt)
+	}
+}
+
+// A test put off and then deleted, disabled or its device paused is not run
+// when its time comes; one whose device is protected by then is not either.
+func TestPutOffSpeedTestIsAskedForAsItIsThen(t *testing.T) {
+	db := pollerTestDB(t)
+	mustCreateDevice(t, db, &queries.Device{ID: "rtr", Address: "192.0.2.30", Status: "online"})
+	gone := queries.SpeedTest{ID: "gone", DeviceID: "rtr", URL: "http://192.0.2.1/x", Enabled: true}
+	kept := queries.SpeedTest{ID: "kept", DeviceID: "rtr", URL: "http://192.0.2.1/x", Enabled: true}
+	for _, st := range []*queries.SpeedTest{&gone, &kept} {
+		if err := queries.CreateSpeedTest(db, st); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clock := &testClock{t: at(12, 0, 0)}
+	link := &fakeRunner{byCmd: map[string]fakeReply{"/tool/fetch": rep(finishedFetch()...)}}
+	inner := &countedDedicated{link: link}
+	rec := &emitRecorder{}
+	seams := monolithSeams(db, nil, nil, NewCadence(db, nil), clock.now)
+	sp := NewSpeedTestPoller(Seams{Config: seams.Config, Dedicated: inner, Sink: rec}, time.Hour, clock.now)
+	sp.settle = 0
+	specs, err := seams.Config.SpeedTests()
+	if err != nil || len(specs) != 2 {
+		t.Fatalf("SpeedTests = %+v, %v", specs, err)
+	}
+	pending := []putOff{{test: specs[0], at: at(12, 0, 0)}, {test: specs[1], at: at(12, 0, 0)}}
+	if err := queries.DeleteSpeedTest(db, "gone"); err != nil {
+		t.Fatal(err)
+	}
+	pending = sp.runDue(context.Background(), pending)
+	if len(pending) != 0 || len(rec.emits) != 1 || rec.emits[0][0].Subject != "kept" {
+		t.Fatalf("pending %+v, emits %+v; want only the test that still exists run", pending, rec.emits)
+	}
+
+	// One due and one not: the one that is not keeps waiting.
+	pending = sp.runDue(context.Background(), []putOff{{test: specs[1], at: at(12, 45, 0)}, {test: specs[1], at: at(12, 0, 0)}})
+	if len(pending) != 1 || !pending[0].at.Equal(at(12, 45, 0)) || len(rec.emits) != 2 {
+		t.Fatalf("pending %+v after %d runs; want the 12:45 one still waiting and the due one run", pending, len(rec.emits))
+	}
+	rec.emits = rec.emits[:1]
+
+	// Paused by the time it is due: skipped, as a cycle skips it.
+	if err := queries.PauseDevicePolling(db, "rtr", at(13, 0, 0)); err != nil {
+		t.Fatal(err)
+	}
+	pending = sp.runDue(context.Background(), []putOff{{test: specs[1], at: at(12, 0, 0)}})
+	if len(pending) != 0 || len(rec.emits) != 1 {
+		t.Fatalf("paused device: pending %+v, %d runs; want it skipped", pending, len(rec.emits))
+	}
+}
+
+// The slow lane's refusals: a busy lane puts the test off for what the lane
+// says (never less than the floor), protect mode does not.
+func TestSpeedTestRefusals(t *testing.T) {
+	online := edgeproto.DeviceSpec{ID: "d1", Name: "d1", Online: true, Status: "online"}
+	test := edgeproto.SpeedTestSpec{ID: "st", DeviceID: "d1", URL: "http://192.0.2.1/x"}
+	for name, c := range map[string]struct {
+		err  error
+		want time.Duration
+	}{
+		"spacing":   {&devsched.BusyError{DeviceID: "d1", RetryAfter: 29 * time.Minute}, 29 * time.Minute},
+		"in flight": {&devsched.BusyError{DeviceID: "d1", RetryAfter: 0}, speedTestRetryFloor},
+		"protected": {&devsched.ProtectedError{DeviceID: "d1", Level: devclass.ProtectShed}, 0},
+	} {
+		rec := &emitRecorder{}
+		sp := NewSpeedTestPoller(Seams{Config: fixedDevices{online}, Dedicated: laneRefuses{c.err}, Sink: rec}, time.Hour, nil)
+		if got := sp.safeRunTest(context.Background(), test); got != c.want || len(rec.emits) != 0 {
+			t.Errorf("%s: put off for %v with %d runs reported, want %v and none", name, got, len(rec.emits), c.want)
+		}
+	}
+}
+
+// laneRefuses opens no session: the slow lane said no.
+type laneRefuses struct{ err error }
+
+func (d laneRefuses) Dedicated(context.Context, string, time.Duration) (routeros.Runner, func(), error) {
+	return nil, nil, d.err
+}
+
+// fixedDevices is a ConfigSource that lists the given devices and nothing
+// else.
+type fixedDevices []edgeproto.DeviceSpec
+
+func (f fixedDevices) Devices() ([]edgeproto.DeviceSpec, error)       { return f, nil }
+func (f fixedDevices) Setting(string) string                          { return "" }
+func (f fixedDevices) LookupSetting(string) (string, bool)            { return "", false }
+func (f fixedDevices) SpeedTests() ([]edgeproto.SpeedTestSpec, error) { return nil, nil }
+func (f fixedDevices) Probes() ([]edgeproto.ProbeSpec, error)         { return nil, nil }
+
+// The loop wakes for the put-off test that may be asked again first.
+func TestEarliestPutOff(t *testing.T) {
+	if _, ok := earliestPutOff(nil); ok {
+		t.Fatal("nothing put off, yet a time to wake at")
+	}
+	pending := []putOff{{at: at(12, 30, 0)}, {at: at(12, 10, 0)}, {at: at(12, 20, 0)}}
+	if got, ok := earliestPutOff(pending); !ok || !got.Equal(at(12, 10, 0)) {
+		t.Fatalf("earliest = %v, %v; want 12:10", got, ok)
 	}
 }

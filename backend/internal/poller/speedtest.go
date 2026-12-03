@@ -2,6 +2,7 @@ package poller
 
 import (
 	"context"
+	"errors"
 	"log"
 	"strconv"
 	"strings"
@@ -38,13 +39,29 @@ const speedTestFetchTimeout = 120 * time.Second
 // skew each other's results, and each uses a one-shot dedicated session: a
 // download can take 60-120s, and on the pooled session every other poller's
 // command would wait behind it, past its own deadline.
+//
+// A test the per-device scheduler's slow lane has no room for yet — a device
+// runs one speed test per 30 minutes, so the second test of a device (another
+// source address) is always refused right after the first — is put off, not
+// skipped: the loop runs it when the lane says it may be asked again, between
+// the cycles. Skipped until the next cycle it would be refused there the same
+// way, and never run.
 type SpeedTestPoller struct {
 	config    edgeproto.ConfigSource
 	dedicated routeros.DedicatedExec
 	sink      edgeproto.Sink
 	interval  time.Duration
 	now       func() time.Time
+	// settle is the pause between two tests of a pass.
+	settle time.Duration
 }
+
+// speedTestSettle lets the line settle between two tests.
+const speedTestSettle = 2 * time.Second
+
+// speedTestRetryFloor is the least a put-off test waits before it is asked
+// for again, whatever the slow lane said.
+const speedTestRetryFloor = 5 * time.Second
 
 // NewSpeedTestPoller builds the loop on s; Run starts it. interval is the
 // cycle period while speedtest_interval is unset, now the loop's clock (nil:
@@ -53,7 +70,8 @@ func NewSpeedTestPoller(s Seams, interval time.Duration, now func() time.Time) *
 	if now == nil {
 		now = time.Now
 	}
-	return &SpeedTestPoller{config: s.Config, dedicated: s.Dedicated, sink: s.Sink, interval: interval, now: now}
+	return &SpeedTestPoller{config: s.Config, dedicated: s.Dedicated, sink: s.Sink, interval: interval, now: now,
+		settle: speedTestSettle}
 }
 
 // currentInterval reads the runtime-tunable speedtest_interval (seconds),
@@ -75,44 +93,135 @@ func (sp *SpeedTestPoller) Run(ctx context.Context) {
 		return
 	case <-time.After(speedTestStartupDelay):
 	}
-	sp.safePoll(ctx)
-
 	for {
-		timer := time.NewTimer(sp.currentInterval())
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
-			sp.safePoll(ctx)
+		pending := sp.safePoll(ctx)
+		// Until the next cycle: the tests the slow lane put off, each when it
+		// may be asked again.
+		cycle := time.NewTimer(sp.currentInterval())
+		for waiting := true; waiting; {
+			var retry *time.Timer
+			var due <-chan time.Time
+			if at, ok := earliestPutOff(pending); ok {
+				retry = time.NewTimer(max(at.Sub(sp.now()), 0))
+				due = retry.C
+			}
+			select {
+			case <-ctx.Done():
+				cycle.Stop()
+				if retry != nil {
+					retry.Stop()
+				}
+				return
+			case <-cycle.C:
+				waiting = false
+			case <-due:
+				pending = sp.safeRunDue(ctx, pending)
+			}
+			if retry != nil {
+				retry.Stop()
+			}
+		}
+		for _, p := range pending {
+			// The cycle that begins now asks for it again.
+			log.Printf("speedtest: %s not run in this cycle: the device had no room for it before the next", p.test.ID)
 		}
 	}
 }
 
-func (sp *SpeedTestPoller) safePoll(ctx context.Context) {
+// putOff is a test the slow lane had no room for yet, and when it may be
+// asked again.
+type putOff struct {
+	test edgeproto.SpeedTestSpec
+	at   time.Time
+}
+
+// earliestPutOff is when the first of pending may be asked again.
+func earliestPutOff(pending []putOff) (at time.Time, ok bool) {
+	for _, p := range pending {
+		if !ok || p.at.Before(at) {
+			at, ok = p.at, true
+		}
+	}
+	return at, ok
+}
+
+func (sp *SpeedTestPoller) safePoll(ctx context.Context) (pending []putOff) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("speedtest: panic: %v", r)
 		}
 	}()
-	sp.poll(ctx)
+	return sp.poll(ctx)
 }
 
-func (sp *SpeedTestPoller) poll(ctx context.Context) {
+// safeRunDue is runDue with a panic guard: a panic drops what was pending
+// (the next cycle asks for every test again).
+func (sp *SpeedTestPoller) safeRunDue(ctx context.Context, pending []putOff) (still []putOff) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("speedtest: panic: %v", r)
+			still = nil
+		}
+	}()
+	return sp.runDue(ctx, pending)
+}
+
+// poll runs every configured test once, one after the other, and returns the
+// ones the slow lane put off.
+func (sp *SpeedTestPoller) poll(ctx context.Context) (pending []putOff) {
 	tests, err := sp.config.SpeedTests()
 	if err != nil {
 		log.Printf("speedtest: list tests: %v", err)
-		return
+		return nil
 	}
 	if len(tests) == 0 {
-		return // nothing configured — keep the idle cycle free of any device traffic
+		return nil // nothing configured — keep the idle cycle free of any device traffic
 	}
+	return sp.runTests(ctx, tests)
+}
 
+// runDue runs the tests of pending that may be asked again by now and
+// returns the ones still waiting — those not yet due, and those put off
+// again. A test deleted or disabled since is dropped.
+func (sp *SpeedTestPoller) runDue(ctx context.Context, pending []putOff) (still []putOff) {
+	now := sp.now()
+	var due []edgeproto.SpeedTestSpec
+	for _, p := range pending {
+		if p.at.After(now) {
+			still = append(still, p)
+		} else {
+			due = append(due, p.test)
+		}
+	}
+	if len(due) == 0 {
+		return still
+	}
+	tests, err := sp.config.SpeedTests()
+	if err != nil {
+		log.Printf("speedtest: list tests: %v", err)
+		return still // the next cycle asks for them again
+	}
+	current := make(map[string]edgeproto.SpeedTestSpec, len(tests))
+	for _, test := range tests {
+		current[test.ID] = test
+	}
+	var run []edgeproto.SpeedTestSpec
+	for _, test := range due {
+		if cur, ok := current[test.ID]; ok {
+			run = append(run, cur) // as it is configured now
+		}
+	}
+	return append(still, sp.runTests(ctx, run)...)
+}
+
+// runTests runs tests one after the other and returns the ones the slow lane
+// put off, with when each may be asked again.
+func (sp *SpeedTestPoller) runTests(ctx context.Context, tests []edgeproto.SpeedTestSpec) (pending []putOff) {
 	ran := 0
 	for _, test := range tests {
 		select {
 		case <-ctx.Done():
-			return
+			return pending
 		default:
 		}
 		// A scheduled download from a paused device is skipped without a
@@ -127,11 +236,14 @@ func (sp *SpeedTestPoller) poll(ctx context.Context) {
 			continue
 		}
 		if ran > 0 {
-			time.Sleep(2 * time.Second) // let the line settle between tests
+			time.Sleep(sp.settle) // let the line settle between tests
 		}
-		sp.safeRunTest(ctx, test)
+		if later := sp.safeRunTest(ctx, test); later > 0 {
+			pending = append(pending, putOff{test: test, at: sp.now().Add(later)})
+		}
 		ran++
 	}
+	return pending
 }
 
 // device is deviceID as Config describes it now; nil when there is no such
@@ -152,16 +264,18 @@ func (sp *SpeedTestPoller) device(deviceID string) (*edgeproto.DeviceSpec, error
 // safeRunTest runs one test with a panic guard so a single bad test can't
 // abort the rest of the cycle, and reports what came of it. The shared run
 // guard keeps a scheduled run from overlapping an API run-now download for
-// the same test.
-func (sp *SpeedTestPoller) safeRunTest(ctx context.Context, test edgeproto.SpeedTestSpec) {
+// the same test. later > 0: the slow lane had no room for the test yet, and
+// says when it may be asked again.
+func (sp *SpeedTestPoller) safeRunTest(ctx context.Context, test edgeproto.SpeedTestSpec) (later time.Duration) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("speedtest: panic running test %s: %v", test.ID, r)
+			later = 0
 		}
 	}()
 	if !TryBeginRun("speedtest:" + test.ID) {
 		log.Printf("speedtest: %s already running, skipping this cycle", test.ID)
-		return
+		return 0
 	}
 	defer EndRun("speedtest:" + test.ID)
 
@@ -170,14 +284,21 @@ func (sp *SpeedTestPoller) safeRunTest(ctx context.Context, test edgeproto.Speed
 	if err != nil {
 		// Nothing is known of the device, so there is nothing to report.
 		log.Printf("speedtest: list devices for test %s: %v", test.ID, err)
-		return
+		return 0
 	}
 	run, refused := measureSpeed(ctx, sp.dedicated, test, dev)
 	if refused != nil {
-		// The slow lane said no (its limits, protect mode): no download was
-		// tried, so there is no sample — the next cycle asks again.
+		// The slow lane said no: no download was tried, so there is no
+		// sample. Its limits free up — the test is put off until then;
+		// protect mode says nothing of when — the next cycle asks again.
+		var busy *devsched.BusyError
+		if errors.As(refused, &busy) {
+			later = max(busy.RetryAfter, speedTestRetryFloor)
+			log.Printf("speedtest: %s put off for %s: %v", test.ID, later.Round(time.Second), refused)
+			return later
+		}
 		log.Printf("speedtest: %s not run: %v", test.ID, refused)
-		return
+		return 0
 	}
 	// What was measured is stored even while the loop is stopping.
 	if err := sp.sink.Emit(context.WithoutCancel(ctx), nil, edgeproto.Observation{
@@ -185,6 +306,7 @@ func (sp *SpeedTestPoller) safeRunTest(ctx context.Context, test edgeproto.Speed
 	}); err != nil {
 		log.Printf("speedtest: store sample for test %s: %v", test.ID, err)
 	}
+	return 0
 }
 
 // measureSpeed runs test once, on a session of its own to dev, and says what

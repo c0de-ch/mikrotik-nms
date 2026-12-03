@@ -432,3 +432,208 @@ func TestBudgetFollowsTheClass(t *testing.T) {
 		t.Fatalf("after the change to C1: %+v", snap)
 	}
 }
+
+// ---- what production showed (the first day with the scheduler on) ---------
+
+// planned is one scheduled read of a device's plan as production sends it:
+// when its loop sends it (since the start), what comes back and how long the
+// device takes to answer.
+type planned struct {
+	at      time.Duration
+	prio    Priority
+	command string
+	rows    int
+	wall    time.Duration
+}
+
+// replayPlan sends reads through class's buckets one at a time, as the worker
+// does, and returns the longest each priority waited for the budget.
+func replayPlan(class devclass.Class, reads []planned) map[Priority]time.Duration {
+	sorted := append([]planned(nil), reads...)
+	for i := 1; i < len(sorted); i++ { // by time, then priority
+		for j := i; j > 0 && (sorted[j].at < sorted[j-1].at || (sorted[j].at == sorted[j-1].at && sorted[j].prio < sorted[j-1].prio)); j-- {
+			sorted[j], sorted[j-1] = sorted[j-1], sorted[j]
+		}
+	}
+	b := NewBuckets(class, t0)
+	free := t0
+	longest := map[Priority]time.Duration{}
+	for _, r := range sorted {
+		sent := t0.Add(r.at)
+		start := sent
+		if free.After(start) {
+			start = free
+		}
+		start = start.Add(b.Wait(r.prio, start))
+		b.Start(start)
+		end := start.Add(r.wall)
+		b.Done(r.command, r.rows, start, end)
+		free = end
+		if w := start.Sub(sent); w > longest[r.prio] {
+			longest[r.prio] = w
+		}
+	}
+	return longest
+}
+
+// every repeats a read from first on, each period, for an hour.
+func every(first, period time.Duration, r planned) []planned {
+	var out []planned
+	for at := first; at < time.Hour; at += period {
+		r.at = at
+		out = append(out, r)
+	}
+	return out
+}
+
+// A C1 core switch with the tables production has (2026-12-03, switch001: a
+// 73-row counter print in 0.38 s, a 402-row bridge host table in 0.43 s, a
+// five-minute group of bridge, neighbor and ethernet reads of some 480 rows
+// in 1.2 s): its big table reads cost the device what they took, not rows ×
+// the counter print's per-row cost, so its CPU sample and counter read are
+// never held for long. Charged by the rows alone the host table put the
+// device 2.7 cost-s into debt — 80 s without any scheduled read, every CPU
+// sample in it dropped, the counter read late and its minute a gap.
+func TestBigTablesDoNotStarveAWeakDevice(t *testing.T) {
+	var plan []planned
+	plan = append(plan, every(5*time.Second, time.Minute,
+		planned{prio: Counters, command: "/interface/print", rows: 73, wall: 380 * time.Millisecond})...)
+	plan = append(plan, every(35*time.Second, time.Minute,
+		planned{prio: Heartbeat, command: "/system/resource/print", rows: 1, wall: 8 * time.Millisecond})...)
+	// The five-minute group: bridge ports, the bridge monitor, neighbors,
+	// routes, the ethernet print.
+	for _, r := range []planned{
+		{prio: L2State, command: "/interface/bridge/port/print", rows: 60, wall: 150 * time.Millisecond},
+		{prio: L2State, command: "/interface/bridge/monitor", rows: 1, wall: 20 * time.Millisecond},
+		{prio: L2State, command: "/ip/neighbor/print", rows: 350, wall: 700 * time.Millisecond},
+		{prio: L2State, command: "/ip/route/print", rows: 1, wall: 10 * time.Millisecond},
+		{prio: Counters, command: "/interface/ethernet/print", rows: 61, wall: 300 * time.Millisecond},
+	} {
+		plan = append(plan, every(100*time.Second, 5*time.Minute, r)...)
+	}
+	plan = append(plan, every(200*time.Second, 15*time.Minute,
+		planned{prio: L2State, command: "/interface/bridge/host/print", rows: 402, wall: 430 * time.Millisecond})...)
+
+	longest := replayPlan(devclass.C1, plan)
+	t.Logf("longest wait for the budget: sample %v, counters %v, state %v", longest[Heartbeat], longest[Counters], longest[L2State])
+	// The sample's turn is dropped as stale 30 s after it was asked for, and a
+	// counter read later than about one interval leaves its minute a gap.
+	if longest[Heartbeat] > 10*time.Second {
+		t.Errorf("the CPU sample waited %v for the budget: it is dropped at %v", longest[Heartbeat], defaultDeadline[Heartbeat])
+	}
+	if longest[Counters] > 15*time.Second {
+		t.Errorf("a counter read waited %v for the budget: its minute would be a gap", longest[Counters])
+	}
+	if longest[L2State] > 30*time.Second {
+		t.Errorf("a state read waited %v for the budget", longest[L2State])
+	}
+}
+
+// A C2 device whose log holds its 1,000 lines (production: three of twelve
+// C2 devices; the print takes a third of a second) is read every two minutes
+// without its samples and counter reads waiting on it.
+func TestAFullLogDoesNotStarveADevice(t *testing.T) {
+	var plan []planned
+	plan = append(plan, every(5*time.Second, 30*time.Second,
+		planned{prio: Counters, command: "/interface/print", rows: 14, wall: 40 * time.Millisecond})...)
+	plan = append(plan, every(20*time.Second, time.Minute,
+		planned{prio: Heartbeat, command: "/system/resource/print", rows: 1, wall: 8 * time.Millisecond})...)
+	plan = append(plan, every(15*time.Second, 2*time.Minute,
+		planned{prio: L2State, command: "/log/print", rows: 1000, wall: 330 * time.Millisecond})...)
+	longest := replayPlan(devclass.C2, plan)
+	t.Logf("longest wait for the budget: sample %v, counters %v, state %v", longest[Heartbeat], longest[Counters], longest[L2State])
+	if longest[Heartbeat] > 5*time.Second || longest[Counters] > 5*time.Second {
+		t.Errorf("after a 1,000-line log print the sample waited %v and the counter read %v", longest[Heartbeat], longest[Counters])
+	}
+}
+
+// A command is charged its modelled cost, but never more than its wall time:
+// it cannot have kept the device's CPU busy for longer than it took. A reply
+// whose wall time is not known (a replay: start = end) is charged the model.
+func TestCostIsNeverMoreThanTheWallTime(t *testing.T) {
+	b := NewBuckets(devclass.C1, t0)
+	end := t0.Add(430 * time.Millisecond)
+	b.Start(t0)
+	b.Done("/interface/bridge/host/print", 402, t0, end) // modelled 3.67 cost-s
+	if got, want := b.Balances(end).CostSec, 1.0-0.43; math.Abs(got-want) > 1e-9 {
+		t.Fatalf("cost balance after a 402-row read of 0.43 s = %.4f, want %.4f (charged its wall time)", got, want)
+	}
+	// A slow answer costs no more than the model says: the wall time only
+	// ever lowers the charge.
+	slow := NewBuckets(devclass.C1, t0)
+	slowEnd := t0.Add(8 * time.Second)
+	slow.Start(t0)
+	slow.Done("/interface/print", 74, t0, slowEnd)
+	if got, want := slow.Balances(slowEnd).CostSec, 1.0-0.716; math.Abs(got-want) > 1e-9 {
+		t.Fatalf("cost balance after an 8 s counter print = %.4f, want %.4f (the model)", got, want)
+	}
+	// The waiting commands keep their fixed cost.
+	ping := NewBuckets(devclass.C1, t0)
+	ping.Start(t0)
+	ping.Done("/ping", 5, t0, t0.Add(time.Second))
+	if got, want := ping.Balances(t0.Add(time.Second)).CostSec, 1.0-0.075; math.Abs(got-want) > 1e-9 {
+		t.Fatalf("cost balance after a ping = %.4f, want %.4f", got, want)
+	}
+}
+
+// The CPU sample is not held for a debt: it is one row, and it is what tells
+// protect mode — and whoever looks at the device — how the device is doing
+// while everything else waits. It still takes a command token and keeps the
+// headroom free.
+func TestTheCPUSampleIsNotHeldForADebt(t *testing.T) {
+	b := NewBuckets(devclass.C1, t0)
+	b.Start(t0)
+	b.Done("/interface/print", 300, t0, t0) // 1.75 cost-s of debt
+	if w := b.Wait(Counters, t0); w < 50*time.Second {
+		t.Fatalf("a counter read with 1.75 cost-s of debt waits %v, want the debt's 52.5 s", w)
+	}
+	if w := b.Wait(Heartbeat, t0); w != 0 {
+		t.Fatalf("the CPU sample with a cost debt waits %v, want none", w)
+	}
+	rows := NewBuckets(devclass.C1, t0)
+	rows.Done("/log/print", 1000, t0, t0)
+	rows.cost = rows.capCost()
+	if w := rows.Wait(Heartbeat, t0); w != 0 {
+		t.Fatalf("the CPU sample with a rows debt waits %v, want none", w)
+	}
+	// The command bucket holds it as any scheduled read.
+	few := NewBuckets(devclass.C1, t0)
+	for i := 0; i < 4; i++ {
+		few.Start(t0)
+	}
+	if w := few.Wait(Heartbeat, t0); w != 4*time.Second {
+		t.Fatalf("the CPU sample with 2 commands left waits %v, want 4s for the headroom", w)
+	}
+}
+
+// With the device in debt its CPU sample still runs, while its counter read
+// waits the debt out.
+func TestWorkerRunsTheSampleThroughADebt(t *testing.T) {
+	clock := &fakeClock{now: t0}
+	s := New(classes(map[string]devclass.Class{"sw": devclass.C1}), clock)
+	run := &recordingRunner{rows: 300} // 1.75 cost-s of debt after the first read
+	ctx := context.Background()
+	if _, err := s.Exec(fixedExec{run: run}, Counters).Device(ctx, "sw").Run("/interface/print"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.Exec(fixedExec{run: run}, Counters).Device(ctx, "sw").Run("/interface/print")
+		done <- err
+	}()
+	eventually(t, "the counter read to wait for the debt", func() bool { snap, _ := s.Snapshot("sw"); return snap.Queued == 1 })
+	sample := &recordingRunner{rows: 1}
+	if err := runWithin(t, s.Exec(fixedExec{run: sample}, Heartbeat).Device(ctx, "sw"), "/system/resource/print"); err != nil {
+		t.Fatalf("the CPU sample of a device in debt: %v, want it read", err)
+	}
+	if got := run.commands(); len(sample.commands()) != 1 || len(got) != 1 {
+		t.Fatalf("sent %v and %v, want the sample while the counter read waits", got, sample.commands())
+	}
+	clock.advance(55 * time.Second) // the debt: 52.5 s, and the sample's own 1.8 s
+	if err := <-done; err != nil {
+		t.Fatalf("the counter read after the debt: %v", err)
+	}
+	if got := run.commands(); len(got) != 2 {
+		t.Fatalf("counter reads sent = %v, want the second once the debt was repaid", got)
+	}
+}
