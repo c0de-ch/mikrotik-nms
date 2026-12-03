@@ -176,6 +176,10 @@ func NewManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cfg *config.Config
 	if cfg.TenureEnforced() {
 		m.useTenure()
 	}
+	// MIKROTIK_NMS_EDGE_OUTBOX: what the loops report is kept for central.
+	if cfg.EdgeOutboxEnabled() {
+		m.useOutbox()
+	}
 	// With MIKROTIK_NMS_DEVSCHED=on every scheduled read goes through the
 	// per-device scheduler, each loop at its priority (seamsAt), within the
 	// budget of the device's class.
@@ -208,7 +212,7 @@ func NewManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cfg *config.Config
 	// The refresh pulls the scheduled client reads forward: with the
 	// scheduler on, at their priority and within the device's budget.
 	m.clients.UseDeviceLink(m.Link(devsched.L2State))
-	m.firmware = NewFirmwareChecker(db, hub).UseIngestV2(cfg != nil && cfg.IngestV2())
+	m.firmware = NewFirmwareChecker(db, hub).UseConfig(cfg)
 	// The port-stats collector's Tier 0 read is the one interface print:
 	// the flow ifIndex sync (here), the port monitor and the uplink pass
 	// (Start, topology) read its snapshot instead of printing again; its
@@ -772,6 +776,31 @@ func (m *Manager) safeCheckFirmware(ctx context.Context) {
 // retentionPass is the central retention job: every
 // MIKROTIK_NMS_RETENTION_INTERVAL on every instance, polling or not. Every
 // cutoff counts back from now, the scheduler's clock.
+// How long the edge's outbox keeps a record: one central has confirmed for
+// outboxAckedKeep — so that a central restored from a backup of the day
+// before can be sent it again —, any record for outboxKeep at most. An
+// outbox nobody takes from must not fill the disk; what it loses is said.
+const (
+	outboxAckedKeep = 48 * time.Hour
+	outboxKeep      = 7 * 24 * time.Hour
+)
+
+// trimOutbox deletes the outbox's records that are past their keep. It runs
+// whatever the flag says: a table left from a time the outbox was on is
+// emptied too.
+func (m *Manager) trimOutbox(now time.Time) {
+	acked, lost, err := queries.TrimOutbox(m.db, now.Add(-outboxAckedKeep), now.Add(-outboxKeep))
+	switch {
+	case err != nil:
+		log.Printf("poller retention: edge outbox: %v", err)
+	case lost > 0:
+		log.Printf("poller retention: edge outbox: dropped %d records central never confirmed in %s (and %d confirmed ones)",
+			lost, outboxKeep, acked)
+	case acked > 0:
+		log.Printf("poller retention: edge outbox: deleted %d confirmed records", acked)
+	}
+}
+
 func (m *Manager) retentionPass(_ context.Context, now time.Time) error {
 	// Read every cycle: the retention_days setting, or the env
 	// variable when one is set.
@@ -784,6 +813,7 @@ func (m *Manager) retentionPass(_ context.Context, now time.Time) error {
 	}
 
 	m.sweepNeighbors(now)
+	m.trimOutbox(now)
 
 	wifiCutoff := now.AddDate(0, 0, -days)
 	if n, err := queries.DeleteOldWifiHistory(m.db, wifiCutoff); err != nil {

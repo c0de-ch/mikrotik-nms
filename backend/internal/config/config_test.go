@@ -485,3 +485,45 @@ func TestIngestSemantics(t *testing.T) {
 		t.Fatal("a zero Config is v2")
 	}
 }
+
+// MIKROTIK_NMS_EDGE_OUTBOX is off unless set to on, needs the edge's name,
+// and a name central could not use is a startup error.
+func TestEdgeOutbox(t *testing.T) {
+	t.Setenv("MIKROTIK_NMS_JWT_SECRET", "test-secret")
+	t.Setenv("MIKROTIK_NMS_POLLERS", "")
+	t.Setenv("MIKROTIK_NMS_EDGE_ID", "k1m")
+	for value, want := range map[string]bool{"": false, "off": false, " On ": true, "on": true} {
+		t.Setenv("MIKROTIK_NMS_EDGE_OUTBOX", value)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("MIKROTIK_NMS_EDGE_OUTBOX=%q: %v", value, err)
+		}
+		if cfg.EdgeOutboxEnabled() != want || cfg.EdgeID != "k1m" {
+			t.Errorf("MIKROTIK_NMS_EDGE_OUTBOX=%q: enabled %v (edge %q), want %v", value, cfg.EdgeOutboxEnabled(), cfg.EdgeID, want)
+		}
+	}
+	t.Setenv("MIKROTIK_NMS_EDGE_OUTBOX", "yes")
+	if _, err := Load(); err == nil {
+		t.Fatal("MIKROTIK_NMS_EDGE_OUTBOX=yes was accepted")
+	}
+
+	// The outbox is somebody's: on without a name does not start.
+	t.Setenv("MIKROTIK_NMS_EDGE_OUTBOX", "on")
+	t.Setenv("MIKROTIK_NMS_EDGE_ID", "")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "MIKROTIK_NMS_EDGE_ID") {
+		t.Fatalf("the outbox on without an edge id: %v, want the missing name said", err)
+	}
+	t.Setenv("MIKROTIK_NMS_EDGE_OUTBOX", "off")
+	for _, bad := range []string{"K1M", "site one", "-k1m", "a/b", strings.Repeat("a", 33)} {
+		t.Setenv("MIKROTIK_NMS_EDGE_ID", bad)
+		if _, err := Load(); err == nil {
+			t.Errorf("MIKROTIK_NMS_EDGE_ID=%q was accepted", bad)
+		}
+	}
+	for _, good := range []string{"k1m", "site-2", "0", strings.Repeat("a", 32)} {
+		t.Setenv("MIKROTIK_NMS_EDGE_ID", good)
+		if _, err := Load(); err != nil {
+			t.Errorf("MIKROTIK_NMS_EDGE_ID=%q: %v", good, err)
+		}
+	}
+}

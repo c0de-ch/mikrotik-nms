@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"time"
 
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/edgeproto"
@@ -20,6 +21,9 @@ type Sink struct {
 	fence *Tenures
 	// sem is how the applied rows are stamped (MIKROTIK_NMS_INGEST_SEMANTICS).
 	sem Semantics
+	// outbox, when set, is the clock the records kept for central are
+	// stamped with (UseOutbox); nil = nothing is kept.
+	outbox func() time.Time
 }
 
 // UseSemantics makes the sink stamp the rows it applies as sem says (V1
@@ -72,7 +76,10 @@ func (s *Sink) Emit(ctx context.Context, tx edgeproto.StateTx, obs ...edgeproto.
 		return nil
 	}
 	if tx != nil {
-		return applyInCallersTx(tx, obs, s.fence, s.sem)
+		if err := applyInCallersTx(tx, obs, s.fence, s.sem); err != nil {
+			return err
+		}
+		return s.keep(tx, obs)
 	}
 	own, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -82,6 +89,9 @@ func (s *Sink) Emit(ctx context.Context, tx edgeproto.StateTx, obs ...edgeproto.
 	defer func() { _ = own.Rollback() }()
 	notices, err := applyAll(own, obs, s.fence, s.sem)
 	if err != nil {
+		return err
+	}
+	if err := s.keep(own, obs); err != nil {
 		return err
 	}
 	if err := own.Commit(); err != nil {

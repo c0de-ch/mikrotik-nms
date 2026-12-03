@@ -37,6 +37,12 @@ const (
 	DevschedOn  = "on"
 )
 
+// Values of MIKROTIK_NMS_EDGE_OUTBOX.
+const (
+	EdgeOutboxOff = "off"
+	EdgeOutboxOn  = "on"
+)
+
 type Config struct {
 	Listen        string
 	DBPath        string
@@ -55,6 +61,17 @@ type Config struct {
 	// (the code default) reads through the pooled sessions as before.
 	// Restart to change.
 	Devsched string
+	// EdgeOutbox is MIKROTIK_NMS_EDGE_OUTBOX: "on" keeps everything this
+	// process's pollers report for central too — each observation, in its
+	// wire form, in the outbox table, written in the transaction that
+	// stores it here (M2: the instance that reads the devices is the edge).
+	// "off" (the code default) keeps nothing. It needs EdgeID. Restart to
+	// change.
+	EdgeOutbox string
+	// EdgeID is MIKROTIK_NMS_EDGE_ID: the name this instance is known to
+	// central by (lower-case letters, digits and hyphens, at most 32).
+	// Required with the outbox on.
+	EdgeID string
 	// Tenure is MIKROTIK_NMS_TENURE: "enforce" writes a device's records only
 	// under its ownership tenure — the pollers list only the devices this
 	// process owns, and ingest quarantines what was read of a device it no
@@ -169,6 +186,8 @@ func Load() (*Config, error) {
 		JWTSecret:             os.Getenv("MIKROTIK_NMS_JWT_SECRET"),
 		Pollers:               strings.ToLower(strings.TrimSpace(envOr("MIKROTIK_NMS_POLLERS", PollersOff))),
 		Devsched:              strings.ToLower(strings.TrimSpace(envOr("MIKROTIK_NMS_DEVSCHED", DevschedOff))),
+		EdgeOutbox:            strings.ToLower(strings.TrimSpace(envOr("MIKROTIK_NMS_EDGE_OUTBOX", EdgeOutboxOff))),
+		EdgeID:                strings.TrimSpace(os.Getenv("MIKROTIK_NMS_EDGE_ID")),
 		Tenure:                strings.ToLower(strings.TrimSpace(envOr("MIKROTIK_NMS_TENURE", TenureOff))),
 		IngestSemantics:       strings.ToLower(strings.TrimSpace(envOr("MIKROTIK_NMS_INGEST_SEMANTICS", IngestV1))),
 		HealthInterval:        envDurationOr("MIKROTIK_NMS_HEALTH_INTERVAL", 30*time.Second),
@@ -219,6 +238,18 @@ func Load() (*Config, error) {
 	case DevschedOff, DevschedOn:
 	default:
 		return nil, fmt.Errorf("MIKROTIK_NMS_DEVSCHED must be %q or %q (got %q)", DevschedOff, DevschedOn, cfg.Devsched)
+	}
+	switch cfg.EdgeOutbox {
+	case EdgeOutboxOff, EdgeOutboxOn:
+	default:
+		return nil, fmt.Errorf("MIKROTIK_NMS_EDGE_OUTBOX must be %q or %q (got %q)", EdgeOutboxOff, EdgeOutboxOn, cfg.EdgeOutbox)
+	}
+	if cfg.EdgeID != "" && !validEdgeID(cfg.EdgeID) {
+		return nil, fmt.Errorf("MIKROTIK_NMS_EDGE_ID must be 1 to 32 lower-case letters, digits or hyphens, "+
+			"beginning with a letter or digit (got %q)", cfg.EdgeID)
+	}
+	if cfg.EdgeOutbox == EdgeOutboxOn && cfg.EdgeID == "" {
+		return nil, fmt.Errorf("MIKROTIK_NMS_EDGE_OUTBOX=on needs MIKROTIK_NMS_EDGE_ID: the name central knows this instance by")
 	}
 	switch cfg.Tenure {
 	case TenureOff, TenureEnforce:
@@ -303,6 +334,26 @@ func (c *Config) TenureEnforced() bool {
 // keeps v1.
 func (c *Config) IngestV2() bool {
 	return c.IngestSemantics == IngestV2
+}
+
+// EdgeOutboxEnabled reports MIKROTIK_NMS_EDGE_OUTBOX=on. A zero Config
+// (tests) keeps no outbox.
+func (c *Config) EdgeOutboxEnabled() bool {
+	return c.EdgeOutbox == EdgeOutboxOn
+}
+
+// validEdgeID reports a name an edge may have: 1 to 32 lower-case letters,
+// digits or hyphens, beginning with a letter or digit.
+func validEdgeID(id string) bool {
+	if id == "" || len(id) > 32 || id[0] == '-' {
+		return false
+	}
+	for _, r := range id {
+		if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 // DevschedEnabled reports MIKROTIK_NMS_DEVSCHED=on.

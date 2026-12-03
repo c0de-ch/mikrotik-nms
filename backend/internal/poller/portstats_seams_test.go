@@ -95,7 +95,7 @@ func (r *LoadRecorder) FlushMinutes(through time.Time, coverage []DeviceMinuteCo
 		return ids, true
 	})
 	if len(rows) > 0 {
-		if err := applyNow(r.db, nil, false, edgeproto.Observation{Kind: edgeproto.KindDeviceMinutesSeen,
+		if err := applyNow(r.db, nil, false, false, edgeproto.Observation{Kind: edgeproto.KindDeviceMinutesSeen,
 			Body: edgeproto.DeviceMinutesSeen{Rows: rows}}); err != nil {
 			log.Printf("poller load: write %d device-minutes: %v", len(rows), err)
 		}

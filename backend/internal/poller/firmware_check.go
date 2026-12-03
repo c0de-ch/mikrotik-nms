@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mikrotik-nms/backend/internal/config"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/firmware"
 	"github.com/mikrotik-nms/backend/internal/rosversion"
@@ -43,6 +44,8 @@ type FirmwareChecker struct {
 	// ingestV2: RecordDevice stamps its rows with the read's time
 	// (MIKROTIK_NMS_INGEST_SEMANTICS=v2), as the info pass's are.
 	ingestV2 bool
+	// outbox: RecordDevice's reads are kept for central (UseConfig).
+	outbox bool
 }
 
 // NewFirmwareChecker reads MikroTik's public feed.
@@ -54,6 +57,16 @@ func NewFirmwareChecker(db *sql.DB, hub *ws.Hub) *FirmwareChecker {
 // (on) or v1, as the loops' sink does. It returns c.
 func (c *FirmwareChecker) UseIngestV2(on bool) *FirmwareChecker {
 	c.ingestV2 = on
+	return c
+}
+
+// UseConfig makes RecordDevice apply its reads as cfg has the loops' sink
+// apply theirs: the ingest semantics, and — with the edge outbox on — kept
+// for central too. A nil cfg changes nothing. It returns c.
+func (c *FirmwareChecker) UseConfig(cfg *config.Config) *FirmwareChecker {
+	if cfg != nil {
+		c.ingestV2, c.outbox = cfg.IngestV2(), cfg.EdgeOutboxEnabled()
+	}
 	return c
 }
 
@@ -196,7 +209,7 @@ func (c *FirmwareChecker) RecordDevice(deviceID string, pkg *routeros.FirmwareIn
 	if !ok {
 		return
 	}
-	if err := applyNow(c.db, c.hub, c.ingestV2, obs); err != nil {
+	if err := applyNow(c.db, c.hub, c.ingestV2, c.outbox, obs); err != nil {
 		log.Printf("firmware: store %s: %v", deviceID, err)
 	}
 }
