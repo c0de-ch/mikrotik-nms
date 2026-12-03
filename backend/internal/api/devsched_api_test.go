@@ -118,6 +118,28 @@ func TestWriteSchedRefusal(t *testing.T) {
 	if got := rec.Header().Get("Retry-After"); got != "3" {
 		t.Errorf("Retry-After for 2.5 s = %q, want 3 (rounded up)", got)
 	}
+	var body struct{ Error string }
+	_ = json.Unmarshal(rec.Body.Bytes(), &body)
+	if !strings.Contains(body.Error, "command budget is used up") {
+		t.Errorf("a refusal for the budget says %q", body.Error)
+	}
+	// A limit of the slow lane is named, with a wait a person can read: not
+	// "the budget", and not "shortly" for half an hour.
+	for _, c := range []struct {
+		after time.Duration
+		want  string
+	}{
+		{29*time.Minute + 18*time.Second, "not started: a speed test ran on this device less than 30 minutes ago — try again in 30 min"},
+		{10 * time.Second, "not started: a speed test ran on this device less than 30 minutes ago — try again in 10 s"},
+		{90 * time.Second, "not started: a speed test ran on this device less than 30 minutes ago — try again in 2 min"},
+	} {
+		rec = httptest.NewRecorder()
+		writeSchedRefusal(rec, &devsched.BusyError{RetryAfter: c.after, Why: "a speed test ran on this device less than 30 minutes ago"})
+		_ = json.Unmarshal(rec.Body.Bytes(), &body)
+		if rec.Code != http.StatusTooManyRequests || body.Error != c.want {
+			t.Errorf("a slow-lane refusal for %v = %d %q, want %q", c.after, rec.Code, body.Error, c.want)
+		}
+	}
 }
 
 // A run-now traceroute or speed test the slow lane refuses is answered 429
