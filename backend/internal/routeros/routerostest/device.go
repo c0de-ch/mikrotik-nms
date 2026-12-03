@@ -492,6 +492,14 @@ func (d *Device) SetTrap(command, message string) {
 	d.traps[command] = message
 }
 
+// ClearTrap takes back a SetTrap: the device answers command as scripted
+// again (SetReply, SetCount).
+func (d *Device) ClearTrap(command string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.traps, command)
+}
+
 // SetFatal makes the device answer command with a !fatal carrying message
 // and close the connection, as RouterOS does when it ends a session.
 func (d *Device) SetFatal(command, message string) {
