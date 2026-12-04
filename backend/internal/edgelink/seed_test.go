@@ -222,6 +222,53 @@ func TestACopyCutOffIsSentAgainFromItsStart(t *testing.T) {
 	}
 }
 
+// Something on the way to central takes no request above a size the edge
+// cannot know. A part refused as too large makes the next try cut the copy
+// into smaller ones, down to a floor.
+func TestACopyIsCutSmallerWhenItsPartsAreRefused(t *testing.T) {
+	l := newSeedLink(t, "k1m")
+	l.reads(down("ether1"))
+	l.up.seedPart = 4 * minSeedPart
+	const limit = minSeedPart + 1000 // what the proxy on the way lets through
+	l.refuse = func(r *http.Request) int {
+		if r.Method == http.MethodPut && r.ContentLength > limit {
+			return http.StatusRequestEntityTooLarge
+		}
+		return 0
+	}
+	var sizes []int
+	for range 2 {
+		if _, err := l.up.Pass(context.Background()); err == nil || !strings.Contains(err.Error(), "too large") {
+			t.Fatalf("a pass whose parts are refused: %v, want it said", err)
+		}
+		sizes = append(sizes, l.up.seedPart)
+	}
+	if !slices.Equal(sizes, []int{2 * minSeedPart, minSeedPart}) {
+		t.Fatalf("part sizes after each refusal = %v, want halved to %d", sizes, minSeedPart)
+	}
+	if _, err := l.up.Pass(context.Background()); err != nil {
+		t.Fatalf("with parts of %d bytes: %v, want the copy sent", l.up.seedPart, err)
+	}
+	l.restartCentral()
+	if n := count(t, l.central, "devices"); n != 1 {
+		t.Errorf("central has %d devices after the copy", n)
+	}
+
+	// At the floor a refusal is central's answer, not a size to halve.
+	m := newSeedLink(t, "k1m")
+	m.reads(down("ether1"))
+	m.up.seedPart = minSeedPart
+	m.refuse = func(r *http.Request) int {
+		if r.Method == http.MethodPut {
+			return http.StatusRequestEntityTooLarge
+		}
+		return 0
+	}
+	if _, err := m.up.Pass(context.Background()); err == nil || m.up.seedPart != minSeedPart || !strings.Contains(err.Error(), "413") {
+		t.Errorf("a refusal at the smallest part: %v, parts of %d; want the 413 said and the size kept", err, m.up.seedPart)
+	}
+}
+
 // The copy holds the device logins and the users' password hashes: it leaves
 // this host only encrypted. And an edge that was given no place to write it
 // sends none.
