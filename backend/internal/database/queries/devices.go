@@ -414,16 +414,19 @@ func UpdateDeviceInfo(db DBTX, id, platform, board, rosVersion, fwVersion, arch 
 }
 
 func DeleteDevice(db *sql.DB, id string) error {
-	return inOwnTx(db, func(tx DBTX) error {
-		res, err := tx.Exec(`DELETE FROM devices WHERE id = ?`, id)
-		if err != nil {
-			return err
-		}
-		n, _ := res.RowsAffected()
-		if n == 0 {
-			return sql.ErrNoRows
-		}
-		// Its tenure goes with it: what is still read of it is fenced.
-		return deleteDeviceTenures(tx, id)
-	})
+	return inOwnTx(db, func(tx DBTX) error { return deleteDevice(tx, id) })
+}
+
+// deleteDevice removes a device within tx; sql.ErrNoRows when there is none.
+func deleteDevice(tx DBTX, id string) error {
+	res, err := tx.Exec(`DELETE FROM devices WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	// Its tenure goes with it: what is still read of it is fenced.
+	return deleteDeviceTenures(tx, id)
 }

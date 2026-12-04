@@ -1,0 +1,108 @@
+{
+  "revision": "s2",
+  "config": {
+    "devices": [
+      {
+        "id": "s6",
+        "address": "s7",
+        "api_port": 9,
+        "use_tls": true,
+        "pin_cert_sha256": "s10",
+        "username": "s11",
+        "secret": "s12",
+        "identity": "s13",
+        "tags": "s14",
+        "notes": "s15",
+        "class_override": "s16",
+        "poll_profile": "s17",
+        "paused_until": "2026-03-04T05:25:07.123456789Z",
+        "created_at": "2026-03-04T05:26:07.123456789Z"
+      },
+      {
+        "id": "s22",
+        "address": "s23",
+        "api_port": 25,
+        "use_tls": true,
+        "pin_cert_sha256": "s26",
+        "username": "s27",
+        "secret": "s28",
+        "identity": "s29",
+        "tags": "s30",
+        "notes": "s31",
+        "class_override": "s32",
+        "poll_profile": "s33",
+        "paused_until": "2026-03-04T05:41:07.123456789Z",
+        "created_at": "2026-03-04T05:42:07.123456789Z"
+      }
+    ],
+    "settings": {
+      "s38": "s39"
+    },
+    "ping_targets": [
+      {
+        "id": "s42",
+        "kind": "s43",
+        "address": "s44",
+        "mac_address": "s45",
+        "label": "s46",
+        "device_id": "s47",
+        "enabled": true,
+        "src_address": "s49",
+        "src_interface": "s50",
+        "probe_from": "s51",
+        "created_at": "2026-03-04T05:58:07.123456789Z"
+      },
+      {
+        "id": "s54",
+        "kind": "s55",
+        "address": "s56",
+        "mac_address": "s57",
+        "label": "s58",
+        "device_id": "s59",
+        "enabled": true,
+        "src_address": "s61",
+        "src_interface": "s62",
+        "probe_from": "s63",
+        "created_at": "2026-03-04T06:10:07.123456789Z"
+      }
+    ],
+    "speed_tests": [
+      {
+        "id": "s67",
+        "device_id": "s68",
+        "url": "s69",
+        "label": "s70",
+        "enabled": true,
+        "src_address": "s72",
+        "created_at": "2026-03-04T06:19:07.123456789Z"
+      },
+      {
+        "id": "s75",
+        "device_id": "s76",
+        "url": "s77",
+        "label": "s78",
+        "enabled": true,
+        "src_address": "s80",
+        "created_at": "2026-03-04T06:27:07.123456789Z"
+      }
+    ],
+    "dns_servers": [
+      {
+        "id": "s84",
+        "name": "s85",
+        "address": "s86",
+        "port": 88,
+        "enabled": true,
+        "created_at": "2026-03-04T06:35:07.123456789Z"
+      },
+      {
+        "id": "s91",
+        "name": "s92",
+        "address": "s93",
+        "port": 95,
+        "enabled": true,
+        "created_at": "2026-03-04T06:42:07.123456789Z"
+      }
+    ]
+  }
+}

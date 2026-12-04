@@ -299,6 +299,7 @@ var dbEmptyTables = map[string]string{
 	"edge_outbox":              "the edge outbox is off in this hour (MIKROTIK_NMS_EDGE_OUTBOX=off): nothing is kept for central — the v2 hour keeps one (testdata/dbstate-v2/edge_outbox.golden)",
 	"edge_outbox_meta":         "the edge outbox is off in this hour: no outbox, so no epoch",
 	"edge_streams":             "central's side of the edge link: no edge sends this instance anything",
+	"edge_config_state":        "which of central's configurations an edge has: this instance decides its own (MIKROTIK_NMS_EDGE_CONFIG=local)",
 	"dns_servers":              "written only by the API (settings)",
 	"map_positions":            "written only by the API (an admin's saved map layout)",
 	"firmware_releases":        "the release feed (FirmwareChecker.fetch) is not part of the hour: it reads the internet, not a device",

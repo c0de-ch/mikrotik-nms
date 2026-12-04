@@ -14,6 +14,7 @@ import (
 	"github.com/mikrotik-nms/backend/internal/auth"
 	"github.com/mikrotik-nms/backend/internal/config"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
+	"github.com/mikrotik-nms/backend/internal/edgehub"
 	"github.com/mikrotik-nms/backend/internal/flow"
 	"github.com/mikrotik-nms/backend/internal/mailer"
 	"github.com/mikrotik-nms/backend/internal/poller"
@@ -85,6 +86,10 @@ type Server struct {
 	// from the database and config per request (tests substitute a fake).
 	alertNotifier alertTester
 
+	// edgeConfigAsked says what each edge that takes its configuration from
+	// this instance last had (central only; nil = not wired).
+	edgeConfigAsked func() []edgehub.ConfigAsked
+
 	// flowCache holds aggregated flow rows of recent /flows/* queries;
 	// cleared by every flow admin write (see flowChanged).
 	flowCache flowAggCache
@@ -110,11 +115,25 @@ type flowSource interface {
 	Reload()
 }
 
+// Option adjusts the server NewRouter builds.
+type Option func(*Server)
+
+// WithEdgeConfigStatus tells the API what each edge that takes its
+// configuration from this instance last had (edgehub.Handler.ConfigAsked):
+// GET /system shows it.
+func WithEdgeConfigStatus(asked func() []edgehub.ConfigAsked) Option {
+	return func(s *Server) { s.edgeConfigAsked = asked }
+}
+
 func NewRouter(db *sql.DB, hub *ws.Hub, cfg *config.Config, pool *routeros.Pool, m mailer.Sender,
 	portStats poller.PortSource, flows *flow.Collector, cadence poller.CadenceSource,
-	clients *poller.ClientRefresher, auditor *poller.Auditor, probes poller.HostProber, sched poller.Scheduling) http.Handler {
+	clients *poller.ClientRefresher, auditor *poller.Auditor, probes poller.HostProber, sched poller.Scheduling,
+	opts ...Option) http.Handler {
 	s := &Server{db: db, hub: hub, cfg: cfg, pool: pool, mailer: m, resolver: resolver.New(db), cadence: cadence,
 		link: sched.Link, slow: sched.Slow, turn: sched.Turn}
+	for _, opt := range opts {
+		opt(s)
+	}
 	if portStats != nil {
 		s.portStats = portStats
 	}
@@ -236,13 +255,16 @@ func NewRouter(db *sql.DB, hub *ws.Hub, cfg *config.Config, pool *routeros.Pool,
 			// Device write operations + deep discovery (admin only)
 			r.Group(func(r chi.Router) {
 				r.Use(auth.RequireRole("admin"))
-				r.Post("/devices", s.handleCreateDevice)
-				r.Put("/devices/{id}", s.handleUpdateDevice)
-				r.Delete("/devices/{id}", s.handleDeleteDevice)
+				// The device list and how each device is polled are
+				// configuration: central's on an instance that takes its
+				// configuration from it (decidedHere).
+				r.With(s.decidedHere).Post("/devices", s.handleCreateDevice)
+				r.With(s.decidedHere).Put("/devices/{id}", s.handleUpdateDevice)
+				r.With(s.decidedHere).Delete("/devices/{id}", s.handleDeleteDevice)
 				// Polling controls: pause, profile and class override.
-				r.Post("/devices/{id}/polling/pause", s.handlePausePolling)
-				r.Post("/devices/{id}/polling/resume", s.handleResumePolling)
-				r.Put("/devices/{id}/polling", s.handleUpdatePolling)
+				r.With(s.decidedHere).Post("/devices/{id}/polling/pause", s.handlePausePolling)
+				r.With(s.decidedHere).Post("/devices/{id}/polling/resume", s.handleResumePolling)
+				r.With(s.decidedHere).Put("/devices/{id}/polling", s.handleUpdatePolling)
 				// The plan that moves a device to its own account over
 				// pinned API-SSL: text for the operator, nothing is sent.
 				r.Get("/devices/{id}/hardening", s.handleDeviceHardening)
@@ -295,9 +317,9 @@ func NewRouter(db *sql.DB, hub *ws.Hub, cfg *config.Config, pool *routeros.Pool,
 			r.Post("/dns/resolve", s.handleResolveDNS)
 			r.Group(func(r chi.Router) {
 				r.Use(auth.RequireRole("admin"))
-				r.Post("/dns", s.handleCreateDNSServer)
-				r.Put("/dns/{id}", s.handleUpdateDNSServer)
-				r.Delete("/dns/{id}", s.handleDeleteDNSServer)
+				r.With(s.decidedHere).Post("/dns", s.handleCreateDNSServer)
+				r.With(s.decidedHere).Put("/dns/{id}", s.handleUpdateDNSServer)
+				r.With(s.decidedHere).Delete("/dns/{id}", s.handleDeleteDNSServer)
 			})
 
 			// Network health (bridge / STP / loop detection)
@@ -316,14 +338,14 @@ func NewRouter(db *sql.DB, hub *ws.Hub, cfg *config.Config, pool *routeros.Pool,
 			r.Get("/connectivity/speedtests/{id}/samples", s.handleGetSpeedSamples)
 			r.Group(func(r chi.Router) {
 				r.Use(auth.RequireRole("admin"))
-				r.Post("/connectivity/targets", s.handleCreatePingTarget)
-				r.Put("/connectivity/targets/{id}", s.handleUpdatePingTarget)
-				r.Delete("/connectivity/targets/{id}", s.handleDeletePingTarget)
+				r.With(s.decidedHere).Post("/connectivity/targets", s.handleCreatePingTarget)
+				r.With(s.decidedHere).Put("/connectivity/targets/{id}", s.handleUpdatePingTarget)
+				r.With(s.decidedHere).Delete("/connectivity/targets/{id}", s.handleDeletePingTarget)
 				r.Post("/connectivity/targets/{id}/run", s.handleRunPingTarget)
 				r.Post("/connectivity/targets/{id}/traceroute", s.handleRunTraceroute)
-				r.Post("/connectivity/speedtests", s.handleCreateSpeedTest)
-				r.Put("/connectivity/speedtests/{id}", s.handleUpdateSpeedTest)
-				r.Delete("/connectivity/speedtests/{id}", s.handleDeleteSpeedTest)
+				r.With(s.decidedHere).Post("/connectivity/speedtests", s.handleCreateSpeedTest)
+				r.With(s.decidedHere).Put("/connectivity/speedtests/{id}", s.handleUpdateSpeedTest)
+				r.With(s.decidedHere).Delete("/connectivity/speedtests/{id}", s.handleDeleteSpeedTest)
 				r.Post("/connectivity/speedtests/{id}/run", s.handleRunSpeedTest)
 			})
 
@@ -339,15 +361,16 @@ func NewRouter(db *sql.DB, hub *ws.Hub, cfg *config.Config, pool *routeros.Pool,
 			r.Get("/settings", s.handleGetSettings)
 			r.Group(func(r chi.Router) {
 				r.Use(auth.RequireRole("admin"))
-				r.Put("/settings", s.handleUpdateSettings)
+				r.With(s.decidedHere).Put("/settings", s.handleUpdateSettings)
 				r.Post("/settings/opnsense/test", s.handleTestOpnsense)
 				r.Post("/settings/otel/test", s.handleTestOTel)
 				r.Post("/settings/mail/test", s.handleTestMail)
 				r.Post("/admin/purge-history", s.handlePurgeHistory)
 				r.Get("/admin/export/{table}", s.handleExportTable)
-				r.Post("/admin/import/{table}", s.handleImportTable)
+				// An import or a restore writes the configuration tables too.
+				r.With(s.decidedHere).Post("/admin/import/{table}", s.handleImportTable)
 				r.Get("/admin/backup", s.handleFullBackup)
-				r.Post("/admin/restore", s.handleFullRestore)
+				r.With(s.decidedHere).Post("/admin/restore", s.handleFullRestore)
 			})
 
 			// WebSocket

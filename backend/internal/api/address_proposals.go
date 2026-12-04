@@ -36,7 +36,9 @@ func (s *Server) mountAddressProposalRoutes(r chi.Router) {
 		r.Post("/devices/address-proposals/{id}/dismiss", s.handleDismissAddressProposal)
 		r.Group(func(r chi.Router) {
 			r.Use(auth.RequireFreshAuth(freshAuthMaxAge))
-			r.Post("/devices/address-proposals/{id}/approve", s.handleApproveAddressProposal)
+			// An approval moves the device to another address: a change
+			// of the device list (decidedHere).
+			r.With(s.decidedHere).Post("/devices/address-proposals/{id}/approve", s.handleApproveAddressProposal)
 		})
 	})
 }

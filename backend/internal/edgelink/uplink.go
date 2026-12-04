@@ -76,6 +76,10 @@ type Uplink struct {
 	now      func() time.Time
 	// live gives the live port snapshot RunLive sends (nil: none is sent).
 	live LiveSource
+	// followConfig has RunConfig take this edge's configuration from central
+	// (config.go); configChanged is told what each snapshot changed.
+	followConfig  bool
+	configChanged func(queries.ConfigChange)
 	// sleep waits d or until ctx is done (false then); a test seam.
 	sleep func(ctx context.Context, d time.Duration) bool
 }
