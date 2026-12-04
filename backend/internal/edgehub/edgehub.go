@@ -88,6 +88,8 @@ type Handler struct {
 	// seed, when set, lets one edge give an empty central its database.
 	seed   *Seed
 	seedMu sync.Mutex
+	// live, when set, takes what the edges send live (live.go).
+	live LiveSink
 }
 
 // New returns the handler over db for the edges in tokens (edge id →
@@ -108,7 +110,7 @@ func NewOn(recv Receiver, tokens map[string]string, now func() time.Time) *Handl
 // see its requests exactly as it would without an edge.
 func (h *Handler) Before(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == RecordsPath || r.URL.Path == SeedPath {
+		if r.URL.Path == RecordsPath || r.URL.Path == SeedPath || r.URL.Path == LivePortsPath {
 			h.ServeHTTP(w, r)
 			return
 		}
@@ -145,6 +147,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.records(w, r)
 	case SeedPath:
 		h.seeding(w, r)
+	case LivePortsPath:
+		h.livePorts(w, r)
 	default:
 		answer(w, http.StatusNotFound, Answer{Error: "no such edge endpoint"})
 	}
@@ -231,25 +235,35 @@ func (h *Handler) records(w http.ResponseWriter, r *http.Request) {
 // readBatch reads the posted batch within the limits; status is the answer's
 // when it fails.
 func readBatch(w http.ResponseWriter, r *http.Request) (batch Batch, status int, err error) {
-	body := io.Reader(http.MaxBytesReader(w, r.Body, int64(bodyLimit)))
-	if strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip") {
-		zr, err := gzip.NewReader(body)
-		if err != nil {
-			return Batch{}, http.StatusBadRequest, errors.New("the body is not gzip")
-		}
-		defer zr.Close()
-		body = zr
-	}
-	raw, err := io.ReadAll(io.LimitReader(body, int64(inflatedLimit)+1))
-	var tooLarge *http.MaxBytesError
-	switch {
-	case errors.As(err, &tooLarge) || len(raw) > inflatedLimit:
-		return Batch{}, http.StatusRequestEntityTooLarge, errors.New("the batch is too large: send fewer records at a time")
-	case err != nil:
-		return Batch{}, http.StatusBadRequest, errors.New("the body could not be read")
+	raw, status, err := readBody(w, r)
+	if err != nil {
+		return Batch{}, status, err
 	}
 	if err := json.Unmarshal(raw, &batch); err != nil {
 		return Batch{}, http.StatusBadRequest, errors.New("the body is not a batch")
 	}
 	return batch, 0, nil
+}
+
+// readBody reads a request's JSON body — gzip when it says so — within the
+// limits: as sent, and inflated. status is the answer's when it fails.
+func readBody(w http.ResponseWriter, r *http.Request) (raw []byte, status int, err error) {
+	body := io.Reader(http.MaxBytesReader(w, r.Body, int64(bodyLimit)))
+	if strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip") {
+		zr, err := gzip.NewReader(body)
+		if err != nil {
+			return nil, http.StatusBadRequest, errors.New("the body is not gzip")
+		}
+		defer zr.Close()
+		body = zr
+	}
+	raw, err = io.ReadAll(io.LimitReader(body, int64(inflatedLimit)+1))
+	var tooLarge *http.MaxBytesError
+	switch {
+	case errors.As(err, &tooLarge) || len(raw) > inflatedLimit:
+		return nil, http.StatusRequestEntityTooLarge, errors.New("the batch is too large: send fewer records at a time")
+	case err != nil:
+		return nil, http.StatusBadRequest, errors.New("the body could not be read")
+	}
+	return raw, 0, nil
 }

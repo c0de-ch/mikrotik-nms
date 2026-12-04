@@ -293,8 +293,10 @@ func BuildLinkTraffic(in LinkTrafficInput) []LinkTraffic {
 	return out
 }
 
-// linkReadings is the part of *PortStatsCollector the map-link feed reads:
-// the snapshot with each device's read time, taken together.
+// linkReadings is the part of a PortSource the map-link feed reads: the
+// snapshot with each device's read time, taken together — the port-stats
+// collector's, or on an instance that reads no devices what its edges sent
+// (RemotePorts).
 type linkReadings interface {
 	SnapshotWithReadTimes() (PortSnapshot, map[string]time.Time)
 }
@@ -323,7 +325,7 @@ type LiveTrafficCollector struct {
 // NewLiveTrafficCollector wires the feed to the port-stats collector whose
 // snapshot it publishes; the fleet-wide schedule judges egress rows until
 // UseCadence.
-func NewLiveTrafficCollector(db *sql.DB, ports *PortStatsCollector, hub *ws.Hub) *LiveTrafficCollector {
+func NewLiveTrafficCollector(db *sql.DB, ports linkReadings, hub *ws.Hub) *LiveTrafficCollector {
 	return &LiveTrafficCollector{
 		db:         db,
 		ports:      ports,

@@ -36,6 +36,9 @@ type Manager struct {
 	// portStats is built in NewManager (not Start) because main reads it via
 	// PortStats() right after launching Start asynchronously.
 	portStats *PortStatsCollector
+	// remotePorts, on an instance that reads no devices, is the live port
+	// rates its edges send (nil on one that reads them itself).
+	remotePorts *RemotePorts
 
 	// flows is the NetFlow/IPFIX/sFlow collector (disabled unless
 	// MIKROTIK_NMS_FLOW_LISTEN is set), built in NewManager for the same
@@ -234,6 +237,11 @@ func NewManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cfg *config.Config
 	m.flowWatch = NewFlowExportWatcher(db, flow.ListenPort(flowCfg.Listen))
 	m.flows.UseAcceptHook(m.flowWatch.NoteExporterAccepted)
 	m.wireCentralJobs()
+	if !cfg.PollersEnabled() {
+		// No collector of its own runs here: the live rates are what an edge
+		// sends, the hourly rollup's watermark this instance's.
+		m.remotePorts = NewRemotePorts(db, hub, m.clock, m.portStats.RolledThrough)
+	}
 	// The CPU samples, built on the seams: they go into the recorder above,
 	// the post-poll one follows the collector's counter reads, and a panic in
 	// a sample closes the device's pooled session.
@@ -287,6 +295,21 @@ func (m *Manager) PortStats() *PortStatsCollector {
 	return m.portStats
 }
 
+// PortSource is what serves this instance's live port rates: its own
+// collector where it reads the devices, else what its edges send.
+func (m *Manager) PortSource() PortSource {
+	if m.remotePorts != nil {
+		return m.remotePorts
+	}
+	return m.portStats
+}
+
+// RemotePorts is where an edge's live port rates are put on an instance
+// that reads no devices; nil on one that reads them itself.
+func (m *Manager) RemotePorts() *RemotePorts {
+	return m.remotePorts
+}
+
 // Flows returns the flow collector (non-nil right after NewManager; disabled
 // when no listen address is configured) for the API's /flows endpoints.
 func (m *Manager) Flows() *flow.Collector {
@@ -329,6 +352,11 @@ func (m *Manager) Start() {
 
 	if !m.cfg.PollersEnabled() {
 		log.Println("poller: device polling is off (MIKROTIK_NMS_POLLERS=off) — only the central jobs run: rollups, retention, the topology pass, the flow points and address plan")
+		// The map's link rates, from what the edges send: no device is
+		// read for them, and nothing is published while nobody watches.
+		liveTraffic := NewLiveTrafficCollector(m.db, m.remotePorts, m.hub)
+		liveTraffic.UseCadence(m.cadence)
+		go liveTraffic.Run(ctx)
 		return
 	}
 

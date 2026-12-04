@@ -50,6 +50,8 @@ type link struct {
 	centralPath string
 	seedFrom    string
 	restarts    chan struct{}
+	// live, when set, is where central puts the live data it is sent.
+	live edgehub.LiveSink
 }
 
 // seed is what both databases hold before any record: the device and the
@@ -93,6 +95,9 @@ func (l *link) serve() {
 // listen (re)starts central's server over l.central.
 func (l *link) listen() {
 	hub := edgehub.New(l.central, nil, map[string]string{"k1m": token})
+	if l.live != nil {
+		hub.UseLive(l.live)
+	}
 	if l.seedFrom != "" {
 		hub.UseSeed(edgehub.Seed{From: l.seedFrom, DBPath: l.centralPath, Restart: func() { l.restarts <- struct{}{} }})
 	}

@@ -18,6 +18,7 @@ import (
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/edgehub"
 	"github.com/mikrotik-nms/backend/internal/edgelink"
+	"github.com/mikrotik-nms/backend/internal/edgeproto"
 	"github.com/mikrotik-nms/backend/internal/flow"
 	"github.com/mikrotik-nms/backend/internal/icmpprobe"
 	"github.com/mikrotik-nms/backend/internal/mailer"
@@ -197,7 +198,7 @@ func main() {
 		return out
 	})
 
-	router := api.NewRouter(db, hub, cfg, pool, nil, pollerMgr.PortStats(), flows, pollerMgr.Cadence(), pollerMgr.ClientRefresh(), pollerMgr.Audit(),
+	router := api.NewRouter(db, hub, cfg, pool, nil, pollerMgr.PortSource(), flows, pollerMgr.Cadence(), pollerMgr.ClientRefresh(), pollerMgr.Audit(),
 		pollerMgr.HostProbe(), pollerMgr.Scheduling())
 
 	// restart is told when the process is to stop and be started again: a
@@ -233,6 +234,10 @@ func main() {
 			}})
 			log.Printf("edge link: while it holds no devices, this instance takes its database from edge %s", cfg.EdgeSeedFrom)
 		}
+		if remote := pollerMgr.RemotePorts(); remote != nil {
+			// An instance that reads no devices is sent the live port rates.
+			link.UseLive(remote)
+		}
 		handler = link.Before(router)
 		edges := make([]string, 0, len(cfg.EdgeTokens))
 		for id := range cfg.EdgeTokens {
@@ -259,7 +264,15 @@ func main() {
 	if cfg.CentralURL != "" {
 		// A central that holds nothing yet and asks for it is sent a copy
 		// of this database (written next to it, removed once sent).
-		go edgelink.New(db, cfg.CentralURL, cfg.EdgeID, cfg.EdgeToken).UseSnapshots(cfg.DBPath + ".seed-out").Run(ctx)
+		uplink := edgelink.New(db, cfg.CentralURL, cfg.EdgeID, cfg.EdgeToken).UseSnapshots(cfg.DBPath + ".seed-out")
+		// And the port rates of the moment, which are never stored: central
+		// keeps the latest for its map, its port grid and its top talkers.
+		uplink.UseLivePorts(func() edgeproto.LivePorts {
+			snap, readAt := pollerMgr.PortStats().SnapshotWithReadTimes()
+			return edgeproto.LivePorts{Snapshot: snap, ReadAt: readAt}
+		})
+		go uplink.Run(ctx)
+		go uplink.RunLive(ctx)
 	}
 
 	go func() {

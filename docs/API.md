@@ -1348,6 +1348,18 @@ and `503` while a complete copy waits for the restart. The copy carries the
 edge's outbox, so after the restart central continues the stream exactly
 where the copy was taken.
 
+**Live data.** The port rates of the moment are never stored; an instance
+that reads the devices serves them from memory. Central is sent the latest:
+
+| Method | Path | Body | Answer |
+|---|---|---|---|
+| PUT | `/api/edge/v1/live/ports` | `{"snapshot": {…as GET /traffic/ports serves it…}, "read_at": {"<device id>": "<time>"}, "sent_at": "<time>"}` (gzip allowed) | `204` — kept in place of what this edge sent before; `404` — this instance takes no live data. |
+
+Nothing is queued or acknowledged: a snapshot that does not arrive is
+replaced by the next. Central moves every time in it onto its own clock
+(`now − sent_at`) and lets go of an edge's rates when nothing has arrived
+for three of its counter intervals.
+
 `GET /system` (any logged-in user) shows where the link stands as
 `edge_link`: on an edge `outbox` — `{edge_id, epoch, acked_seq, last_seq,
 pending, oldest_pending, keeping, central_url}` —, on central `streams` —
