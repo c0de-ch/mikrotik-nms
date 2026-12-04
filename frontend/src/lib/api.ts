@@ -1007,6 +1007,9 @@ export interface HardeningLoginTest {
 // GET /devices/{id}/hygiene
 export interface DeviceHygiene {
   pollers: "local" | "off";
+  // Where a pass asked for here runs: on this instance, on the edge that
+  // reads the devices for it, or nowhere (absent from an older backend).
+  actions?: "here" | "edge" | "none";
   // The kind of pass in progress on the device ("" = none).
   running: "" | HygienePassKind;
   audit: HygienePassState;

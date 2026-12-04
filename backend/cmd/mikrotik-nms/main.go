@@ -253,6 +253,9 @@ func main() {
 		// The edge that takes its configuration from here asks for it: the
 		// API shows whether it has the current one.
 		routerOpts = append(routerOpts, api.WithEdgeConfigStatus(link.ConfigAsked))
+		// And it asks for the device actions it is to run: what a browser
+		// asks here that only the instance that reads the devices can do.
+		routerOpts = append(routerOpts, api.WithEdgeActions(link))
 		if cfg.EdgeSeedFrom != "" {
 			// While this central holds no devices it takes that edge's
 			// database, and starts again onto it.
@@ -278,6 +281,12 @@ func main() {
 
 	// The alerts page says whether the rules are judged on this instance.
 	routerOpts = append(routerOpts, api.WithAlertStatus(pollerMgr.AlertStatus))
+	// On an edge that follows central: how a device action central hands it
+	// is run — through this instance's own API (api.Server.ServeRelayed).
+	var runRelayed func(ctx context.Context, a edgehub.Action) edgehub.ActionResult
+	routerOpts = append(routerOpts, api.WithRelayedEntry(func(run func(context.Context, edgehub.Action) edgehub.ActionResult) {
+		runRelayed = run
+	}))
 	router := api.NewRouter(db, hub, cfg, pool, nil, pollerMgr.PortSource(), flows, pollerMgr.Cadence(), pollerMgr.ClientRefresh(), pollerMgr.Audit(),
 		pollerMgr.HostProbe(), pollerMgr.Scheduling(), routerOpts...)
 	handler := http.Handler(router)
@@ -320,6 +329,13 @@ func main() {
 				}
 			})
 			go uplink.RunConfig(ctx)
+			// Who decides which devices this instance reads may also have
+			// it act on them: the ping, traceroute or speed test a browser
+			// asks central for is run here.
+			uplink.UseActions(func(ctx context.Context, a edgelink.Action) edgelink.ActionResult {
+				return edgelink.ActionResult(runRelayed(ctx, edgehub.Action(a)))
+			})
+			go uplink.RunActions(ctx)
 		}
 		go uplink.Run(ctx)
 		go uplink.RunLive(ctx)

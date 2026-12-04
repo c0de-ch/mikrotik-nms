@@ -32,6 +32,7 @@ import {
 } from "@/lib/api";
 import { isPollingPaused } from "@/lib/device-load";
 import { cn } from "@/lib/utils";
+import { deviceActionsRun } from "@/lib/edge-link";
 
 // "CPU & NMS load": is the NMS why this device is busy? Three things on one
 // time axis — the device's CPU sampled with the NMS keeping quiet, the CPU
@@ -350,7 +351,7 @@ function DeviceSideCauses({ hygiene, now }: { hygiene: DeviceHygiene | null; now
           <p className="text-xs text-muted-foreground">
             {audited
               ? "The hygiene audit has found nothing configured on this device that costs CPU or is unsafe."
-              : hygiene.pollers === "off"
+              : !deviceActionsRun(hygiene)
                 ? "Not audited: polling is off on this instance."
                 : "Not audited yet: the first audit runs once the device is reachable and its CPU is calm."}
           </p>

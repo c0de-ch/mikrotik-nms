@@ -18,12 +18,16 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 	if s.cfg != nil {
 		cidrs, probe = s.cfg.AllowedTargetCIDRStrings(), s.cfg.ProbeCIDRStrings()
 	}
+	where, _, _ := s.deviceActions()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"instance_id":          instanceID,
 		"pollers":              s.pollersMode(),
 		"allowed_target_cidrs": cidrs,
 		"probe_cidrs":          probe,
 		"edge_link":            s.edgeLink(),
+		// Where a device action asked here runs: "here", on the "edge" that
+		// reads the devices for this instance, or "none".
+		"device_actions": where,
 	})
 }
 
@@ -36,7 +40,8 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 // are it has brought (observed_through, behind_seconds: what the alert rules
 // wait for), and what the edge that takes
 // its configuration from it last had (config_given: have, current, in_sync,
-// age_seconds since it asked).
+// age_seconds since it asked), and the edge that runs the device actions
+// asked on central (actions: edge_id, connected).
 // nil for an instance that is neither (or when the tables cannot be read:
 // the page it is on must not fail for it).
 func (s *Server) edgeLink() map[string]any {
@@ -93,6 +98,11 @@ func (s *Server) edgeLink() map[string]any {
 			}
 			out["config_given"] = list
 		}
+	}
+	// On central: the edge that runs the device actions asked here, and
+	// whether it is asking for them now.
+	if where, edge, connected := s.deviceActions(); where == ActionsOnEdge {
+		out["actions"] = map[string]any{"edge_id": edge, "connected": connected}
 	}
 	if len(out) == 0 {
 		return nil
