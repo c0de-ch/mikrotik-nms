@@ -29,6 +29,11 @@ import (
 )
 
 func main() {
+	// The server takes no arguments: anything on the command line is a
+	// command of its own (commands.go), which does its one thing and ends.
+	if len(os.Args) > 1 {
+		os.Exit(runCommand(os.Args[1:], os.Stdout, os.Stderr))
+	}
 	cfg, err := config.Load()
 	if err != nil {
 		log.Fatalf("failed to load config: %v", err)

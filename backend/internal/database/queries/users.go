@@ -124,3 +124,29 @@ func BumpTokenVersion(db *sql.DB, userID string) error {
 	_, err := db.Exec(`UPDATE users SET token_version=token_version+1 WHERE id=?`, userID)
 	return err
 }
+
+// SetLogin gives the account username a new password hash and ends its
+// sessions; an account of that name that does not exist is created under id,
+// as an admin. It reports the account's role and whether it was created. The
+// way back in when nobody can log in (internal/loginreset): an existing
+// account keeps its role.
+func SetLogin(db DBTX, id, username, hash string) (role string, created bool, err error) {
+	err = inOwnTx(db, func(tx DBTX) error {
+		res, err := tx.Exec(`UPDATE users SET password_hash = ?, token_version = token_version + 1 WHERE username = ?`, hash, username)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			if _, err := tx.Exec(`INSERT INTO users (id, username, password_hash, role) VALUES (?, ?, ?, 'admin')`, id, username, hash); err != nil {
+				return err
+			}
+			created = true
+		}
+		return tx.QueryRow(`SELECT role FROM users WHERE username = ?`, username).Scan(&role)
+	})
+	return role, created, err
+}

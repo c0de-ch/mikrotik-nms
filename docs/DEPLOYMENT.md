@@ -315,6 +315,30 @@ When a dial fails the device is retried after 15 s, 30 s, 1 min … up to 10 min
   Devices on the plain API (port 8728, the default) are unaffected. The api-ssl service must have a certificate assigned: without one RouterOS offers only anonymous cipher suites, which the NMS does not speak.
 - **Deploy secrets** (HMAC secret, SSH keys, Proxmox tokens) stay on the agent/runner host and never transit GitHub.
 
+### Locked out: nobody can log in
+
+The setup screen works only while there is no account, and a password reset by mail needs a working mail relay. When neither helps — the password is lost, the only admin's name is not known — the backend's binary resets a login itself, from the host or the pod that holds the database:
+
+```bash
+mikrotik-nms reset-login [-db FILE] USERNAME
+```
+
+It gives the account `USERNAME` a new, **generated** password and ends its sessions; an account of that name that does not exist is created as an **admin**. An existing account keeps its role. The password is printed once, to the terminal the command was run in, and stored only as its hash; the reset is written to the audit log (`login_reset`). `FILE` is the database, by default `$MIKROTIK_NMS_DB_PATH`. It runs beside the running server — no restart — and never creates a database: a mistyped path is an error.
+
+```bash
+# LXC / bare-metal: as the service's user
+sudo -u mikrotik-nms /opt/mikrotik-nms/bin/mikrotik-nms reset-login \
+  -db /var/lib/mikrotik-nms/mikrotik-nms.db admin@example.org
+
+# Docker Compose
+docker compose exec backend mikrotik-nms reset-login admin@example.org
+
+# Kubernetes (the chart's pod; the database path comes from its environment)
+kubectl -n mikrotik-nms exec deploy/mikrotik-nms -c backend -- mikrotik-nms reset-login admin@example.org
+```
+
+Whoever can run it can already write the database file, so it is no new way in. Accounts are each instance's own: a reset on an edge does not change the account on its central, nor the other way round.
+
 ---
 
 ## 9. SQLite backup, restore & migrations
