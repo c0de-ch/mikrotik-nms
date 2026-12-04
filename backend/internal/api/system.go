@@ -31,8 +31,10 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 // edge its outbox — how far central has confirmed it and what still waits —
 // and, where it takes its configuration from central, which revision it has
 // (config: from_central, revision, applied_at); on central the streams it
-// has taken, each with how far it is applied and how long ago it last moved
-// (age_seconds: what the UI's banner goes by), and what the edge that takes
+// has taken, each with how far it is applied, how long ago it last moved
+// (age_seconds: what the UI's banner goes by) and how recent the records
+// are it has brought (observed_through, behind_seconds: what the alert rules
+// wait for), and what the edge that takes
 // its configuration from it last had (config_given: have, current, in_sync,
 // age_seconds since it asked).
 // nil for an instance that is neither (or when the tables cannot be read:
@@ -60,8 +62,15 @@ func (s *Server) edgeLink() map[string]any {
 		list := make([]map[string]any, 0, len(streams))
 		for _, st := range streams {
 			// age_seconds on this instance's clock: a browser's may differ.
-			list = append(list, map[string]any{"edge_id": st.EdgeID, "epoch": st.Epoch, "applied_seq": st.AppliedSeq,
-				"updated_at": st.UpdatedAt, "age_seconds": max(int64(time.Since(st.UpdatedAt).Seconds()), 0)})
+			entry := map[string]any{"edge_id": st.EdgeID, "epoch": st.Epoch, "applied_seq": st.AppliedSeq,
+				"updated_at": st.UpdatedAt, "age_seconds": max(int64(time.Since(st.UpdatedAt).Seconds()), 0)}
+			// How recent the picture is: when the newest record applied
+			// was read on the edge. Absent until a record says.
+			if !st.ObservedThrough.IsZero() {
+				entry["observed_through"] = st.ObservedThrough
+				entry["behind_seconds"] = max(int64(time.Since(st.ObservedThrough).Seconds()), 0)
+			}
+			list = append(list, entry)
 		}
 		out["streams"] = list
 	}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -278,4 +279,95 @@ func TestChannelTest(t *testing.T) {
 	if code, out := call(); code != http.StatusOK || out["ok"] != false || out["message"] != tester.err.Error() {
 		t.Fatalf("failing test = %d %v", code, out)
 	}
+}
+
+// GET /alerts says where the rules are judged: on an instance that polls —
+// all of them, with the notifications; on one that edges feed — those the
+// stream carries, while the edges' records are current, and nothing is sent
+// from there; nowhere on a copy that nothing feeds.
+func TestAlertsSayWhereTheRulesAreJudged(t *testing.T) {
+	type evaluation struct {
+		Mode      string   `json:"mode"`
+		Judging   bool     `json:"judging"`
+		Waiting   string   `json:"waiting"`
+		Notifies  bool     `json:"notifies"`
+		Edges     []string `json:"edges"`
+		NotJudged []string `json:"not_judged"`
+	}
+	type body struct {
+		Evaluating bool       `json:"evaluating"`
+		Evaluation evaluation `json:"evaluation"`
+	}
+	get := func(t *testing.T, cfg *config.Config, opts ...Option) body {
+		t.Helper()
+		db := newTestDB(t)
+		cfg.JWTSecret, cfg.AllowedOrigins = alertsSecret, []string{"http://x"}
+		h := NewRouter(db, nil, cfg, nil, nil, nil, nil, nil, nil, nil, nil, poller.Scheduling{}, opts...)
+		if err := queries.CreateUser(db, &queries.User{ID: "u", Username: "viewer", PasswordHash: "x", Role: "viewer"}); err != nil {
+			t.Fatal(err)
+		}
+		pair, err := auth.GenerateTokenPair(alertsSecret, "u", "viewer", "viewer", 0, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/alerts", nil)
+		req.Header.Set("Authorization", "Bearer "+pair.AccessToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /alerts = %d: %s", rec.Code, rec.Body.String())
+		}
+		var out body
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	fedTokens := map[string]string{"site2": strings.Repeat("a", 32), "k1m": strings.Repeat("b", 32)}
+	status := func(st alerts.Status) Option {
+		return WithAlertStatus(func(time.Time) alerts.Status { return st })
+	}
+
+	t.Run("an instance that polls", func(t *testing.T) {
+		got := get(t, &config.Config{Pollers: config.PollersLocal, AllowedTargetCIDRs: nil},
+			status(alerts.Status{Running: true, Judging: true, Notifies: true, Rules: alerts.RuleNames()}))
+		if !got.Evaluating || got.Evaluation.Mode != "polling" || !got.Evaluation.Judging || !got.Evaluation.Notifies ||
+			got.Evaluation.Edges != nil || got.Evaluation.NotJudged != nil {
+			t.Errorf("got %+v; want every rule judged and notified here", got)
+		}
+	})
+	t.Run("a server nothing was wired into goes by the polling mode", func(t *testing.T) {
+		if got := get(t, &config.Config{Pollers: config.PollersLocal}); !got.Evaluating || got.Evaluation.Mode != "polling" || !got.Evaluation.Notifies {
+			t.Errorf("polling, not wired: %+v", got)
+		}
+		if got := get(t, &config.Config{Pollers: config.PollersOff}); got.Evaluating || got.Evaluation.Mode != "off" || got.Evaluation.Notifies {
+			t.Errorf("polling off, not wired: %+v", got)
+		}
+	})
+	t.Run("a copy that nothing feeds", func(t *testing.T) {
+		got := get(t, &config.Config{Pollers: config.PollersOff}, status(alerts.Status{}))
+		if got.Evaluating || got.Evaluation.Mode != "off" || got.Evaluation.Judging || got.Evaluation.Notifies || got.Evaluation.Edges != nil {
+			t.Errorf("got %+v; want nothing judged", got)
+		}
+	})
+	t.Run("a central its edges feed", func(t *testing.T) {
+		fed := alerts.Status{Running: true, Judging: true}
+		got := get(t, &config.Config{Pollers: config.PollersOff, EdgeTokens: fedTokens}, status(fed))
+		if !got.Evaluating || got.Evaluation.Mode != "fed" || !got.Evaluation.Judging || got.Evaluation.Notifies || got.Evaluation.Waiting != "" {
+			t.Errorf("got %+v; want the rules judged here and nothing sent", got)
+		}
+		if !slices.Equal(got.Evaluation.Edges, []string{"k1m", "site2"}) {
+			t.Errorf("edges = %q, want both, sorted", got.Evaluation.Edges)
+		}
+		if !slices.Equal(got.Evaluation.NotJudged, alerts.EdgeOnlyRules()) || len(got.Evaluation.NotJudged) == 0 {
+			t.Errorf("not_judged = %q, want the edge-only rules %q", got.Evaluation.NotJudged, alerts.EdgeOnlyRules())
+		}
+	})
+	t.Run("a central whose edge fell behind", func(t *testing.T) {
+		waiting := alerts.Status{Running: true, Waiting: "the records of edge k1m end 14 min ago"}
+		got := get(t, &config.Config{Pollers: config.PollersOff, EdgeTokens: fedTokens}, status(waiting))
+		if got.Evaluating || got.Evaluation.Mode != "fed" || got.Evaluation.Judging || got.Evaluation.Waiting != waiting.Waiting {
+			t.Errorf("got %+v; want fed, not judging, and why", got)
+		}
+	})
 }

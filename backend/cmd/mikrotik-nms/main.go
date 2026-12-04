@@ -271,6 +271,8 @@ func main() {
 		log.Printf("edge link: taking records from %s", strings.Join(edges, ", "))
 	}
 
+	// The alerts page says whether the rules are judged on this instance.
+	routerOpts = append(routerOpts, api.WithAlertStatus(pollerMgr.AlertStatus))
 	router := api.NewRouter(db, hub, cfg, pool, nil, pollerMgr.PortSource(), flows, pollerMgr.Cadence(), pollerMgr.ClientRefresh(), pollerMgr.Audit(),
 		pollerMgr.HostProbe(), pollerMgr.Scheduling(), routerOpts...)
 	handler := http.Handler(router)

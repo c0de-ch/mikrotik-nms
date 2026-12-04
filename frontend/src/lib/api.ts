@@ -2369,8 +2369,25 @@ export interface AlertList {
   acked: number;
   silences: AlertSilence[];
   rules: string[];
-  // false on an instance that polls nothing: rules are not evaluated there.
+  // The rules are being judged on this instance now.
   evaluating: boolean;
+  // Where and how (absent from a backend before the field).
+  evaluation?: AlertEvaluation;
+}
+
+// Where the alert rules are judged: "polling" — here, by the instance that
+// reads the devices, which also notifies; "fed" — here, from what edges
+// send, while their records are current, and nothing is sent from here;
+// "off" — nowhere: a copy of a database that nothing feeds.
+export interface AlertEvaluation {
+  mode: "polling" | "fed" | "off";
+  judging: boolean;
+  // Why a fed instance is not judging right now ("" otherwise).
+  waiting: string;
+  notifies: boolean;
+  edges?: string[];
+  // The rules a fed instance leaves to the one that reads the devices.
+  not_judged?: string[];
 }
 
 export interface NotificationChannel {

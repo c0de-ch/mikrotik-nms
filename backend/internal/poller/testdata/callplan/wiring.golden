@@ -5,9 +5,15 @@ m.cancel = cancel
 go m.jobs.Run(ctx)
 if !m.cfg.PollersEnabled() {
 log.Println("poller: device polling is off (MIKROTIK_NMS_POLLERS=off) — only the central jobs run: rollups, retention, the topology pass, the flow points and address plan")
+if m.alerts != nil {
+log.Println("poller: the alert rules are judged here from what the edges send, while their records are current; notifications are sent by the instance that reads the devices")
+}
 liveTraffic := NewLiveTrafficCollector(m.db, m.remotePorts, m.hub)
 liveTraffic.UseCadence(m.cadence)
 go liveTraffic.Run(ctx)
+if m.alerts != nil {
+go m.alerts.Run(ctx.Done())
+}
 return
 }
 routeros.SetObserver(m.load)
@@ -54,11 +60,7 @@ go connectivity.Run(ctx)
 speedTests := NewSpeedTestPoller(m.seamsFor(devsched.L2State, devsched.SlowSpeedTest), defaultSpeedTestInterval, m.clock)
 go speedTests.Run(ctx)
 go m.audit.Run(ctx)
-alertEngine := alerts.NewEngine(m.db, alerts.NewNotifier(m.db, m.cfg.Mailer()), alerts.DefaultRules(m.db)...)
-alertEngine.OnChange = func() {
-m.hub.Publish(alerts.Topic, map[string]any{"at": time.Now().UTC().Format(time.RFC3339)})
-}
-go alertEngine.Run(ctx.Done())
+go m.alerts.Run(ctx.Done())
 log.Println("poller: started all pollers")
 }
 

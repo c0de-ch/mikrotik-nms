@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -106,15 +107,58 @@ func (s *Server) handleListAlerts(w http.ResponseWriter, r *http.Request) {
 			Silenced:   a.State != queries.AlertResolved && alerts.Silenced(a, silences),
 		})
 	}
+	st, evaluation := s.alertEvaluation(now)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"alerts":   views,
 		"firing":   firing,
 		"acked":    acked,
 		"silences": silences,
 		"rules":    alerts.RuleNames(),
-		// Alerts are only evaluated on an instance that polls.
-		"evaluating": s.pollersMode() == "local",
+		// The rules are being judged on this instance: what is listed is
+		// kept in step with what is stored. evaluation says where and how.
+		"evaluating": st.Judging,
+		"evaluation": evaluation,
 	})
+}
+
+// alertEvaluation says what this instance does with the alert rules, for
+// the alerts page:
+//
+//	mode        "polling" — this instance reads the devices: every rule is
+//	            judged here and the notifications are sent from here;
+//	            "fed" — edges send it what they read: the rules whose inputs
+//	            travel in the stream are judged here while the edges'
+//	            records are current, and nothing is sent from here;
+//	            "off" — neither: the alerts are as old as the database.
+//	judging     the rules are being judged now
+//	waiting     why not, while a fed instance waits ("" otherwise)
+//	notifies    notifications are sent from this instance
+//	edges       the edges that feed it (mode "fed")
+//	not_judged  the rules it leaves to the instance that reads the devices
+func (s *Server) alertEvaluation(now time.Time) (alerts.Status, map[string]any) {
+	polling := s.pollersMode() == "local"
+	// Not wired (a test's server): by the polling mode, as before.
+	st := alerts.Status{Running: polling, Judging: polling, Notifies: polling}
+	if s.alertStatus != nil {
+		st = s.alertStatus(now)
+	}
+	out := map[string]any{"mode": "off", "judging": st.Judging, "waiting": st.Waiting, "notifies": st.Notifies}
+	switch {
+	case polling:
+		out["mode"] = "polling"
+	case st.Running:
+		out["mode"] = "fed"
+		edges := []string{}
+		if s.cfg != nil {
+			for edge := range s.cfg.EdgeTokens {
+				edges = append(edges, edge)
+			}
+		}
+		sort.Strings(edges)
+		out["edges"] = edges
+		out["not_judged"] = alerts.EdgeOnlyRules()
+	}
+	return st, out
 }
 
 func pathID(r *http.Request) (int64, bool) {

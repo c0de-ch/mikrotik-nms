@@ -30,6 +30,42 @@ func DefaultRules(db *sql.DB) []Rule {
 		flowExportOnSwitch{db}, auditCritical{db}, flowExportCPUHigh{db}, nmsProtectMode{db}}
 }
 
+// edgeOnlyRules are the rules that judge what only the instance that reads
+// the devices holds: nothing of it travels in an edge's stream yet. Each is
+// listed with what that is. A central that an edge feeds does not judge
+// them — their alerts stay as they are there — and the edge raises them. The
+// list only shrinks: a rule leaves it when what it reads becomes an
+// observation.
+var edgeOnlyRules = map[string]string{
+	RuleTLSPinMismatch:     "the finding is written by the session's pin check, where the device is dialled: it is no observation yet",
+	RuleFlowExportOnSwitch: "the sightings and the confirmation read are the flow collector's, and flows are not in the stream",
+	RuleFlowExportCPUHigh:  "the watch is opened where an exporter is accepted, by the flow collector's hook",
+}
+
+// EdgeOnlyRules names the rules a fed central does not judge, in the order
+// of RuleNames.
+func EdgeOnlyRules() []string {
+	var out []string
+	for _, name := range RuleNames() {
+		if _, ok := edgeOnlyRules[name]; ok {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// FedRules are the rules a central judges from what its edges send it: the
+// default ones but those in edgeOnlyRules.
+func FedRules(db *sql.DB) []Rule {
+	var out []Rule
+	for _, r := range DefaultRules(db) {
+		if _, ok := edgeOnlyRules[r.Name()]; !ok {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 func deviceLabel(d queries.Device) string {
 	if d.Identity != "" {
 		return d.Identity

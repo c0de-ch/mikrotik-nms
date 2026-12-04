@@ -21,6 +21,7 @@ import {
   type NotificationChannel,
 } from "@/lib/api";
 import { toast } from "sonner";
+import { evaluationNote, evaluationSource } from "@/lib/alert-evaluation";
 
 const RULE_LABELS: Record<string, string> = {
   device_unreachable: "Device unreachable",
@@ -159,6 +160,10 @@ export default function AlertsPage() {
 
   const open = data?.alerts.filter((a) => a.state !== "resolved") ?? [];
   const resolved = data?.alerts.filter((a) => a.state === "resolved") ?? [];
+  const note = data ? evaluationNote(data, ruleLabel) : null;
+  // Whether this instance sends the notifications (a backend from before the
+  // field: it does where it judges).
+  const sendsHere = data ? (data.evaluation?.notifies ?? data.evaluating) : true;
   const deviceNames = new Map<string, string>();
   for (const a of data?.alerts ?? []) {
     if (a.device_id && a.device_name) deviceNames.set(a.device_id, a.device_name);
@@ -178,7 +183,7 @@ export default function AlertsPage() {
         </Badge>
       )}
       {a.state === "firing" && !a.silenced && !a.last_notified_at && (
-        <span className="text-xs text-muted-foreground">not notified yet</span>
+        <span className="text-xs text-muted-foreground">{sendsHere ? "not notified yet" : "not sent from here"}</span>
       )}
     </div>
   );
@@ -189,17 +194,24 @@ export default function AlertsPage() {
         <h1 className="text-2xl font-bold">Alerts</h1>
         <p className="text-xs text-muted-foreground">
           {data
-            ? `${data.firing} firing, ${data.acked} acknowledged — evaluated every 30 seconds from what the pollers store`
+            ? `${data.firing} firing, ${data.acked} acknowledged — ${evaluationSource(data)}`
             : "Loading…"}
           {error && <span className="ml-2 text-destructive">{error}</span>}
         </p>
       </div>
 
-      {data && !data.evaluating && (
+      {note && (
         <Card>
-          <CardContent className="py-4 text-sm text-muted-foreground">
-            Polling is off on this instance, so the rules are not evaluated here: what you see is what the database
-            held when it was copied.
+          <CardContent
+            className={
+              note.tone === "warn"
+                ? "space-y-1 py-4 text-sm text-amber-700 dark:text-amber-400"
+                : "space-y-1 py-4 text-sm text-muted-foreground"
+            }
+          >
+            {note.lines.map((line) => (
+              <p key={line}>{line}</p>
+            ))}
           </CardContent>
         </Card>
       )}
@@ -368,6 +380,7 @@ export default function AlertsPage() {
           onChanged={loadChannels}
           run={run}
           token={token}
+          sendsHere={sendsHere}
         />
       )}
 
@@ -408,12 +421,15 @@ function ChannelsCard({
   onChanged,
   run,
   token,
+  sendsHere,
 }: {
   channels: NotificationChannel[] | null;
   busy: string | null;
   onChanged: () => void;
   run: (key: string, action: () => Promise<unknown>, done?: string) => Promise<void>;
   token: string | null;
+  // false: nothing is sent from this instance, whatever is listed here.
+  sendsHere: boolean;
 }) {
   const [kind, setKind] = useState<"smtp" | "webhook">("smtp");
   const [name, setName] = useState("");
@@ -453,6 +469,12 @@ function ChannelsCard({
           every 4 hours until someone acknowledges it, and once when it resolves. E-mail uses the SMTP relay from
           Settings; a webhook receives a JSON POST.
         </p>
+        {!sendsHere && (
+          <p className="text-sm text-amber-700 dark:text-amber-400">
+            Nothing is sent from this instance: the channels in use are those of the instance that reads the devices.
+            What is listed or added here is not notified.
+          </p>
+        )}
         {channels && channels.length > 0 && (
           <Table>
             <TableHeader>
@@ -515,7 +537,7 @@ function ChannelsCard({
             </TableBody>
           </Table>
         )}
-        {channels && channels.length === 0 && (
+        {channels && channels.length === 0 && sendsHere && (
           <p className="text-sm text-muted-foreground">No channel yet: alerts are recorded here but nobody is told.</p>
         )}
 

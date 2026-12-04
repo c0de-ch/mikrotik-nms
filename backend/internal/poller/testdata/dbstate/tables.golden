@@ -46,7 +46,7 @@ wifi_history                 5 rows  WifiTracker.store (the tick's history) → 
 
 app_settings                32 rows  the migrations' defaults and NewManager's AdoptIntervalSettings, before the hour; the loops only read it
 edges                        1 rows  the migrations (the pseudo-edge local)
-goose_db_version            42 rows  the migrations
+goose_db_version            43 rows  the migrations
 ownership_tenure             5 rows  queries.CreateDevice (each device's first tenure, under local) and NewManager's EnsureLocalTenures, before the hour
 
 ## Empty after the hour
