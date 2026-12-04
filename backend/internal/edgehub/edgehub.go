@@ -77,7 +77,8 @@ type Receiver interface {
 	Receive(ctx context.Context, stream ingest.Stream, after int64, batch []ingest.Sequenced, now time.Time) (int64, error)
 }
 
-// Handler serves RecordsPath and SeedPath.
+// Handler serves the edges' paths: RecordsPath, SeedPath, LivePortsPath and
+// ConfigPath.
 type Handler struct {
 	recv   Receiver
 	tokens map[string]string // edge → token
@@ -90,6 +91,9 @@ type Handler struct {
 	seedMu sync.Mutex
 	// live, when set, takes what the edges send live (live.go).
 	live LiveSink
+	// config remembers what each edge that asks for its configuration last
+	// had (config.go).
+	config configLog
 }
 
 // New returns the handler over db for the edges in tokens (edge id →
@@ -110,11 +114,12 @@ func NewOn(recv Receiver, tokens map[string]string, now func() time.Time) *Handl
 // see its requests exactly as it would without an edge.
 func (h *Handler) Before(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == RecordsPath || r.URL.Path == SeedPath || r.URL.Path == LivePortsPath {
+		switch r.URL.Path {
+		case RecordsPath, SeedPath, LivePortsPath, ConfigPath:
 			h.ServeHTTP(w, r)
-			return
+		default:
+			next.ServeHTTP(w, r)
 		}
-		next.ServeHTTP(w, r)
 	})
 }
 
@@ -149,6 +154,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.seeding(w, r)
 	case LivePortsPath:
 		h.livePorts(w, r)
+	case ConfigPath:
+		h.configuration(w, r)
 	default:
 		answer(w, http.StatusNotFound, Answer{Error: "no such edge endpoint"})
 	}

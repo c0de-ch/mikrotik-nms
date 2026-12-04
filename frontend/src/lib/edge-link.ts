@@ -55,3 +55,42 @@ export function fmtQuietFor(seconds: number): string {
   if (seconds < 172_800) return `${Math.round(seconds / 3600)} h`;
   return `${Math.round(seconds / 86_400)} d`;
 }
+
+// Where the devices and settings are decided.
+//
+// An instance decides its own unless it is an edge told to take them from
+// central (MIKROTIK_NMS_EDGE_CONFIG=central): then an edit made on it is
+// refused, and has to be made on central. The other way round, an edit made
+// on central reaches only an edge that takes its configuration from there —
+// which central sees by the edge asking for it every few seconds.
+
+// How long ago an edge may last have asked central for its configuration and
+// still count as taking it from there (it asks every 5 s; once a minute
+// while central gives none).
+export const CONFIG_ASKED_WITHIN_S = 120;
+
+export type ConfigAuthority =
+  // Changes made here take effect here.
+  | { kind: "here" }
+  // This instance takes its devices and settings from central.
+  | { kind: "central"; url: string }
+  // This instance is central, and these edges — which are sending — decide
+  // their own: what is changed here does not reach them.
+  | { kind: "edges-own"; edges: string[] };
+
+export function configAuthority(sys: Pick<SystemInfo, "pollers" | "edge_link">): ConfigAuthority {
+  const link = sys.edge_link;
+  if (link?.config?.from_central) return { kind: "central", url: link.outbox?.central_url ?? "" };
+  if (sys.pollers !== "off") return { kind: "here" };
+  // Central. Only an edge that is sending is judged: of a quiet one nothing
+  // is known, and the feed's band says so.
+  const sending = new Set<string>();
+  for (const s of link?.streams ?? []) {
+    if (s.age_seconds <= EDGE_QUIET_AFTER_S) sending.add(s.edge_id);
+  }
+  for (const g of link?.config_given ?? []) {
+    if (g.age_seconds <= CONFIG_ASKED_WITHIN_S) sending.delete(g.edge_id);
+  }
+  if (sending.size === 0) return { kind: "here" };
+  return { kind: "edges-own", edges: [...sending].sort((a, b) => a.localeCompare(b)) };
+}

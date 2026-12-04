@@ -75,8 +75,22 @@ func main() {
 	if n, err := queries.CountUnreadableDeviceSecrets(db); err != nil {
 		log.Printf("warning: could not check the stored device secrets: %v", err)
 	} else if n > 0 {
-		log.Printf("ERROR: %d device password(s) cannot be decrypted with the configured MIKROTIK_NMS_ENCRYPTION_KEY — "+
-			"those devices are not polled until the key is corrected or their passwords are entered again", n)
+		switch {
+		case cfg.PollersEnabled():
+			log.Printf("ERROR: %d device password(s) cannot be decrypted with the configured MIKROTIK_NMS_ENCRYPTION_KEY — "+
+				"those devices are not polled until the key is corrected or their passwords are entered again", n)
+		case !cipher.Enabled():
+			// An instance that reads no devices and was given another's
+			// database (central, seeded from its edge): it holds the logins
+			// and never uses them.
+			log.Printf("note: %d device login(s) are stored encrypted under a key this instance does not have. It reads no devices, "+
+				"so they are kept as they are, and an edge that takes its configuration from here is given them unopened. "+
+				"A device's password can be changed here once MIKROTIK_NMS_ENCRYPTION_KEY is set to that key", n)
+		default:
+			log.Printf("WARNING: %d device login(s) cannot be decrypted with the configured MIKROTIK_NMS_ENCRYPTION_KEY: it is not the key "+
+				"they were encrypted under. A password entered here is encrypted under this instance's key — one an edge that "+
+				"holds the other key cannot read: set this instance's key to the edge's first", n)
+		}
 	}
 	for _, gone := range []string{"MIKROTIK_NMS_DEFAULT_ROS_USER", "MIKROTIK_NMS_DEFAULT_ROS_PASS"} {
 		if os.Getenv(gone) != "" {
@@ -123,6 +137,16 @@ func main() {
 		}
 	} else {
 		log.Println("note: OpenTelemetry export disabled — enable it in Settings → Observability")
+	}
+
+	// An instance that decides its own devices and settings is no follower
+	// of central (any more): should it be told to follow later, central's
+	// configuration is taken over with the check a first takeover gets — it
+	// must know every device that was added here meanwhile.
+	if !cfg.ConfigFromCentral() {
+		if err := queries.ForgetEdgeConfigState(db); err != nil {
+			log.Printf("warning: could not clear which of central's configurations this instance had: %v", err)
+		}
 	}
 
 	hub := ws.NewHub()
@@ -198,16 +222,14 @@ func main() {
 		return out
 	})
 
-	router := api.NewRouter(db, hub, cfg, pool, nil, pollerMgr.PortSource(), flows, pollerMgr.Cadence(), pollerMgr.ClientRefresh(), pollerMgr.Audit(),
-		pollerMgr.HostProbe(), pollerMgr.Scheduling())
-
 	// restart is told when the process is to stop and be started again: a
 	// central that was sent a database starts onto it.
 	restart := make(chan struct{}, 1)
 
 	// Central's end of the edge link (MIKROTIK_NMS_EDGE_TOKENS): the
 	// endpoint an edge posts its records to, next to the browsers' API.
-	handler := http.Handler(router)
+	var link *edgehub.Handler
+	var routerOpts []api.Option
 	if len(cfg.EdgeTokens) > 0 {
 		if !cfg.EdgeOutboxEnabled() {
 			// A database copied from an edge carries that edge's outbox:
@@ -222,7 +244,10 @@ func main() {
 					stream.EdgeID, stream.Epoch, stream.AppliedSeq)
 			}
 		}
-		link := edgehub.New(db, hub, cfg.EdgeTokens)
+		link = edgehub.New(db, hub, cfg.EdgeTokens)
+		// The edge that takes its configuration from here asks for it: the
+		// API shows whether it has the current one.
+		routerOpts = append(routerOpts, api.WithEdgeConfigStatus(link.ConfigAsked))
 		if cfg.EdgeSeedFrom != "" {
 			// While this central holds no devices it takes that edge's
 			// database, and starts again onto it.
@@ -238,13 +263,19 @@ func main() {
 			// An instance that reads no devices is sent the live port rates.
 			link.UseLive(remote)
 		}
-		handler = link.Before(router)
 		edges := make([]string, 0, len(cfg.EdgeTokens))
 		for id := range cfg.EdgeTokens {
 			edges = append(edges, id)
 		}
 		slices.Sort(edges)
 		log.Printf("edge link: taking records from %s", strings.Join(edges, ", "))
+	}
+
+	router := api.NewRouter(db, hub, cfg, pool, nil, pollerMgr.PortSource(), flows, pollerMgr.Cadence(), pollerMgr.ClientRefresh(), pollerMgr.Audit(),
+		pollerMgr.HostProbe(), pollerMgr.Scheduling(), routerOpts...)
+	handler := http.Handler(router)
+	if link != nil {
+		handler = link.Before(router)
 	}
 
 	srv := &http.Server{
@@ -271,6 +302,18 @@ func main() {
 			snap, readAt := pollerMgr.PortStats().SnapshotWithReadTimes()
 			return edgeproto.LivePorts{Snapshot: snap, ReadAt: readAt}
 		})
+		if cfg.ConfigFromCentral() {
+			// And the other way: the devices, their logins and the settings
+			// are central's to decide, and taken from it every few seconds.
+			// A session opened for a device that is gone, or is reached or
+			// logged in to differently now, is not that device's any more.
+			uplink.UseConfig(func(change queries.ConfigChange) {
+				for _, id := range change.Redial {
+					pool.Forget(id)
+				}
+			})
+			go uplink.RunConfig(ctx)
+		}
 		go uplink.Run(ctx)
 		go uplink.RunLive(ctx)
 	}

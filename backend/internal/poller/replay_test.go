@@ -59,8 +59,9 @@ func (r *hourReplay) fail(format string, args ...any) {
 // that comes out the same fails the test: the list only shrinks.
 var notInTheStream = map[string]string{
 	"ping_targets": "the config side: dbConfig.Probes caches the address it resolved for a client watch in the watch's row " +
-		"(queries.ResolveClientAddress) when the connectivity loop asks for its probes. Central does that once an edge " +
-		"gets its probes from central (the central → edge direction)",
+		"(queries.ResolveClientAddress) when the connectivity loop asks for its probes. That address is each side's own: " +
+		"the edge resolves it every cycle, central resolves nothing, and the configuration central gives an edge leaves a " +
+		"watch's address as the edge has it (queries.ApplyEdgeConfig)",
 }
 
 // centralJobsFor is how long central's jobs are stepped after the stream is

@@ -28,9 +28,13 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 }
 
 // edgeLink is where the edge link stands, as this database has it: on an
-// edge its outbox — how far central has confirmed it and what still waits —,
-// on central the streams it has taken, each with how far it is applied and
-// how long ago it last moved (age_seconds: what the UI's banner goes by).
+// edge its outbox — how far central has confirmed it and what still waits —
+// and, where it takes its configuration from central, which revision it has
+// (config: from_central, revision, applied_at); on central the streams it
+// has taken, each with how far it is applied and how long ago it last moved
+// (age_seconds: what the UI's banner goes by), and what the edge that takes
+// its configuration from it last had (config_given: have, current, in_sync,
+// age_seconds since it asked).
 // nil for an instance that is neither (or when the tables cannot be read:
 // the page it is on must not fail for it).
 func (s *Server) edgeLink() map[string]any {
@@ -60,6 +64,26 @@ func (s *Server) edgeLink() map[string]any {
 				"updated_at": st.UpdatedAt, "age_seconds": max(int64(time.Since(st.UpdatedAt).Seconds()), 0)})
 		}
 		out["streams"] = list
+	}
+	// Where this instance's configuration is decided, once it has followed
+	// central: the revision of central's it was last brought to.
+	if revision, at, ok, err := queries.EdgeConfigState(s.db); err == nil && ok {
+		out["config"] = map[string]any{"revision": revision, "applied_at": at,
+			"from_central": s.cfg != nil && s.cfg.ConfigFromCentral()}
+	} else if s.cfg != nil && s.cfg.ConfigFromCentral() {
+		out["config"] = map[string]any{"from_central": true}
+	}
+	// On central: whether the edge that takes its configuration from here
+	// has the current one, and when it last asked.
+	if s.edgeConfigAsked != nil {
+		if asked := s.edgeConfigAsked(); len(asked) > 0 {
+			list := make([]map[string]any, 0, len(asked))
+			for _, a := range asked {
+				list = append(list, map[string]any{"edge_id": a.Edge, "have": a.Have, "current": a.Current, "in_sync": a.InSync,
+					"asked_at": a.AskedAt, "age_seconds": max(int64(time.Since(a.AskedAt).Seconds()), 0)})
+			}
+			out["config_given"] = list
+		}
 	}
 	if len(out) == 0 {
 		return nil

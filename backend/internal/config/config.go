@@ -42,6 +42,11 @@ const (
 const (
 	EdgeOutboxOff = "off"
 	EdgeOutboxOn  = "on"
+
+	// EdgeConfigLocal / EdgeConfigCentral are the values of
+	// MIKROTIK_NMS_EDGE_CONFIG.
+	EdgeConfigLocal   = "local"
+	EdgeConfigCentral = "central"
 )
 
 type Config struct {
@@ -80,6 +85,13 @@ type Config struct {
 	// EdgeToken is MIKROTIK_NMS_EDGE_TOKEN: the secret this edge shows
 	// central (at least MinEdgeTokenLen characters).
 	EdgeToken string
+	// EdgeConfig is MIKROTIK_NMS_EDGE_CONFIG: where this instance's devices,
+	// their logins, its settings, ping targets, speed tests and DNS servers
+	// are decided. "local" (the code default): here, by its own admins.
+	// "central": on central — the instance takes them from CentralURL every
+	// few seconds and refuses to change them itself. It needs CentralURL,
+	// over https or on this host. Restart to change.
+	EdgeConfig string
 	// EdgeTokens is MIKROTIK_NMS_EDGE_TOKENS on central: the edges it takes
 	// records from, each with its token — "k1m=<token>,site2=<token>". Empty
 	// = it takes none, and the endpoint is not there.
@@ -205,6 +217,7 @@ func Load() (*Config, error) {
 		Devsched:              strings.ToLower(strings.TrimSpace(envOr("MIKROTIK_NMS_DEVSCHED", DevschedOff))),
 		EdgeOutbox:            strings.ToLower(strings.TrimSpace(envOr("MIKROTIK_NMS_EDGE_OUTBOX", EdgeOutboxOff))),
 		EdgeID:                strings.TrimSpace(os.Getenv("MIKROTIK_NMS_EDGE_ID")),
+		EdgeConfig:            strings.ToLower(strings.TrimSpace(envOr("MIKROTIK_NMS_EDGE_CONFIG", EdgeConfigLocal))),
 		CentralURL:            strings.TrimRight(strings.TrimSpace(os.Getenv("MIKROTIK_NMS_CENTRAL_URL")), "/"),
 		EdgeToken:             strings.TrimSpace(os.Getenv("MIKROTIK_NMS_EDGE_TOKEN")),
 		Tenure:                strings.ToLower(strings.TrimSpace(envOr("MIKROTIK_NMS_TENURE", TenureOff))),
@@ -284,6 +297,23 @@ func Load() (*Config, error) {
 		if ip := net.ParseIP(u.Hostname()); u.Scheme == "http" && u.Hostname() != "localhost" && (ip == nil || !ip.IsLoopback()) {
 			log.Printf("WARNING: MIKROTIK_NMS_CENTRAL_URL is plain http: the edge's token and everything it reads travel unencrypted")
 		}
+	}
+	switch cfg.EdgeConfig {
+	case EdgeConfigLocal:
+	case EdgeConfigCentral:
+		// What central says decides which devices this instance logs in to,
+		// where and as whom: it is taken only from a central that is who it
+		// says it is.
+		u, err := url.Parse(cfg.CentralURL)
+		if cfg.CentralURL == "" || err != nil {
+			return nil, fmt.Errorf("MIKROTIK_NMS_EDGE_CONFIG=central needs MIKROTIK_NMS_CENTRAL_URL: where the configuration is taken from")
+		}
+		if ip := net.ParseIP(u.Hostname()); u.Scheme != "https" && u.Hostname() != "localhost" && (ip == nil || !ip.IsLoopback()) {
+			return nil, fmt.Errorf("MIKROTIK_NMS_EDGE_CONFIG=central needs an https MIKROTIK_NMS_CENTRAL_URL: " +
+				"over plain http anybody on the way could give this instance another device list")
+		}
+	default:
+		return nil, fmt.Errorf("MIKROTIK_NMS_EDGE_CONFIG must be %q or %q (got %q)", EdgeConfigLocal, EdgeConfigCentral, cfg.EdgeConfig)
 	}
 	tokens, err := parseEdgeTokens(os.Getenv("MIKROTIK_NMS_EDGE_TOKENS"))
 	if err != nil {
@@ -390,6 +420,13 @@ func (c *Config) IngestV2() bool {
 // (tests) keeps no outbox.
 func (c *Config) EdgeOutboxEnabled() bool {
 	return c.EdgeOutbox == EdgeOutboxOn
+}
+
+// ConfigFromCentral reports MIKROTIK_NMS_EDGE_CONFIG=central: this
+// instance's devices and settings are central's to decide. A zero Config
+// (tests) decides its own.
+func (c *Config) ConfigFromCentral() bool {
+	return c.EdgeConfig == EdgeConfigCentral
 }
 
 // MinEdgeTokenLen is the least length of an edge's token: it is the only

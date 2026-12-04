@@ -1360,13 +1360,56 @@ replaced by the next. Central moves every time in it onto its own clock
 (`now − sent_at`) and lets go of an edge's rates when nothing has arrived
 for three of its counter intervals.
 
+**Configuration.** The other direction. What an admin edits — the devices
+with how they are reached, logged in to and polled, the settings, the ping
+targets, the speed tests, the DNS servers — is central's to decide for an
+edge started with `MIKROTIK_NMS_EDGE_CONFIG=central`. Such an edge asks for
+it every 5 s and brings its own tables to it:
+
+| Method | Path | Answer |
+|---|---|---|
+| GET | `/api/edge/v1/config?have=<revision>` | `200 {"revision": "<hex>", "config": {"devices": […], "settings": {…}, "ping_targets": […], "speed_tests": […], "dns_servers": […]}}` — the whole configuration; `304` — the edge has this revision; `428` — central holds no devices and no stream of this edge: it has no word to give, and the edge keeps its own; `409` — central is configured with more than one edge and cannot say yet which devices are whose: it gives its configuration to none. |
+
+It is always the whole configuration (a few dozen kilobytes); `revision`
+names its content. A device's login travels as central stores it —
+encrypted at rest under `MIKROTIK_NMS_ENCRYPTION_KEY` — and is not decrypted
+on the way: central and its edge hold the same key. (A central without the
+key still passes the logins it was seeded with on unopened; it cannot store
+a new password. Where the two keys differ, an edge keeps a login it can read
+rather than take one it cannot, and logs which devices that is about.) The
+edge takes it over https only, or from its own host.
+
+An edge applies a snapshot in one transaction: what it names is added or
+changed, what it does not name is removed — a removed device with its rows —
+and nothing the pollers write is touched (a device's status, facts and
+class, the address a client watch was last resolved to). The **first**
+snapshot an edge is given is refused while it does not name every device the
+edge holds: a central copied before a device was added would otherwise
+delete it (start central from a new copy of the edge's database, or remove
+those devices on the edge). An edge started again with a configuration of
+its own is no follower any more, and is taken over with the same check
+should it follow central later. While central cannot be asked, the edge goes
+on with what it last took.
+
+On such an edge the browsers' API refuses every change of that
+configuration — creating, editing, deleting, pausing a device, approving an
+address move, `PUT /settings`, the ping-target, speed-test and DNS writes,
+table import and restore — with `409` and `code: "managed_by_central"`: the
+change is made on central. Reads, run-now probes, audits and firmware
+actions are unaffected.
+
 `GET /system` (any logged-in user) shows where the link stands as
 `edge_link`: on an edge `outbox` — `{edge_id, epoch, acked_seq, last_seq,
-pending, oldest_pending, keeping, central_url}` —, on central `streams` —
-`[{edge_id, epoch, applied_seq, updated_at, age_seconds}]` (`age_seconds`:
-how long ago the stream last moved, on the server's clock; the UI warns when
-an edge has been quiet for more than two minutes); `null` on an instance that
-is neither.
+pending, oldest_pending, keeping, central_url}` — and, where it takes its
+configuration from central, `config` — `{from_central, revision,
+applied_at}` —; on central `streams` — `[{edge_id, epoch, applied_seq,
+updated_at, age_seconds}]` (`age_seconds`: how long ago the stream last
+moved, on the server's clock; the UI warns when an edge has been quiet for
+more than two minutes) — and `config_given` — `[{edge_id, have, current,
+in_sync, asked_at, age_seconds}]`: what each edge that takes its
+configuration from here had when it last asked (an edge that decides its own
+never asks and is not listed; the UI says so, because an edit made on
+central does not reach it); `null` on an instance that is neither.
 
 ## 4. WebSocket API
 

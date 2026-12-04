@@ -650,3 +650,59 @@ func TestEdgeSeed(t *testing.T) {
 		t.Errorf("a seed on an instance with an outbox: %v, want it refused", err)
 	}
 }
+
+// Where an instance's devices and settings are decided: here unless it is
+// told to take them from central — which it does only from a central it can
+// be sure of (https, or this host), and only when it is told where central
+// is.
+func TestEdgeConfig(t *testing.T) {
+	t.Setenv("MIKROTIK_NMS_JWT_SECRET", "test-secret")
+	t.Setenv("MIKROTIK_NMS_POLLERS", "")
+	t.Setenv("MIKROTIK_NMS_EDGE_ID", "k1m")
+	t.Setenv("MIKROTIK_NMS_EDGE_OUTBOX", "on")
+	t.Setenv("MIKROTIK_NMS_EDGE_TOKEN", "a-token-of-thirty-two-characters!!")
+	t.Setenv("MIKROTIK_NMS_CENTRAL_URL", "https://central.example")
+
+	for value, want := range map[string]bool{"": false, "local": false, " Local ": false, "central": true, "CENTRAL": true} {
+		t.Setenv("MIKROTIK_NMS_EDGE_CONFIG", value)
+		cfg, err := Load()
+		if err != nil || cfg.ConfigFromCentral() != want {
+			t.Errorf("MIKROTIK_NMS_EDGE_CONFIG=%q: from central %v, %v; want %v", value, cfg != nil && cfg.ConfigFromCentral(), err, want)
+		}
+	}
+	if (&Config{}).ConfigFromCentral() {
+		t.Error("a zero Config takes its configuration from central")
+	}
+	t.Setenv("MIKROTIK_NMS_EDGE_CONFIG", "yes")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "MIKROTIK_NMS_EDGE_CONFIG") {
+		t.Errorf("MIKROTIK_NMS_EDGE_CONFIG=yes: %v, want it refused", err)
+	}
+
+	t.Setenv("MIKROTIK_NMS_EDGE_CONFIG", "central")
+	// From this host plain http will do (a test, both parts on one machine).
+	for _, local := range []string{"http://127.0.0.1:8080", "http://localhost:8080", "http://[::1]:8080"} {
+		t.Setenv("MIKROTIK_NMS_CENTRAL_URL", local)
+		if cfg, err := Load(); err != nil || !cfg.ConfigFromCentral() {
+			t.Errorf("central at %s: %v, want it taken", local, err)
+		}
+	}
+	// From anywhere else only over https: whoever answers decides which
+	// devices this instance logs in to.
+	for _, plain := range []string{"http://central.example", "http://192.0.2.7:8080"} {
+		t.Setenv("MIKROTIK_NMS_CENTRAL_URL", plain)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "https") {
+			t.Errorf("central at %s: %v, want https asked for", plain, err)
+		}
+		// The same address is fine for an edge that keeps its own.
+		t.Setenv("MIKROTIK_NMS_EDGE_CONFIG", "local")
+		if _, err := Load(); err != nil {
+			t.Errorf("central at %s with a configuration of its own: %v", plain, err)
+		}
+		t.Setenv("MIKROTIK_NMS_EDGE_CONFIG", "central")
+	}
+	// And not without a central to take it from.
+	t.Setenv("MIKROTIK_NMS_CENTRAL_URL", "")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "MIKROTIK_NMS_CENTRAL_URL") {
+		t.Errorf("central without its address: %v, want the address asked for", err)
+	}
+}

@@ -727,7 +727,9 @@ export interface SystemInfo {
 }
 
 // The edge link as this instance's database has it: on an edge its outbox
-// (what waits to be sent to central), on central the streams it has taken.
+// (what waits to be sent to central) and where its configuration is decided,
+// on central the streams it has taken and what its edge has of its
+// configuration.
 export interface EdgeLink {
   outbox?: {
     edge_id: string;
@@ -740,6 +742,26 @@ export interface EdgeLink {
     central_url?: string;
   };
   streams?: EdgeStream[];
+  // On an edge: where its devices and settings are decided, and which of
+  // central's configurations it has.
+  config?: {
+    from_central: boolean;
+    revision?: string;
+    applied_at?: string;
+  };
+  // On central: what each edge that takes its configuration from here last
+  // had. An edge that decides its own is not listed.
+  config_given?: EdgeConfigGiven[];
+}
+
+export interface EdgeConfigGiven {
+  edge_id: string;
+  have: string;
+  current: string;
+  in_sync: boolean;
+  asked_at: string;
+  // Seconds since the edge last asked, on the server's clock.
+  age_seconds: number;
 }
 
 export interface EdgeStream {
