@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log"
 	"strconv"
 	"strings"
@@ -666,6 +667,102 @@ func applyNow(db *sql.DB, hub *ws.Hub, ingestV2, outbox bool, obs ...edgeproto.O
 		sink.UseOutbox(time.Now)
 	}
 	return sink.Emit(context.Background(), nil, obs...)
+}
+
+// told keeps what a sink publishes — the rows its apply functions stored —
+// and passes it on.
+type told struct {
+	next ingest.Publisher
+	rows []any
+}
+
+func (t *told) Publish(topic string, data any) {
+	t.rows = append(t.rows, data)
+	if t.next != nil {
+		t.next.Publish(topic, data)
+	}
+}
+
+// recordNow stores what an on-demand action of the API measured — a ping, a
+// traceroute, a speed test run now — as the loops' own are stored: one
+// observation applied by ingest, so that it is kept for central where this
+// instance keeps an outbox (the same transaction as its row) and told to
+// the browsers once committed. It returns the stored row its notice
+// carries. Like applyNow it is not fenced by ownership: the admin's action
+// measured it here.
+func recordNow(db *sql.DB, hub *ws.Hub, cfg *config.Config, o edgeproto.Observation) (any, error) {
+	keep := &told{}
+	if hub != nil {
+		keep.next = hub // a nil *ws.Hub would not be a nil Publisher
+	}
+	sink := ingest.NewSink(db, keep)
+	sink.UseSemantics(ingestSemantics(cfg))
+	if cfg != nil && cfg.EdgeOutboxEnabled() {
+		sink.UseOutbox(time.Now)
+	}
+	if err := sink.Emit(context.Background(), nil, o); err != nil {
+		return nil, err
+	}
+	if len(keep.rows) != 1 {
+		return nil, fmt.Errorf("%s of %s: %d rows were stored, want one", o.Kind, o.Subject, len(keep.rows))
+	}
+	return keep.rows[0], nil
+}
+
+// StorePingSample stores the sample of a probe the API ran now, measured at
+// at, the way a scheduled probe's is stored (recordNow: ingest's
+// ApplyProbePing, the outbox, connectivity.sample) and returns it as
+// stored, id and time included.
+func StorePingSample(db *sql.DB, hub *ws.Hub, cfg *config.Config, s *queries.PingSample, at time.Time) (*queries.PingSample, error) {
+	body := edgeproto.ProbePing{
+		FromHost: s.ProbeFrom == queries.ProbeFromHost, DeviceID: s.DeviceID, Address: s.Address,
+		Sent: s.Sent, Received: s.Received, LossPct: s.LossPct,
+		RTTMinMs: s.RTTMinMs, RTTAvgMs: s.RTTAvgMs, RTTMaxMs: s.RTTMaxMs, JitterMs: s.JitterMs, Error: s.Error,
+	}
+	if s.AwaySince != nil {
+		body.AwaySince = *s.AwaySince
+	}
+	row, err := recordNow(db, hub, cfg, edgeproto.Observation{Kind: edgeproto.KindProbePing, Subject: s.TargetID, ObservedAt: at, Body: body})
+	if err != nil {
+		return nil, err
+	}
+	stored, ok := row.(*queries.PingSample)
+	if !ok {
+		return nil, fmt.Errorf("a ping sample was stored as %T", row)
+	}
+	return stored, nil
+}
+
+// StoreTracerouteRun is StorePingSample for a traceroute the API ran now
+// (ApplyTracerouteRun, connectivity.traceroute).
+func StoreTracerouteRun(db *sql.DB, hub *ws.Hub, cfg *config.Config, r *queries.TracerouteRun, at time.Time) (*queries.TracerouteRun, error) {
+	body := edgeproto.TracerouteRun{FromHost: r.ProbeFrom == queries.ProbeFromHost, DeviceID: r.DeviceID,
+		Address: r.Address, Hops: r.Hops, Error: r.Error}
+	row, err := recordNow(db, hub, cfg, edgeproto.Observation{Kind: edgeproto.KindTracerouteRun, Subject: r.TargetID, ObservedAt: at, Body: body})
+	if err != nil {
+		return nil, err
+	}
+	stored, ok := row.(*queries.TracerouteRun)
+	if !ok {
+		return nil, fmt.Errorf("a traceroute was stored as %T", row)
+	}
+	return stored, nil
+}
+
+// StoreSpeedSample is StorePingSample for a speed test the API ran now
+// (ApplySpeedTestRun, connectivity.speed): at is when the run ended, and
+// the sample's time.
+func StoreSpeedSample(db *sql.DB, hub *ws.Hub, cfg *config.Config, s *queries.SpeedSample, at time.Time) (*queries.SpeedSample, error) {
+	body := edgeproto.SpeedTestRun{DeviceID: s.DeviceID, Mbps: s.Mbps, Bytes: s.Bytes, DurationMs: s.DurationMs, Error: s.Error}
+	row, err := recordNow(db, hub, cfg, edgeproto.Observation{Kind: edgeproto.KindSpeedTestRun, Subject: s.TestID, ObservedAt: at, Body: body})
+	if err != nil {
+		return nil, err
+	}
+	stored, ok := row.(*queries.SpeedSample)
+	if !ok {
+		return nil, fmt.Errorf("a speed sample was stored as %T", row)
+	}
+	return stored, nil
 }
 
 // newEpoch names a new outbox: 16 random bytes in hex.

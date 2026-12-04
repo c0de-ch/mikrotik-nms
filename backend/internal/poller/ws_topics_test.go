@@ -61,7 +61,10 @@ func TestPublishedTopicsAreOnTheWSAllowList(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if seen < 10 {
+	// Fewer every time a handler's publish becomes an ingest notice (the
+	// run-now probes' five did): the bound only says the scan still finds
+	// what is left.
+	if seen < 5 {
 		t.Fatalf("found only %d literal Publish topics: the scan no longer matches the sources", seen)
 	}
 }

@@ -261,12 +261,11 @@ func (s *Server) handleRunSpeedTest(w http.ResponseWriter, r *http.Request) {
 		}()
 
 		sample := poller.RunSpeedTest(s.db, *t)
-		// Persist FIRST (the WS publish drops for slow clients), then broadcast.
-		if err := queries.InsertSpeedSample(s.db, sample); err != nil {
-			log.Printf("api: insert speed sample for test %s: %v", t.ID, err)
-			return
+		// Stored as a scheduled run's sample is: kept for central where this
+		// instance keeps an outbox, told to the browsers once stored.
+		if _, err := poller.StoreSpeedSample(s.db, s.hub, s.cfg, sample, time.Now()); err != nil {
+			log.Printf("api: store speed sample for test %s: %v", t.ID, err)
 		}
-		s.hub.Publish("connectivity.speed", sample)
 	}()
 
 	writeJSON(w, http.StatusAccepted, map[string]string{"status": "started"})

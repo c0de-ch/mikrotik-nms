@@ -480,12 +480,14 @@ func (s *Server) handleRunPingTarget(w http.ResponseWriter, r *http.Request) {
 	}
 	absence.Mark(sample)
 
-	if err := queries.InsertPingSample(s.db, sample); err != nil {
+	// Stored as a scheduled probe's sample is: kept for central where this
+	// instance keeps an outbox, and told to the browsers once stored.
+	stored, err := poller.StorePingSample(s.db, s.hub, s.cfg, sample, time.Now())
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to save ping sample")
 		return
 	}
-	s.hub.Publish("connectivity.sample", sample)
-	writeJSON(w, http.StatusOK, sample)
+	writeJSON(w, http.StatusOK, stored)
 }
 
 // parseTimeRange reads from/to/limit query params with a default lookback
@@ -639,12 +641,11 @@ func (s *Server) handleRunTraceroute(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		// Persist FIRST (the WS publish drops for slow clients), then broadcast.
-		if err := queries.InsertTracerouteRun(s.db, run); err != nil {
-			log.Printf("api: insert traceroute run for target %s: %v", t.ID, err)
-			return
+		// Stored as an auto-captured traceroute is: kept for central where
+		// this instance keeps an outbox, told to the browsers once stored.
+		if _, err := poller.StoreTracerouteRun(s.db, s.hub, s.cfg, run, time.Now()); err != nil {
+			log.Printf("api: store traceroute run for target %s: %v", t.ID, err)
 		}
-		s.hub.Publish("connectivity.traceroute", run)
 	}()
 
 	writeJSON(w, http.StatusAccepted, map[string]string{"status": "started"})
