@@ -74,6 +74,8 @@ type Uplink struct {
 	seedPart int
 	seeded   time.Time
 	now      func() time.Time
+	// live gives the live port snapshot RunLive sends (nil: none is sent).
+	live LiveSource
 	// sleep waits d or until ctx is done (false then); a test seam.
 	sleep func(ctx context.Context, d time.Duration) bool
 }

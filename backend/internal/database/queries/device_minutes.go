@@ -605,3 +605,17 @@ func orphanDeviceLoadIDs(db *sql.DB, table string) ([]string, error) {
 	}
 	return out, rows.Err()
 }
+
+// NewestDeviceMinute is the start of the newest minute any device has a row
+// for; ok is false when there is none. On an instance that is sent its
+// minutes (central), it is how far the stored minutes reach.
+func NewestDeviceMinute(db DBTX) (t time.Time, ok bool, err error) {
+	var bucket sql.NullInt64
+	if err := db.QueryRow(`SELECT MAX(bucket) FROM device_minutes`).Scan(&bucket); err != nil {
+		return time.Time{}, false, err
+	}
+	if !bucket.Valid {
+		return time.Time{}, false, nil
+	}
+	return time.Unix(bucket.Int64, 0).UTC(), true, nil
+}

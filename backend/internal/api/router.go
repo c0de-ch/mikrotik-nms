@@ -111,7 +111,7 @@ type flowSource interface {
 }
 
 func NewRouter(db *sql.DB, hub *ws.Hub, cfg *config.Config, pool *routeros.Pool, m mailer.Sender,
-	portStats *poller.PortStatsCollector, flows *flow.Collector, cadence poller.CadenceSource,
+	portStats poller.PortSource, flows *flow.Collector, cadence poller.CadenceSource,
 	clients *poller.ClientRefresher, auditor *poller.Auditor, probes poller.HostProber, sched poller.Scheduling) http.Handler {
 	s := &Server{db: db, hub: hub, cfg: cfg, pool: pool, mailer: m, resolver: resolver.New(db), cadence: cadence,
 		link: sched.Link, slow: sched.Slow, turn: sched.Turn}

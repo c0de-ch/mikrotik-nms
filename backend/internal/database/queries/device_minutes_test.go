@@ -382,3 +382,21 @@ func TestPortStatsDropColumnsAndHourlyCoverage(t *testing.T) {
 		t.Errorf("egress row = %+v", e)
 	}
 }
+
+// The newest minute any device has a row for: how far the stored minutes
+// reach on an instance that is sent them.
+func TestNewestDeviceMinute(t *testing.T) {
+	db := testDB(t)
+	if _, ok, err := NewestDeviceMinute(db); err != nil || ok {
+		t.Fatalf("no minutes: ok %v, %v", ok, err)
+	}
+	for _, at := range []int64{1_767_700_020, 1_767_700_200, 1_767_700_080} {
+		if _, err := db.Exec(`INSERT INTO device_minutes (device_id, bucket, polled_s) VALUES ('d' || ?, ?, 60)`, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, ok, err := NewestDeviceMinute(db)
+	if err != nil || !ok || got.Unix() != 1_767_700_200 || got.Location() != time.UTC {
+		t.Errorf("newest minute = %v (%v, %v), want the one at 1767700200, in UTC", got, ok, err)
+	}
+}

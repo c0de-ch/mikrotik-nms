@@ -28,6 +28,10 @@ import (
 // moment, outbox included, in parts. Central checks it, starts again onto it,
 // and — the copy carrying the outbox — takes the stream from exactly there.
 
+// minSeedPart is the smallest part a copy is cut into when larger ones are
+// refused.
+const minSeedPart = 64 << 10
+
 // seedCentral writes a snapshot of the database, sends it to central and
 // removes it again.
 func (u *Uplink) seedCentral(ctx context.Context) error {
@@ -78,6 +82,11 @@ func (u *Uplink) seedCentral(ctx context.Context) error {
 		switch {
 		case err != nil:
 			return err
+		case status == http.StatusRequestEntityTooLarge && u.seedPart > minSeedPart:
+			// Central, or something on the way to it, takes no request of
+			// this size: the next try sends smaller parts.
+			u.seedPart = max(u.seedPart/2, minSeedPart)
+			return fmt.Errorf("a part of %d bytes was refused as too large; the next try sends parts of %d", n, u.seedPart)
 		case status != http.StatusOK || ans.Size != offset+int64(n):
 			return fmt.Errorf("central answered the part at %d with %d (it holds %d bytes): %s", offset, status, ans.Size, ans.Error)
 		}

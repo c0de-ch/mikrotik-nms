@@ -147,3 +147,16 @@ type PortSnapshot struct {
 	Ready           bool       `json:"ready"`            // true once any port has a computed rate (≥2 samples)
 	Ports           []PortRate `json:"ports"`            // never nil; sorted by device_id, then iface
 }
+
+// LivePorts is the live port snapshot as an edge sends it to central: the
+// rates, when each device in them was last read, and when the edge sent it.
+// It is no observation: nothing of it is stored. Central keeps the latest in
+// memory, for the views an instance that reads devices serves from its own
+// collector — the map's link rates, the port grid, the top talkers.
+type LivePorts struct {
+	Snapshot PortSnapshot         `json:"snapshot"`
+	ReadAt   map[string]time.Time `json:"read_at"`
+	// SentAt is the edge's clock when it sent this: central measures every
+	// time in here from when it arrived, so the two clocks need not agree.
+	SentAt time.Time `json:"sent_at"`
+}
