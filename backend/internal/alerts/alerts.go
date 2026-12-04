@@ -144,8 +144,57 @@ type Engine struct {
 	// re-notified an alert (the manager publishes alerts.update from it).
 	OnChange func()
 
+	// gate, when set, says whether what the rules read is current (UseGate).
+	gate Gate
+	// waiting is why the last tick did not judge ("" when it did); what
+	// changes is logged once.
+	waiting string
+
 	now func() time.Time
 	mu  sync.Mutex // one tick at a time
+}
+
+// Gate says whether the stored state the rules read is current at now, and
+// when it is not, why — in words an operator reads on the alerts page.
+type Gate func(now time.Time) (current bool, why string)
+
+// UseGate has the engine judge its rules only while gate says the stored
+// state is current. While it is not, a tick changes nothing: no alert is
+// opened, none is resolved and nothing is sent — a picture that stopped, or
+// one an hour old that is being caught up, says neither that a condition
+// holds now nor that it is over.
+func (e *Engine) UseGate(gate Gate) *Engine {
+	e.gate = gate
+	return e
+}
+
+// Status is what an engine is doing, for the alerts page.
+type Status struct {
+	// Running: an engine runs on this instance.
+	Running bool
+	// Judging: its rules are being judged. False while it waits for what
+	// they read to be current; Waiting says for what.
+	Judging bool
+	Waiting string
+	// Notifies: it sends notifications. False where alerts are recorded only.
+	Notifies bool
+	// Rules names the rules it judges.
+	Rules []string
+}
+
+// Status reports what the engine does at now. It asks the gate itself, so
+// the answer is not half a minute old.
+func (e *Engine) Status(now time.Time) Status {
+	st := Status{Running: true, Judging: true, Notifies: e.notifier != nil}
+	for _, r := range e.rules {
+		st.Rules = append(st.Rules, r.Name())
+	}
+	if e.gate != nil {
+		if current, why := e.gate(now); !current {
+			st.Judging, st.Waiting = false, why
+		}
+	}
+	return st
 }
 
 // NewEngine returns an engine over the given rules. notifier may be nil
@@ -201,6 +250,24 @@ func (e *Engine) Tick() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	now := e.now()
+
+	if e.gate != nil {
+		current, why := e.gate(now)
+		switch {
+		case !current && e.waiting == "":
+			log.Printf("alerts: not judging the rules: %s — the alerts stay as they are", why)
+		case current && e.waiting != "":
+			log.Printf("alerts: judging the rules again")
+		}
+		if !current {
+			if why == "" {
+				why = "what the rules read is not current"
+			}
+			e.waiting = why
+			return nil
+		}
+		e.waiting = ""
+	}
 
 	seen := make(map[ruleKey]Observation)
 	// What a rule could not tell: by (rule, key), and by (rule, device).

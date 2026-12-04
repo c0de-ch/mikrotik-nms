@@ -970,7 +970,7 @@ opens. An alert whose severity rises is notified again at once. Runbooks:
 
 | Method | Path | Role | Description |
 |---|---|---|---|
-| GET | `/alerts` | any | Open alerts plus the ones resolved in the last 7 days: `{alerts: [...], firing, acked, silences: [...], rules: [...], evaluating}`. An alert is `{id, rule, key, device_id?, device_name?, severity, state, first_at, last_at, last_notified_at?, resolved_at?, acked_by?, acked_at?, confirmed, summary, facts?, runbook_url, silenced}`; `severity` ∈ `info`/`warning`/`critical`, `state` ∈ `firing`/`acked`/`resolved`. `evaluating` is false on an instance that polls nothing. |
+| GET | `/alerts` | any | Open alerts plus the ones resolved in the last 7 days: `{alerts: [...], firing, acked, silences: [...], rules: [...], evaluating, evaluation}`. An alert is `{id, rule, key, device_id?, device_name?, severity, state, first_at, last_at, last_notified_at?, resolved_at?, acked_by?, acked_at?, confirmed, summary, facts?, runbook_url, silenced}`; `severity` ∈ `info`/`warning`/`critical`, `state` ∈ `firing`/`acked`/`resolved`. `evaluating`: the rules are being judged on this instance now. `evaluation` says where and how — `{mode, judging, waiting, notifies, edges?, not_judged?}`: `mode` is `polling` (this instance reads the devices: every rule is judged here and it sends the notifications), `fed` (edges send it what they read: the rules whose inputs travel in the stream are judged here, **nothing is sent from here** — the instance that reads the devices notifies — and `not_judged` names the rules left to that instance, whose alerts stay here as they are) or `off` (a copy of a database that nothing feeds: nothing is judged). On a fed instance `judging` is false, with `waiting` saying why in words, while the records of an edge that sends are more than two minutes old — the edge is silent, or a backlog is being caught up: no alert is opened or resolved until they are current again. |
 | POST | `/alerts/{id}/ack` | admin | Acknowledge a firing alert: it stays open and resolves by itself, but is no longer re-notified. `409` when it is not open. |
 | POST | `/alerts/silences` | admin | Body `{scope: "device"\|"rule"\|"site", target, hours: 1…720, reason?}` (`target` is a device id or a rule name; none for `site`). A silence stops notifications, never the alert; when it ends, whatever still fires is announced. `201` with the silence. |
 | DELETE | `/alerts/silences/{id}` | admin | End a silence now. `204`. |
@@ -1403,9 +1403,14 @@ actions are unaffected.
 pending, oldest_pending, keeping, central_url}` — and, where it takes its
 configuration from central, `config` — `{from_central, revision,
 applied_at}` —; on central `streams` — `[{edge_id, epoch, applied_seq,
-updated_at, age_seconds}]` (`age_seconds`: how long ago the stream last
-moved, on the server's clock; the UI warns when an edge has been quiet for
-more than two minutes) — and `config_given` — `[{edge_id, have, current,
+updated_at, age_seconds, observed_through?, behind_seconds?}]`
+(`age_seconds`: how long ago the stream last moved, on the server's clock;
+the UI warns when an edge has been quiet for more than two minutes.
+`observed_through`: when the newest record applied was read on the edge,
+and `behind_seconds` how long ago that is — a backlog that is being caught
+up moves the stream and is still behind; central judges its alert rules
+only while this is under two minutes. Both are absent until a batch has
+said) — and `config_given` — `[{edge_id, have, current,
 in_sync, asked_at, age_seconds}]`: what each edge that takes its
 configuration from here had when it last asked (an edge that decides its own
 never asks and is not listed; the UI says so, because an edit made on

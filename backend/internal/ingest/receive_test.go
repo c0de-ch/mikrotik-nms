@@ -233,3 +233,106 @@ func TestReceiveStampsWithTheTimeOfTheRead(t *testing.T) {
 		t.Errorf("loop event stamped %q, want the read's time %s", got, readAt.UTC().Format("2006-01-02 15:04:05"))
 	}
 }
+
+// observedThrough is how recent the stream's records are, as stored.
+func observedThrough(t *testing.T, s *Sink, stream Stream) time.Time {
+	t.Helper()
+	streams, err := queries.ListEdgeStreams(s.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, st := range streams {
+		if st.EdgeID == stream.Edge && st.Epoch == stream.Epoch {
+			return st.ObservedThrough
+		}
+	}
+	t.Fatalf("no stream %+v", stream)
+	return time.Time{}
+}
+
+// With each batch central notes how recent the records are it has now —
+// when the newest of them was read on the edge. That is what tells a stream
+// that keeps up from one that is being caught up: a backlog is applied now
+// and shows the past.
+func TestReceiveNotesHowRecentTheRecordsAre(t *testing.T) {
+	s := central(t)
+	now := time.Unix(1_767_700_000, 0).UTC()
+	readAt := func(o edgeproto.Observation, at time.Time) edgeproto.Observation {
+		o.ObservedAt = at
+		return o
+	}
+
+	// A backlog: read an hour ago, applied now. The newest of the batch
+	// counts, wherever it stands in it.
+	hourAgo := now.Add(-time.Hour)
+	batch := numbered(t, 1, readAt(linkDown("ether1"), hourAgo.Add(20*time.Second)), readAt(ping("isp"), hourAgo.Add(40*time.Second)),
+		readAt(linkDown("ether2"), hourAgo.Add(30*time.Second)))
+	if _, err := s.Receive(context.Background(), k1m, 0, batch, now); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := observedThrough(t, s, k1m), hourAgo.Add(40*time.Second); !got.Equal(want) {
+		t.Fatalf("after a backlog batch the stream is observed through %v, want %v — when its newest record was read, not when it arrived", got, want)
+	}
+
+	// The batch again changes nothing: its records arrived before.
+	if _, err := s.Receive(context.Background(), k1m, 0, batch, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := observedThrough(t, s, k1m), hourAgo.Add(40*time.Second); !got.Equal(want) {
+		t.Errorf("a batch that arrived before moved it to %v", got)
+	}
+
+	// A record that waited longer than those before it takes nothing away.
+	if _, err := s.Receive(context.Background(), k1m, 3, numbered(t, 4, readAt(linkDown("ether3"), hourAgo.Add(-time.Hour))), now); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := observedThrough(t, s, k1m), hourAgo.Add(40*time.Second); !got.Equal(want) {
+		t.Errorf("an older record moved it back to %v", got)
+	}
+
+	// A record from a clock that runs ahead does not make the stream more
+	// recent than this clock: a backlog must not look like news.
+	if _, err := s.Receive(context.Background(), k1m, 4, numbered(t, 5, readAt(linkDown("ether4"), now.Add(3*time.Hour))), now.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := observedThrough(t, s, k1m), now.Add(2*time.Second); !got.Equal(want) {
+		t.Errorf("a record dated three hours ahead: observed through %v, want this clock's %v", got, want)
+	}
+
+	// A record that is set aside is a record of the stream all the same:
+	// what the edge read then has arrived.
+	other := Stream{Edge: "site2", Epoch: "epoch-1"}
+	if _, err := s.Receive(context.Background(), other, 0, numbered(t, 1, readAt(ping("deleted-target"), now.Add(-5*time.Second))), now); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := observedThrough(t, s, other), now.Add(-5*time.Second); !got.Equal(want) {
+		t.Errorf("a quarantined record: observed through %v, want %v", got, want)
+	}
+	// And another stream's records do not move this one's.
+	if got, want := observedThrough(t, s, k1m), now.Add(2*time.Second); !got.Equal(want) {
+		t.Errorf("another edge's batch moved k1m's to %v", got)
+	}
+}
+
+// A batch that fails leaves the stream as recent as it was: nothing of it
+// is stored.
+func TestAFailedBatchDoesNotMakeTheStreamMoreRecent(t *testing.T) {
+	s := central(t)
+	now := time.Unix(1_767_700_000, 0).UTC()
+	first := linkDown("ether1")
+	first.ObservedAt = now.Add(-10 * time.Minute)
+	if _, err := s.Receive(context.Background(), k1m, 0, numbered(t, 1, first), now); err != nil {
+		t.Fatal(err)
+	}
+	// Numbers that do not grow: the batch is refused whole.
+	late := linkDown("ether2")
+	late.ObservedAt = now
+	bad := numbered(t, 2, late, late)
+	bad[1].Seq = 2
+	if _, err := s.Receive(context.Background(), k1m, 1, bad, now); err == nil {
+		t.Fatal("a batch whose numbers do not grow was accepted")
+	}
+	if got, want := observedThrough(t, s, k1m), now.Add(-10*time.Minute); !got.Equal(want) {
+		t.Errorf("a refused batch moved the stream to %v, want %v", got, want)
+	}
+}

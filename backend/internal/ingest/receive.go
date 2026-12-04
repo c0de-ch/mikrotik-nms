@@ -56,7 +56,8 @@ var ErrBadBatch = errors.New("ingest: the batch's sequence numbers do not grow")
 // In one transaction it reads how far the stream is applied; refuses the
 // batch with a *BehindError when that is less than after; skips the records
 // at or below it — they arrived before —; applies the others in order;
-// and stores the new point. So a batch is applied whole or not at all, and
+// and stores the new point, with when the newest of them was read (how
+// recent central's picture of that edge is, queries.SetStreamObserved). So a batch is applied whole or not at all, and
 // applying it twice changes nothing. Once committed, the notices of what was
 // applied are published.
 //
@@ -85,6 +86,7 @@ func (s *Sink) Receive(ctx context.Context, stream Stream, after int64, batch []
 		return was, &BehindError{Stream: stream, Applied: was, After: after}
 	}
 	var notices []Notice
+	var observed time.Time // when the newest of the records applied was read
 	last, prev := was, int64(0)
 	for i, r := range batch {
 		if i > 0 && r.Seq <= prev {
@@ -99,10 +101,22 @@ func (s *Sink) Receive(ctx context.Context, stream Stream, after int64, batch []
 			return was, err
 		}
 		notices = append(notices, n...)
+		if at := r.Record.ObservedAt; at.After(observed) {
+			observed = at
+		}
 		last = r.Seq
 	}
 	if last > was {
 		if err := queries.SetStreamApplied(own, stream.Edge, stream.Epoch, last, now); err != nil {
+			return was, fmt.Errorf("ingest: stream of %s: %w", stream.Edge, err)
+		}
+		// How recent the picture is that the stream has given central — by
+		// the edge's clock, but never ahead of this one: a clock that runs
+		// fast must not make a backlog look like news.
+		if observed.After(now) {
+			observed = now
+		}
+		if err := queries.SetStreamObserved(own, stream.Edge, stream.Epoch, observed); err != nil {
 			return was, fmt.Errorf("ingest: stream of %s: %w", stream.Edge, err)
 		}
 	}

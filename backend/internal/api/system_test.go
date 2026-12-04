@@ -78,6 +78,23 @@ func TestSystemShowsTheEdgeLink(t *testing.T) {
 	if age, _ := st["age_seconds"].(float64); age < 90 || age > 100 {
 		t.Errorf("age_seconds = %v, want the 90 s since the stream moved", st["age_seconds"])
 	}
+	// How recent its records are is not known until a batch says.
+	if st["observed_through"] != nil || st["behind_seconds"] != nil {
+		t.Errorf("a stream no record has said it of shows observed_through %v, behind_seconds %v", st["observed_through"], st["behind_seconds"])
+	}
+	read := time.Now().Add(-40 * time.Second).Truncate(time.Second)
+	if err := queries.SetStreamObserved(db, "k1m", "epoch-1", read); err != nil {
+		t.Fatal(err)
+	}
+	link, _ = systemInfo(t, s)["edge_link"].(map[string]any)
+	streams, _ = link["streams"].([]any)
+	st, _ = streams[0].(map[string]any)
+	if st["observed_through"] != read.UTC().Format(time.RFC3339) {
+		t.Errorf("observed_through = %v, want %s", st["observed_through"], read.UTC().Format(time.RFC3339))
+	}
+	if behind, _ := st["behind_seconds"].(float64); behind < 40 || behind > 50 {
+		t.Errorf("behind_seconds = %v, want the 40 s since its newest record was read", st["behind_seconds"])
+	}
 	// A stream stamped ahead of this clock is not of a negative age.
 	if err := queries.SetStreamApplied(db, "k1m", "epoch-1", 43, time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)

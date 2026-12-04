@@ -90,6 +90,11 @@ type Server struct {
 	// this instance last had (central only; nil = not wired).
 	edgeConfigAsked func() []edgehub.ConfigAsked
 
+	// alertStatus says what this instance's alert engine does (the poller
+	// manager's; nil = not wired, and the alerts page goes by the polling
+	// mode alone).
+	alertStatus func(now time.Time) alerts.Status
+
 	// flowCache holds aggregated flow rows of recent /flows/* queries;
 	// cleared by every flow admin write (see flowChanged).
 	flowCache flowAggCache
@@ -117,6 +122,13 @@ type flowSource interface {
 
 // Option adjusts the server NewRouter builds.
 type Option func(*Server)
+
+// WithAlertStatus tells the API what this instance's alert engine does
+// (poller.Manager.AlertStatus): GET /alerts says whether the rules are judged
+// here, and why not when they are not.
+func WithAlertStatus(status func(now time.Time) alerts.Status) Option {
+	return func(s *Server) { s.alertStatus = status }
+}
 
 // WithEdgeConfigStatus tells the API what each edge that takes its
 // configuration from this instance last had (edgehub.Handler.ConfigAsked):

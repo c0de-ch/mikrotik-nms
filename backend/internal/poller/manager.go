@@ -39,6 +39,9 @@ type Manager struct {
 	// remotePorts, on an instance that reads no devices, is the live port
 	// rates its edges send (nil on one that reads them itself).
 	remotePorts *RemotePorts
+	// alerts is this instance's alert engine (newAlertEngine), built in
+	// NewManager because the API asks what it does; nil where none runs.
+	alerts *alerts.Engine
 
 	// flows is the NetFlow/IPFIX/sFlow collector (disabled unless
 	// MIKROTIK_NMS_FLOW_LISTEN is set), built in NewManager for the same
@@ -242,6 +245,7 @@ func NewManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cfg *config.Config
 		// sends, the hourly rollup's watermark this instance's.
 		m.remotePorts = NewRemotePorts(db, hub, m.clock, m.portStats.RolledThrough)
 	}
+	m.alerts = m.newAlertEngine()
 	// The CPU samples, built on the seams: they go into the recorder above,
 	// the post-poll one follows the collector's counter reads, and a panic in
 	// a sample closes the device's pooled session.
@@ -293,6 +297,48 @@ func (m *Manager) LatestCPU() map[string]CPUReading {
 // after NewManager) for the API's snapshot and history endpoints.
 func (m *Manager) PortStats() *PortStatsCollector {
 	return m.portStats
+}
+
+// newAlertEngine builds the alert engine of this instance. The rules read
+// the database only, so they are judged wherever what they read is kept
+// current:
+//
+//   - where the devices are read (MIKROTIK_NMS_POLLERS=local): every rule,
+//     and the notifications are sent from here;
+//   - on a central that edges feed (polling off, MIKROTIK_NMS_EDGE_TOKENS):
+//     the rules whose inputs travel in the stream (alerts.FedRules), only
+//     while the edges' records are current (alerts.FedBy), and nothing is
+//     sent — the instance that reads the devices judges the same rules and
+//     notifies, and two instances must not page for one condition;
+//   - nowhere else (nil): on a copy of a database that nothing feeds, the
+//     rows are as old as the copy, and stale rows must not page anyone.
+func (m *Manager) newAlertEngine() *alerts.Engine {
+	var engine *alerts.Engine
+	switch {
+	case m.cfg.PollersEnabled():
+		engine = alerts.NewEngine(m.db, alerts.NewNotifier(m.db, m.cfg.Mailer()), alerts.DefaultRules(m.db)...)
+	case len(m.cfg.EdgeTokens) > 0:
+		edges := make([]string, 0, len(m.cfg.EdgeTokens))
+		for edge := range m.cfg.EdgeTokens {
+			edges = append(edges, edge)
+		}
+		engine = alerts.NewEngine(m.db, nil, alerts.FedRules(m.db)...).UseGate(alerts.FedBy(m.db, edges))
+	default:
+		return nil
+	}
+	engine.OnChange = func() {
+		m.hub.Publish(alerts.Topic, map[string]any{"at": time.Now().UTC().Format(time.RFC3339)})
+	}
+	return engine
+}
+
+// AlertStatus says what this instance's alert engine does at now: the zero
+// Status where none runs.
+func (m *Manager) AlertStatus(now time.Time) alerts.Status {
+	if m.alerts == nil {
+		return alerts.Status{}
+	}
+	return m.alerts.Status(now)
 }
 
 // PortSource is what serves this instance's live port rates: its own
@@ -352,11 +398,18 @@ func (m *Manager) Start() {
 
 	if !m.cfg.PollersEnabled() {
 		log.Println("poller: device polling is off (MIKROTIK_NMS_POLLERS=off) — only the central jobs run: rollups, retention, the topology pass, the flow points and address plan")
+		if m.alerts != nil {
+			log.Println("poller: the alert rules are judged here from what the edges send, while their records are current; notifications are sent by the instance that reads the devices")
+		}
 		// The map's link rates, from what the edges send: no device is
 		// read for them, and nothing is published while nobody watches.
 		liveTraffic := NewLiveTrafficCollector(m.db, m.remotePorts, m.hub)
 		liveTraffic.UseCadence(m.cadence)
 		go liveTraffic.Run(ctx)
+		// The alert rules, where edges feed this instance (newAlertEngine).
+		if m.alerts != nil {
+			go m.alerts.Run(ctx.Done())
+		}
 		return
 	}
 
@@ -436,14 +489,8 @@ func (m *Manager) Start() {
 	go m.audit.Run(ctx)
 
 	// Alerting reads what the loops above store — it never contacts a
-	// device — and only runs here, on an instance that polls: on a copy of a
-	// database nothing refreshes device status, and stale rows must not page
-	// anyone.
-	alertEngine := alerts.NewEngine(m.db, alerts.NewNotifier(m.db, m.cfg.Mailer()), alerts.DefaultRules(m.db)...)
-	alertEngine.OnChange = func() {
-		m.hub.Publish(alerts.Topic, map[string]any{"at": time.Now().UTC().Format(time.RFC3339)})
-	}
-	go alertEngine.Run(ctx.Done())
+	// device (newAlertEngine).
+	go m.alerts.Run(ctx.Done())
 
 	log.Println("poller: started all pollers")
 }

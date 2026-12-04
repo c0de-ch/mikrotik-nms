@@ -9,6 +9,15 @@ notification channels once, again every 4 hours until someone acknowledges
 it, and once more when it resolves. A silence stops the notifications, not
 the alert.
 
+Where the devices are read by one instance and shown by another (an edge
+that feeds a central), both judge the rules: the edge all of them, the
+central those whose inputs it is sent — its alerts page says which it leaves
+to the edge. **Only the instance that reads the devices notifies**; the
+central records. While the edge's records are more than two minutes old —
+the edge is silent, or the central is catching up on what the edge kept — the
+central judges nothing: its alerts stay as they are, and the page says what
+it is waiting for.
+
 ## device_unreachable
 
 **Fires when** the liveness check (a TCP connect to the device's API port

@@ -123,3 +123,113 @@ func TestHoldsNothingFor(t *testing.T) {
 		t.Error("a database with a device holds nothing for k1m")
 	}
 }
+
+// How recent a stream's records are is noted with the batch that brought
+// them, never moves back, and is unknown — the zero time — for a stream no
+// record has said it of (one the release before opened).
+func TestStreamObservedThrough(t *testing.T) {
+	db := dbtest.Open(t)
+	at := time.Unix(1_767_700_000, 0).UTC()
+	if _, err := OpenStream(db, "k1m", "e1", at); err != nil {
+		t.Fatal(err)
+	}
+	observed := func() time.Time {
+		t.Helper()
+		streams, err := ListEdgeStreams(db)
+		if err != nil || len(streams) != 1 {
+			t.Fatalf("streams = %+v (%v)", streams, err)
+		}
+		return streams[0].ObservedThrough
+	}
+	if got := observed(); !got.IsZero() {
+		t.Fatalf("a stream nothing was said of is observed through %v, want the zero time", got)
+	}
+	// The zero time says nothing.
+	if err := SetStreamObserved(db, "k1m", "e1", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := observed(); !got.IsZero() {
+		t.Fatalf("the zero time was stored as %v", got)
+	}
+	var unsaid bool
+	if err := db.QueryRow(`SELECT observed_through IS NULL FROM edge_streams WHERE edge_id = 'k1m' AND epoch = 'e1'`).Scan(&unsaid); err != nil || !unsaid {
+		t.Fatalf("after the zero time the column is set (NULL: %v, %v); want it left unsaid", unsaid, err)
+	}
+	if err := SetStreamObserved(db, "k1m", "e1", at.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if got := observed(); !got.Equal(at.Add(time.Minute)) {
+		t.Fatalf("observed through %v, want %v", got, at.Add(time.Minute))
+	}
+	// A record read earlier takes nothing away.
+	if err := SetStreamObserved(db, "k1m", "e1", at); err != nil {
+		t.Fatal(err)
+	}
+	if got := observed(); !got.Equal(at.Add(time.Minute)) {
+		t.Errorf("an earlier record moved it back to %v", got)
+	}
+	// A later one moves it on.
+	if err := SetStreamObserved(db, "k1m", "e1", at.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if got := observed(); !got.Equal(at.Add(2 * time.Minute)) {
+		t.Fatalf("a later record left it at %v, want %v", got, at.Add(2*time.Minute))
+	}
+	if err := SetStreamObserved(db, "k1m", "e1", at.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	// Another stream's is its own.
+	if err := SetStreamObserved(db, "k1m", "e2", at.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if got := observed(); !got.Equal(at.Add(2 * time.Minute)) {
+		t.Errorf("another epoch's records moved it to %v", got)
+	}
+}
+
+// A copy of an edge's database is as recent as the newest record its outbox
+// kept — and never more recent than the clock that adopts it.
+func TestAdoptedCopyIsAsRecentAsItsOutbox(t *testing.T) {
+	kept := time.Unix(1_767_700_000, 0).UTC()
+	for name, tc := range map[string]struct {
+		adoptedAt time.Time
+		want      time.Time
+	}{
+		"adopted ten minutes after the copy": {kept.Add(10 * time.Minute), kept},
+		"the edge's clock runs ahead":        {kept.Add(-time.Minute), kept.Add(-time.Minute)},
+	} {
+		db := dbtest.Open(t)
+		if _, err := EnsureOutbox(db, "k1m", func() string { return "epoch-1" }); err != nil {
+			t.Fatal(err)
+		}
+		if err := AppendOutbox(db, [][]byte{[]byte("r")}, kept.Add(-time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		if err := AppendOutbox(db, [][]byte{[]byte("r")}, kept); err != nil {
+			t.Fatal(err)
+		}
+		stream, adopted, err := AdoptCopiedOutbox(db, tc.adoptedAt)
+		if err != nil || !adopted {
+			t.Fatalf("%s: adopted %v, %v", name, adopted, err)
+		}
+		streams, err := ListEdgeStreams(db)
+		if err != nil || len(streams) != 1 {
+			t.Fatalf("%s: streams = %+v (%v)", name, streams, err)
+		}
+		if got := streams[0].ObservedThrough; !got.Equal(tc.want) || !stream.ObservedThrough.Equal(tc.want) {
+			t.Errorf("%s: observed through %v (returned %v), want %v", name, got, stream.ObservedThrough, tc.want)
+		}
+	}
+	// An outbox whose records were all trimmed says nothing of how recent
+	// the copy is.
+	db := dbtest.Open(t)
+	if _, err := EnsureOutbox(db, "k1m", func() string { return "epoch-1" }); err != nil {
+		t.Fatal(err)
+	}
+	if _, adopted, err := AdoptCopiedOutbox(db, kept); err != nil || !adopted {
+		t.Fatalf("an empty outbox: adopted %v, %v", adopted, err)
+	}
+	if streams, _ := ListEdgeStreams(db); len(streams) != 1 || !streams[0].ObservedThrough.IsZero() {
+		t.Errorf("an empty outbox: streams = %+v, want one observed through nothing", streams)
+	}
+}
