@@ -94,3 +94,10 @@ export function configAuthority(sys: Pick<SystemInfo, "pollers" | "edge_link">):
   if (sending.size === 0) return { kind: "here" };
   return { kind: "edges-own", edges: [...sending].sort((a, b) => a.localeCompare(b)) };
 }
+
+// Whether a device action — an audit, a diagnose pass — can be asked for on
+// this instance at all: it reads the devices itself, or its edge does and
+// runs them for it. A backend from before the field: by the polling mode.
+export function deviceActionsRun(h: { pollers: "local" | "off"; actions?: "here" | "edge" | "none" }): boolean {
+  return (h.actions ?? (h.pollers === "off" ? "none" : "here")) !== "none";
+}

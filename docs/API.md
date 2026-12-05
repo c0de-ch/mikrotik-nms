@@ -1398,6 +1398,48 @@ table import and restore — with `409` and `code: "managed_by_central"`: the
 change is made on central. Reads, run-now probes, audits and firmware
 actions are unaffected.
 
+**Device actions.** An edge that takes its configuration from central also
+runs the device actions asked on central (see "Device actions on an instance
+that reads no devices" below). It asks for them and central holds the
+question open:
+
+| Method | Path | Answer |
+|---|---|---|
+| GET | `/api/edge/v1/actions?wait=<seconds, at most 25>` | `200 {"actions": [{"id", "method", "path", "query"?, "content_type"?, "body"? (base64), "user", "role", "auth_time"?, "timeout_s"}]}` as soon as one is asked for; `204` — nothing was asked within `wait`; `409` — central is configured with more than one edge and hands its device actions to none. |
+| POST | `/api/edge/v1/actions/result` | Body `{"id", "status", "content_type"?, "retry_after"?, "body"? (base64)}` — the edge's API's answer to that action. `204` — passed on to the browser that asked; `404` — nobody waits for it any more (central gave up, or was restarted). |
+
+An action is a request of the browsers' API. The edge runs it through its
+own API with the user and role central names, and only if it is one of the
+device actions: any other request is answered `404` with
+`code: "not_relayed"` and not run. Nothing is stored on either side: an
+action whose edge is away, or whose central restarts, fails, and is asked
+again by whoever wanted it. The edge takes actions over https only, or from
+its own host.
+
+### Device actions on an instance that reads no devices
+
+Some requests can only be answered by the instance that reads the devices:
+`GET /devices/{id}/addresses`, `GET /connectivity/prober`,
+`POST /connectivity/targets/{id}/run`, `…/traceroute`,
+`POST /connectivity/speedtests/{id}/run`, `POST /devices/{id}/hardening/test`
+and `POST /devices/{id}/hygiene/audit|diagnose`. On a central whose edge takes
+its configuration from it, central hands such a request to the edge and
+answers with the edge's answer — the same status, body and `Retry-After` the
+edge's own API would give. Two answers are central's own:
+
+| Status | `code` | Meaning |
+|---|---|---|
+| `503` | `edge_away` | The edge that reads the devices is not connected to this instance (or too many actions wait for it). `Retry-After` says when to try again. |
+| `504` | `edge_timeout` | The edge did not answer within 20 s. It may still finish what was asked. |
+
+A measurement an action takes (a ping sample, a traceroute, a speed sample)
+is stored by the edge and reaches central in its stream a moment later; the
+WebSocket notice (`connectivity.sample`, …) follows then. On a central whose
+edge decides its own configuration these requests answer `503` as before.
+`GET /system` says which it is: `device_actions` is `here` (this instance
+reads the devices), `edge` or `none`, and `edge_link.actions` —
+`{edge_id, connected}` — names the edge.
+
 `GET /system` (any logged-in user) shows where the link stands as
 `edge_link`: on an edge `outbox` — `{edge_id, epoch, acked_seq, last_seq,
 pending, oldest_pending, keeping, central_url}` — and, where it takes its

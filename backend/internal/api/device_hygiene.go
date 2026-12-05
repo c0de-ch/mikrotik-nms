@@ -86,8 +86,12 @@ type snapshotInfo struct {
 
 // deviceHygiene is GET /devices/{id}/hygiene.
 type deviceHygiene struct {
-	// Pollers is this instance's polling mode: with "off" no pass ever runs.
+	// Pollers is this instance's polling mode.
 	Pollers string `json:"pollers"`
+	// Actions says where a pass asked for here runs: "here", on the "edge"
+	// that reads the devices for this instance, or "none" — no pass can be
+	// asked for.
+	Actions string `json:"actions"`
 	// Running is the kind of pass in progress ("" = none).
 	Running  string        `json:"running"`
 	Audit    passState     `json:"audit"`
@@ -122,6 +126,23 @@ func (s *Server) availableAt(deviceID, kind string, now time.Time) *time.Time {
 	return &next
 }
 
+// runningPassFor is how long a pass that was stored as started and never
+// as finished is taken to be running still: longer than any pass takes.
+const runningPassFor = 30 * time.Minute
+
+// storedRunningPass is the kind of pass the database holds as running on
+// the device ("" = none): on an instance that does not run the passes
+// itself, the edge's start of one arrives in its stream and its end later.
+func (s *Server) storedRunningPass(deviceID string, now time.Time) string {
+	for _, kind := range []string{queries.AuditKindDiagnose, queries.AuditKindAudit} {
+		last, err := queries.LatestAuditRun(s.db, deviceID, kind)
+		if err == nil && last != nil && last.Status == queries.AuditRunning && now.Sub(last.StartedAt) < runningPassFor {
+			return kind
+		}
+	}
+	return ""
+}
+
 // handleDeviceHygiene — GET /devices/{id}/hygiene
 func (s *Server) handleDeviceHygiene(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
@@ -130,8 +151,12 @@ func (s *Server) handleDeviceHygiene(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now()
 	out := deviceHygiene{Pollers: s.pollersMode(), Findings: []queries.DeviceFinding{}}
+	out.Actions, _, _ = s.deviceActions()
 	if s.auditor != nil {
 		out.Running = s.auditor.Running(id)
+	} else {
+		// The passes run elsewhere: what is running is what was stored of it.
+		out.Running = s.storedRunningPass(id, now)
 	}
 	for _, k := range []struct {
 		kind  string

@@ -11,6 +11,7 @@ import { api, type Device, type DeviceFinding, type DeviceHygiene, type HygieneP
 import { fmtAgo, fmtIn, fmtStamp, isPollingPaused } from "@/lib/device-load";
 import { cn } from "@/lib/utils";
 import { FINDING_SEVERITY, HygieneFindingItem, passReason, passSummary } from "./hygiene";
+import { deviceActionsRun } from "@/lib/edge-link";
 
 // Findings: what the NMS found on the device.
 //
@@ -51,7 +52,7 @@ function blockedReason(
   hygiene: DeviceHygiene,
   now: number,
 ): string {
-  if (hygiene.pollers === "off") return "Polling is off on this instance: no device is read.";
+  if (!deviceActionsRun(hygiene)) return "Polling is off on this instance: no device is read.";
   if (isPollingPaused(device, now)) return "Polling is paused for this device. Resume it to run a pass.";
   if (hygiene.running) return `${hygiene.running === "audit" ? "An audit" : "A diagnose pass"} is running on this device.`;
   if (device.status !== "online") return "The device is not reachable right now.";
@@ -226,7 +227,7 @@ export function FindingsCard({ device, token, isAdmin, hygiene, hygieneError, on
                       ? undefined
                       : Number.isFinite(nextAudit) && now
                         ? `next ${fmtIn(nextAudit, now)}`
-                        : hygiene.pollers === "off"
+                        : !deviceActionsRun(hygiene)
                           ? "none scheduled: polling is off"
                           : undefined
                   }
@@ -257,7 +258,7 @@ export function FindingsCard({ device, token, isAdmin, hygiene, hygieneError, on
                 <p className="mt-3 text-sm text-muted-foreground">
                   {audited
                     ? "The last audit found nothing on this device that costs CPU or is unsafe."
-                    : hygiene.pollers === "off"
+                    : !deviceActionsRun(hygiene)
                       ? "Not audited: polling is off on this instance."
                       : "Not audited yet. The first audit runs a few minutes after the device is reachable and its CPU is calm."}
                 </p>

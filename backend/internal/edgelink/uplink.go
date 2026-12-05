@@ -80,6 +80,9 @@ type Uplink struct {
 	// (config.go); configChanged is told what each snapshot changed.
 	followConfig  bool
 	configChanged func(queries.ConfigChange)
+	// runAction runs a device action central hands this edge (actions.go;
+	// nil: none is asked for).
+	runAction ActionRunner
 	// sleep waits d or until ctx is done (false then); a test seam.
 	sleep func(ctx context.Context, d time.Duration) bool
 }

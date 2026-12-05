@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"database/sql"
 	"log"
 	"net/http"
@@ -89,6 +90,15 @@ type Server struct {
 	// edgeConfigAsked says what each edge that takes its configuration from
 	// this instance last had (central only; nil = not wired).
 	edgeConfigAsked func() []edgehub.ConfigAsked
+
+	// The relay of device actions (relayed.go): edgeActions is central's
+	// side — the edge that runs them (nil: not wired) —; mux this router and
+	// actions the routes that are device actions, for an edge that runs its
+	// central's (ServeRelayed), which relayedEntry is handed.
+	edgeActions  EdgeActions
+	mux          chi.Router
+	actions      map[string]bool
+	relayedEntry func(run func(ctx context.Context, a edgehub.Action) edgehub.ActionResult)
 
 	// alertStatus says what this instance's alert engine does (the poller
 	// manager's; nil = not wired, and the alerts page goes by the polling
@@ -218,7 +228,9 @@ func NewRouter(db *sql.DB, hub *ws.Hub, cfg *config.Config, pool *routeros.Pool,
 
 		// Authenticated endpoints
 		r.Group(func(r chi.Router) {
-			r.Use(auth.RequireAuth(cfg.JWTSecret, s.userSession))
+			// A browser's token — or, for an action central handed this
+			// edge, the user central vouches for (requireAuth).
+			r.Use(s.requireAuth)
 
 			r.Post("/auth/logout", s.handleLogout)
 			r.Get("/auth/me", s.handleMe)
@@ -254,7 +266,8 @@ func NewRouter(db *sql.DB, hub *ws.Hub, cfg *config.Config, pool *routeros.Pool,
 			r.Get("/devices/{id}/live-limits", s.handleDeviceLiveLimits)
 			r.Get("/devices/{id}/load", s.handleDeviceLoad)
 			r.Get("/devices/{id}/neighbors", s.handleListNeighbors)
-			r.Get("/devices/{id}/addresses", s.handleDeviceAddresses)
+			// A live read of the device: a device action (relayed.go).
+			s.action(r, http.MethodGet, "/devices/{id}/addresses", s.handleDeviceAddresses)
 			r.Get("/devices/{id}/audit", s.handleDeviceAudit)
 			r.Get("/devices/{id}/findings", s.handleListDeviceFindings)
 			// The hygiene audit and the diagnose pass: what they found.
@@ -280,10 +293,10 @@ func NewRouter(db *sql.DB, hub *ws.Hub, cfg *config.Config, pool *routeros.Pool,
 				// The plan that moves a device to its own account over
 				// pinned API-SSL: text for the operator, nothing is sent.
 				r.Get("/devices/{id}/hardening", s.handleDeviceHardening)
-				r.Post("/devices/{id}/hardening/test", s.handleTestHardenedLogin)
+				s.action(r, http.MethodPost, "/devices/{id}/hardening/test", s.handleTestHardenedLogin)
 				// "Audit now" / "Diagnose now": one of each per device and hour.
-				r.Post("/devices/{id}/hygiene/audit", s.handleAuditNow)
-				r.Post("/devices/{id}/hygiene/diagnose", s.handleDiagnoseNow)
+				s.action(r, http.MethodPost, "/devices/{id}/hygiene/audit", s.handleAuditNow)
+				s.action(r, http.MethodPost, "/devices/{id}/hygiene/diagnose", s.handleDiagnoseNow)
 				r.Get("/discovery/deep", s.handleDeepScan)
 			})
 
@@ -344,7 +357,8 @@ func NewRouter(db *sql.DB, hub *ws.Hub, cfg *config.Config, pool *routeros.Pool,
 			r.Get("/connectivity/targets", s.handleListPingTargets)
 			r.Get("/connectivity/targets/{id}/samples", s.handleGetPingSamples)
 			r.Get("/connectivity/targets/{id}/traceroutes", s.handleListTracerouteRuns)
-			r.Get("/connectivity/prober", s.handleProberState)
+			// Whether the host that pings can: the one that reads the devices.
+			s.action(r, http.MethodGet, "/connectivity/prober", s.handleProberState)
 			r.Get("/connectivity/clients/{mac}/timeline", s.handleClientTimeline)
 			r.Get("/connectivity/speedtests", s.handleListSpeedTests)
 			r.Get("/connectivity/speedtests/{id}/samples", s.handleGetSpeedSamples)
@@ -353,12 +367,12 @@ func NewRouter(db *sql.DB, hub *ws.Hub, cfg *config.Config, pool *routeros.Pool,
 				r.With(s.decidedHere).Post("/connectivity/targets", s.handleCreatePingTarget)
 				r.With(s.decidedHere).Put("/connectivity/targets/{id}", s.handleUpdatePingTarget)
 				r.With(s.decidedHere).Delete("/connectivity/targets/{id}", s.handleDeletePingTarget)
-				r.Post("/connectivity/targets/{id}/run", s.handleRunPingTarget)
-				r.Post("/connectivity/targets/{id}/traceroute", s.handleRunTraceroute)
+				s.action(r, http.MethodPost, "/connectivity/targets/{id}/run", s.handleRunPingTarget)
+				s.action(r, http.MethodPost, "/connectivity/targets/{id}/traceroute", s.handleRunTraceroute)
 				r.With(s.decidedHere).Post("/connectivity/speedtests", s.handleCreateSpeedTest)
 				r.With(s.decidedHere).Put("/connectivity/speedtests/{id}", s.handleUpdateSpeedTest)
 				r.With(s.decidedHere).Delete("/connectivity/speedtests/{id}", s.handleDeleteSpeedTest)
-				r.Post("/connectivity/speedtests/{id}/run", s.handleRunSpeedTest)
+				s.action(r, http.MethodPost, "/connectivity/speedtests/{id}/run", s.handleRunSpeedTest)
 			})
 
 			// VLANs (bridge VLAN table + user-editable labels)
@@ -390,6 +404,10 @@ func NewRouter(db *sql.DB, hub *ws.Hub, cfg *config.Config, pool *routeros.Pool,
 		})
 	})
 
+	s.mux = r
+	if s.relayedEntry != nil {
+		s.relayedEntry(s.ServeRelayed)
+	}
 	return r
 }
 

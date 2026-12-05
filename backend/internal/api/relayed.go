@@ -1,0 +1,280 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/mikrotik-nms/backend/internal/auth"
+	"github.com/mikrotik-nms/backend/internal/edgehub"
+)
+
+// Device actions across the edge link. A request that only the instance
+// that reads the devices can answer — a ping now, a traceroute, a speed
+// test, a device's addresses — is answered there, whichever instance the
+// browser asked:
+//
+//   - a route registered with Server.onEdge is such an action;
+//   - on a central whose edge runs its device actions (the edge takes its
+//     configuration from it and asks for work: edgehub's ActionEdge), the
+//     onEdge middleware hands the request to the edge and gives the browser
+//     the edge's answer, instead of running the handler here, where polling
+//     is off;
+//   - on the edge, ServeRelayed runs such a request through this same
+//     router — every middleware and the handler, as for a browser's — with
+//     the user central vouches for in place of a token.
+//
+// Everywhere else — an instance that reads its own devices, a central whose
+// edge decides for itself — onEdge does nothing and the handler runs here.
+
+// Codes of the answers a central gives for an action its edge could not
+// answer.
+const (
+	// CodeEdgeAway: the edge that reads the devices is not connected.
+	CodeEdgeAway = "edge_away"
+	// CodeEdgeTimeout: it did not answer in time.
+	CodeEdgeTimeout = "edge_timeout"
+	// CodeNotRelayed: an edge's refusal of a relayed request that is no
+	// device action.
+	CodeNotRelayed = "not_relayed"
+)
+
+// EdgeActions is central's side of the relay (edgehub.Handler).
+type EdgeActions interface {
+	ActionEdge() (edge string, takes, connected bool)
+	Do(ctx context.Context, a edgehub.Action) (edgehub.ActionResult, error)
+}
+
+// WithEdgeActions has the device actions of this instance run on the edge
+// that takes them (see above). Wired on a central only.
+func WithEdgeActions(actions EdgeActions) Option {
+	return func(s *Server) { s.edgeActions = actions }
+}
+
+// WithRelayedEntry hands the caller the entry an edge runs central's device
+// actions through (Server.ServeRelayed), once the router is built.
+func WithRelayedEntry(take func(run func(ctx context.Context, a edgehub.Action) edgehub.ActionResult)) Option {
+	return func(s *Server) { s.relayedEntry = take }
+}
+
+// relayedUserKey carries the user of a relayed request. Only ServeRelayed
+// sets it, in process: nothing a client sends can.
+type relayedUserKey struct{}
+
+// requireAuth is the authenticated routes' gate: the token of a browser's
+// request (auth.RequireAuth), or — for a request ServeRelayed built — the
+// user central vouches for.
+func (s *Server) requireAuth(next http.Handler) http.Handler {
+	browser := auth.RequireAuth(s.cfg.JWTSecret, s.userSession)(next)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if u, ok := r.Context().Value(relayedUserKey{}).(*auth.ContextUser); ok && u != nil {
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), auth.UserContextKey, u)))
+			return
+		}
+		browser.ServeHTTP(w, r)
+	})
+}
+
+// action registers a device action: a route that, on a central whose edge
+// runs its actions, is answered by the edge (onEdge), and that an edge runs
+// for its central (ServeRelayed). pattern is relative to /api/v1.
+func (s *Server) action(r chi.Router, method, pattern string, h http.HandlerFunc) {
+	if s.actions == nil {
+		s.actions = map[string]bool{}
+	}
+	s.actions[method+" "+apiPrefix+pattern] = true
+	r.With(s.onEdge).Method(method, pattern, h)
+}
+
+// Where a device action asked of this instance runs.
+const (
+	// ActionsHere: this instance reads the devices itself.
+	ActionsHere = "here"
+	// ActionsOnEdge: on the edge that takes its configuration from here.
+	ActionsOnEdge = "edge"
+	// ActionsNone: nowhere — polling is off and no edge takes actions.
+	ActionsNone = "none"
+)
+
+// deviceActions says where a device action asked of this instance runs,
+// and on which edge when it is one's.
+func (s *Server) deviceActions() (where, edge string, connected bool) {
+	if s.pollersMode() == "local" {
+		return ActionsHere, "", true
+	}
+	if s.edgeActions != nil {
+		if edge, takes, connected := s.edgeActions.ActionEdge(); takes {
+			return ActionsOnEdge, edge, connected
+		}
+	}
+	return ActionsNone, "", false
+}
+
+// apiPrefix is where the browsers' API is mounted.
+const apiPrefix = "/api/v1"
+
+// onEdge hands a device action to the edge that runs them for this
+// instance, and answers with what the edge answered. It does nothing — the
+// handler runs here — where this instance reads its devices itself, where
+// no edge takes actions from it, and for a request that was relayed here.
+func (s *Server) onEdge(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.edgeActions == nil || s.pollersMode() == "local" || r.Context().Value(relayedUserKey{}) != nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		edge, takes, connected := s.edgeActions.ActionEdge()
+		if !takes {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if !connected {
+			w.Header().Set("Retry-After", "15")
+			writeErrorCode(w, http.StatusServiceUnavailable, CodeEdgeAway,
+				"edge "+edge+", which reads the devices, is not connected to this instance: try again once it is")
+			return
+		}
+		user := auth.UserFromContext(r.Context())
+		if user == nil {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, edgehub.MaxActionBody))
+		if err != nil {
+			writeError(w, http.StatusRequestEntityTooLarge, "the request is too large to hand to the edge")
+			return
+		}
+		// The edge's answer may take longer than a browser's request is
+		// given here.
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(edgehub.ActionAnswerTime + 10*time.Second))
+		res, err := s.edgeActions.Do(r.Context(), edgehub.Action{
+			Method: r.Method, Path: r.URL.Path, Query: r.URL.RawQuery,
+			ContentType: r.Header.Get("Content-Type"), Body: body,
+			User: user.Username, Role: user.Role, AuthTime: user.AuthTime,
+		})
+		switch {
+		case errors.Is(err, edgehub.ErrNoActionEdge):
+			next.ServeHTTP(w, r.WithContext(r.Context()))
+			return
+		case errors.Is(err, edgehub.ErrEdgeAway):
+			w.Header().Set("Retry-After", "15")
+			writeErrorCode(w, http.StatusServiceUnavailable, CodeEdgeAway,
+				"edge "+edge+", which reads the devices, is not connected to this instance: try again once it is")
+			return
+		case errors.Is(err, edgehub.ErrNoAnswer):
+			writeErrorCode(w, http.StatusGatewayTimeout, CodeEdgeTimeout,
+				"edge "+edge+", which reads the devices, did not answer in time: it may still finish what was asked")
+			return
+		case errors.Is(err, edgehub.ErrActionsBusy):
+			w.Header().Set("Retry-After", "5")
+			writeErrorCode(w, http.StatusServiceUnavailable, CodeEdgeAway, "too many device actions are waiting for edge "+edge)
+			return
+		case errors.Is(err, edgehub.ErrActionTooLarge):
+			writeError(w, http.StatusRequestEntityTooLarge, "the request is too large to hand to the edge")
+			return
+		case err != nil:
+			// The browser went away, or the action could not be handed over.
+			if r.Context().Err() == nil {
+				writeError(w, http.StatusInternalServerError, "the action could not be handed to edge "+edge)
+			}
+			return
+		}
+		if res.ContentType != "" {
+			w.Header().Set("Content-Type", res.ContentType)
+		}
+		if res.RetryAfter != "" {
+			w.Header().Set("Retry-After", res.RetryAfter)
+		}
+		status := res.Status
+		if status < 100 || status > 599 {
+			status = http.StatusBadGateway
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write(res.Body)
+	})
+}
+
+// maxRelayedAnswer bounds the answer of a relayed action that is kept.
+const maxRelayedAnswer = 8 << 20
+
+// ServeRelayed runs a device action central handed this edge: the request
+// goes through this instance's own router as a browser's would — the role
+// check, the pause and scheduler checks, the handler — with the user
+// central names in place of a token. It runs only what is registered as a
+// device action (Server.action), only on an instance that takes its
+// configuration from central, and only for a role this API knows: anything
+// else is answered with a refusal and not run.
+func (s *Server) ServeRelayed(ctx context.Context, a edgehub.Action) edgehub.ActionResult {
+	refuse := func(status int, code, msg string) edgehub.ActionResult {
+		return edgehub.ActionResult{ID: a.ID, Status: status, ContentType: "application/json",
+			Body: []byte(`{"error":` + strconv.Quote(msg) + `,"code":` + strconv.Quote(code) + `}`)}
+	}
+	if s.cfg == nil || !s.cfg.ConfigFromCentral() || s.mux == nil {
+		return refuse(http.StatusForbidden, CodeNotRelayed, "this instance decides for itself: it runs no actions for another")
+	}
+	if a.Role != "admin" && a.Role != "viewer" {
+		return refuse(http.StatusForbidden, CodeNotRelayed, "the action names no role this instance knows")
+	}
+	rctx := chi.NewRouteContext()
+	if !s.mux.Match(rctx, a.Method, a.Path) || !s.actions[a.Method+" "+rctx.RoutePattern()] {
+		return refuse(http.StatusNotFound, CodeNotRelayed, "this instance runs no such action for central: "+a.Method+" "+a.Path)
+	}
+	target := a.Path
+	if a.Query != "" {
+		target += "?" + a.Query
+	}
+	user := &auth.ContextUser{Username: a.User + " (via central)", Role: a.Role, AuthTime: a.AuthTime}
+	// The request is routed from the top: a routing context the caller's
+	// context may carry (another router's) is not this request's.
+	ctx = context.WithValue(ctx, chi.RouteCtxKey, (*chi.Context)(nil))
+	req, err := http.NewRequestWithContext(context.WithValue(ctx, relayedUserKey{}, user), a.Method, target, bytes.NewReader(a.Body))
+	if err != nil {
+		return refuse(http.StatusBadRequest, CodeNotRelayed, "the action is no request")
+	}
+	if a.ContentType != "" {
+		req.Header.Set("Content-Type", a.ContentType)
+	}
+	rec := &relayedAnswer{header: http.Header{}}
+	s.mux.ServeHTTP(rec, req)
+	if rec.status == 0 {
+		rec.status = http.StatusOK
+	}
+	if rec.overflow {
+		return refuse(http.StatusBadGateway, CodeNotRelayed, "the answer is too large to give central")
+	}
+	return edgehub.ActionResult{ID: a.ID, Status: rec.status, ContentType: rec.header.Get("Content-Type"),
+		RetryAfter: rec.header.Get("Retry-After"), Body: rec.body.Bytes()}
+}
+
+// relayedAnswer keeps what a handler answers a relayed request with.
+type relayedAnswer struct {
+	header   http.Header
+	status   int
+	body     bytes.Buffer
+	overflow bool
+}
+
+func (a *relayedAnswer) Header() http.Header { return a.header }
+
+func (a *relayedAnswer) WriteHeader(status int) {
+	if a.status == 0 {
+		a.status = status
+	}
+}
+
+func (a *relayedAnswer) Write(p []byte) (int, error) {
+	if a.status == 0 {
+		a.status = http.StatusOK
+	}
+	if a.body.Len()+len(p) > maxRelayedAnswer {
+		a.overflow = true
+		return len(p), nil
+	}
+	return a.body.Write(p)
+}

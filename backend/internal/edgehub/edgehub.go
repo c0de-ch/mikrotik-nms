@@ -77,8 +77,8 @@ type Receiver interface {
 	Receive(ctx context.Context, stream ingest.Stream, after int64, batch []ingest.Sequenced, now time.Time) (int64, error)
 }
 
-// Handler serves the edges' paths: RecordsPath, SeedPath, LivePortsPath and
-// ConfigPath.
+// Handler serves the edges' paths: RecordsPath, SeedPath, LivePortsPath,
+// ConfigPath, ActionsPath and ActionResultPath.
 type Handler struct {
 	recv   Receiver
 	tokens map[string]string // edge → token
@@ -94,6 +94,9 @@ type Handler struct {
 	// config remembers what each edge that asks for its configuration last
 	// had (config.go).
 	config configLog
+	// actions is where the device actions central hands its edge wait
+	// (actions.go).
+	actions actionDesk
 }
 
 // New returns the handler over db for the edges in tokens (edge id →
@@ -115,7 +118,7 @@ func NewOn(recv Receiver, tokens map[string]string, now func() time.Time) *Handl
 func (h *Handler) Before(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case RecordsPath, SeedPath, LivePortsPath, ConfigPath:
+		case RecordsPath, SeedPath, LivePortsPath, ConfigPath, ActionsPath, ActionResultPath:
 			h.ServeHTTP(w, r)
 		default:
 			next.ServeHTTP(w, r)
@@ -156,6 +159,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.livePorts(w, r)
 	case ConfigPath:
 		h.configuration(w, r)
+	case ActionsPath:
+		h.actionsAsked(w, r)
+	case ActionResultPath:
+		h.actionAnswered(w, r)
 	default:
 		answer(w, http.StatusNotFound, Answer{Error: "no such edge endpoint"})
 	}
