@@ -284,6 +284,9 @@ func NewRouter(db *sql.DB, hub *ws.Hub, cfg *config.Config, pool *routeros.Pool,
 				// configuration: central's on an instance that takes its
 				// configuration from it (decidedHere).
 				r.With(s.decidedHere).Post("/devices", s.handleCreateDevice)
+				// For central only: a new device's login is tried, and its
+				// password sealed, by the instance that reads the devices.
+				s.action(r, http.MethodPost, loginTestPath, s.handleLoginTest)
 				r.With(s.decidedHere).Put("/devices/{id}", s.handleUpdateDevice)
 				r.With(s.decidedHere).Delete("/devices/{id}", s.handleDeleteDevice)
 				// Polling controls: pause, profile and class override.

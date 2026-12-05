@@ -116,6 +116,7 @@ func TestTheDeviceActionsAreTheseRoutes(t *testing.T) {
 		"POST /api/v1/connectivity/speedtests/{id}/run",
 		"POST /api/v1/connectivity/targets/{id}/run",
 		"POST /api/v1/connectivity/targets/{id}/traceroute",
+		"POST /api/v1/devices/login-test",
 		"POST /api/v1/devices/{id}/hardening/test",
 		"POST /api/v1/devices/{id}/hygiene/audit",
 		"POST /api/v1/devices/{id}/hygiene/diagnose",

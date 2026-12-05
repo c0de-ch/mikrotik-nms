@@ -134,6 +134,10 @@ type actionDesk struct {
 	taken   map[string]*pendingAction   // handed out, by action id
 	// wake tells an edge's held questions that an action waits.
 	wake map[string]chan struct{}
+	// stopped is closed when this instance stops (Handler.Stop): no
+	// question is held any longer.
+	stopped chan struct{}
+	stop    sync.Once
 }
 
 func (d *actionDesk) init() {
@@ -143,7 +147,20 @@ func (d *actionDesk) init() {
 		d.waiting = map[string][]*pendingAction{}
 		d.taken = map[string]*pendingAction{}
 		d.wake = map[string]chan struct{}{}
+		d.stopped = make(chan struct{})
 	}
+}
+
+// Stop ends every held question of an edge at once, and holds none from now
+// on: this instance is shutting down, and a question held open would keep
+// its server from finishing until the question's time is up. The edge asks
+// again, and finds whatever starts next.
+func (h *Handler) Stop() {
+	d := &h.actions
+	d.mu.Lock()
+	d.init()
+	d.mu.Unlock()
+	d.stop.Do(func() { close(d.stopped) })
 }
 
 // wakeOf is edge's wake channel (d.mu held).
@@ -339,6 +356,9 @@ func (h *Handler) actionsAsked(w http.ResponseWriter, r *http.Request) {
 		case <-wake:
 		case <-timer.C:
 			w.WriteHeader(http.StatusNoContent)
+			return
+		case <-d.stopped:
+			answer(w, http.StatusServiceUnavailable, Answer{Error: "central is stopping: ask again"})
 			return
 		case <-r.Context().Done():
 			return

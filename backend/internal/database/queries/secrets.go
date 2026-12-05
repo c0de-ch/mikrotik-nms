@@ -69,6 +69,25 @@ func encryptSecret(plaintext string) (string, error) {
 	return out, nil
 }
 
+// SealSecret is a device password as this instance stores it — encrypted
+// under its key — for another instance to keep: what an edge gives its
+// central, which stores the login without being able to read it. Unlike
+// encryptSecret it never gives plaintext back, whatever is allowed here:
+// the other side must be able to tell that what it stores is sealed.
+func SealSecret(plaintext string) (string, error) {
+	if plaintext == "" || plaintext == crypto.Unreadable {
+		return "", fmt.Errorf("%w: there is no password to seal", ErrSecretStorage)
+	}
+	if !deviceCipher.Enabled() {
+		return "", ErrNoEncryptionKey
+	}
+	out, err := deviceCipher.Encrypt(plaintext)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrSecretStorage, err)
+	}
+	return out, nil
+}
+
 // decryptSecret returns the device password, or crypto.Unreadable when the
 // stored value cannot be decrypted (wrong or missing key, damaged value) —
 // never an empty string, which would be tried as an empty password on the

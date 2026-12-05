@@ -135,14 +135,7 @@ func (s *Server) onEdge(next http.Handler) http.Handler {
 			return
 		}
 		if !connected {
-			w.Header().Set("Retry-After", "15")
-			writeErrorCode(w, http.StatusServiceUnavailable, CodeEdgeAway,
-				"edge "+edge+", which reads the devices, is not connected to this instance: try again once it is")
-			return
-		}
-		user := auth.UserFromContext(r.Context())
-		if user == nil {
-			writeError(w, http.StatusUnauthorized, "unauthorized")
+			s.writeEdgeFailure(w, r, edge, edgehub.ErrEdgeAway)
 			return
 		}
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, edgehub.MaxActionBody))
@@ -150,54 +143,86 @@ func (s *Server) onEdge(next http.Handler) http.Handler {
 			writeError(w, http.StatusRequestEntityTooLarge, "the request is too large to hand to the edge")
 			return
 		}
-		// The edge's answer may take longer than a browser's request is
-		// given here.
-		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(edgehub.ActionAnswerTime + 10*time.Second))
-		res, err := s.edgeActions.Do(r.Context(), edgehub.Action{
-			Method: r.Method, Path: r.URL.Path, Query: r.URL.RawQuery,
-			ContentType: r.Header.Get("Content-Type"), Body: body,
-			User: user.Username, Role: user.Role, AuthTime: user.AuthTime,
-		})
-		switch {
-		case errors.Is(err, edgehub.ErrNoActionEdge):
-			next.ServeHTTP(w, r.WithContext(r.Context()))
-			return
-		case errors.Is(err, edgehub.ErrEdgeAway):
-			w.Header().Set("Retry-After", "15")
-			writeErrorCode(w, http.StatusServiceUnavailable, CodeEdgeAway,
-				"edge "+edge+", which reads the devices, is not connected to this instance: try again once it is")
-			return
-		case errors.Is(err, edgehub.ErrNoAnswer):
-			writeErrorCode(w, http.StatusGatewayTimeout, CodeEdgeTimeout,
-				"edge "+edge+", which reads the devices, did not answer in time: it may still finish what was asked")
-			return
-		case errors.Is(err, edgehub.ErrActionsBusy):
-			w.Header().Set("Retry-After", "5")
-			writeErrorCode(w, http.StatusServiceUnavailable, CodeEdgeAway, "too many device actions are waiting for edge "+edge)
-			return
-		case errors.Is(err, edgehub.ErrActionTooLarge):
-			writeError(w, http.StatusRequestEntityTooLarge, "the request is too large to hand to the edge")
-			return
-		case err != nil:
-			// The browser went away, or the action could not be handed over.
-			if r.Context().Err() == nil {
-				writeError(w, http.StatusInternalServerError, "the action could not be handed to edge "+edge)
-			}
+		waitsForEdge(w)
+		res, err := s.askEdge(r, r.Method, r.URL.Path, r.URL.RawQuery, r.Header.Get("Content-Type"), body)
+		if errors.Is(err, edgehub.ErrNoActionEdge) {
+			// It stopped taking actions between the look and the hand-over.
+			next.ServeHTTP(w, r)
 			return
 		}
-		if res.ContentType != "" {
-			w.Header().Set("Content-Type", res.ContentType)
+		if s.writeEdgeFailure(w, r, edge, err) {
+			return
 		}
-		if res.RetryAfter != "" {
-			w.Header().Set("Retry-After", res.RetryAfter)
-		}
-		status := res.Status
-		if status < 100 || status > 599 {
-			status = http.StatusBadGateway
-		}
-		w.WriteHeader(status)
-		_, _ = w.Write(res.Body)
+		writeEdgeAnswer(w, res)
 	})
+}
+
+// waitsForEdge gives a browser's request the time the edge's answer may
+// take: longer than a request is given here otherwise.
+func waitsForEdge(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(edgehub.ActionAnswerTime + 10*time.Second))
+}
+
+// askEdge hands the edge that runs this instance's device actions one, in
+// the name of r's user, and returns the edge's answer.
+func (s *Server) askEdge(r *http.Request, method, path, query, contentType string, body []byte) (edgehub.ActionResult, error) {
+	user := auth.UserFromContext(r.Context())
+	if user == nil {
+		return edgehub.ActionResult{}, errNoUser
+	}
+	return s.edgeActions.Do(r.Context(), edgehub.Action{
+		Method: method, Path: path, Query: query, ContentType: contentType, Body: body,
+		User: user.Username, Role: user.Role, AuthTime: user.AuthTime,
+	})
+}
+
+// errNoUser: an action is handed over in somebody's name.
+var errNoUser = errors.New("no user")
+
+// writeEdgeFailure answers the browser for an action the edge did not
+// answer: away, too slow, too many waiting. It reports whether it wrote
+// (false: err is nil, and the edge's answer is to be passed on).
+func (s *Server) writeEdgeFailure(w http.ResponseWriter, r *http.Request, edge string, err error) bool {
+	away := "edge " + edge + ", which reads the devices, is not connected to this instance: try again once it is"
+	switch {
+	case err == nil:
+		return false
+	case errors.Is(err, errNoUser):
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+	case errors.Is(err, edgehub.ErrEdgeAway), errors.Is(err, edgehub.ErrNoActionEdge):
+		w.Header().Set("Retry-After", "15")
+		writeErrorCode(w, http.StatusServiceUnavailable, CodeEdgeAway, away)
+	case errors.Is(err, edgehub.ErrNoAnswer):
+		writeErrorCode(w, http.StatusGatewayTimeout, CodeEdgeTimeout,
+			"edge "+edge+", which reads the devices, did not answer in time: it may still finish what was asked")
+	case errors.Is(err, edgehub.ErrActionsBusy):
+		w.Header().Set("Retry-After", "5")
+		writeErrorCode(w, http.StatusServiceUnavailable, CodeEdgeAway, "too many device actions are waiting for edge "+edge)
+	case errors.Is(err, edgehub.ErrActionTooLarge):
+		writeError(w, http.StatusRequestEntityTooLarge, "the request is too large to hand to the edge")
+	default:
+		// The browser went away, or the action could not be handed over.
+		if r.Context().Err() == nil {
+			writeError(w, http.StatusInternalServerError, "the action could not be handed to edge "+edge)
+		}
+	}
+	return true
+}
+
+// writeEdgeAnswer gives the browser the edge's answer to an action.
+func writeEdgeAnswer(w http.ResponseWriter, res edgehub.ActionResult) {
+	if res.ContentType != "" {
+		w.Header().Set("Content-Type", res.ContentType)
+	}
+	if res.RetryAfter != "" {
+		w.Header().Set("Retry-After", res.RetryAfter)
+	}
+	status := res.Status
+	if status < 100 || status > 599 {
+		status = http.StatusBadGateway
+	}
+	w.WriteHeader(status)
+	_, _ = w.Write(res.Body)
 }
 
 // maxRelayedAnswer bounds the answer of a relayed action that is kept.
