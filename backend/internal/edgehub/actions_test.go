@@ -382,3 +382,37 @@ func TestBeforeServesTheActionPaths(t *testing.T) {
 		}
 	}
 }
+
+// A held question does not keep a stopping central waiting: Stop ends it at
+// once, and later ones are not held either — the edge asks again and finds
+// whatever starts next.
+func TestStopEndsTheHeldQuestions(t *testing.T) {
+	h, srv, _ := actionHub(t)
+	held := make(chan int, 1)
+	go func() {
+		status, _, _ := askE(srv, k1mToken, 20)
+		held <- status
+	}()
+	waitFor(t, "the edge's question to be held", func() bool { _, takes, connected := h.ActionEdge(); return takes && connected })
+	began := time.Now()
+	h.Stop()
+	select {
+	case status := <-held:
+		if status != http.StatusServiceUnavailable {
+			t.Errorf("the held question ended with %d, want 503", status)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop left the question held")
+	}
+	if took := time.Since(began); took > 3*time.Second {
+		t.Errorf("the held question ended %v after Stop", took)
+	}
+	began = time.Now()
+	if status, _ := ask(t, srv, k1mToken, 20); status != http.StatusServiceUnavailable {
+		t.Errorf("a question after Stop = %d, want 503", status)
+	}
+	if took := time.Since(began); took > 3*time.Second {
+		t.Errorf("a question after Stop was held for %v", took)
+	}
+	h.Stop() // twice is once
+}

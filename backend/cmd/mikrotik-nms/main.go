@@ -73,7 +73,8 @@ func main() {
 	case cfg.PlaintextSecrets:
 		log.Println("warning: MIKROTIK_NMS_DEV_PLAINTEXT_SECRETS is set — device passwords are stored unencrypted (development only)")
 	default:
-		log.Println("note: MIKROTIK_NMS_ENCRYPTION_KEY is not set — device passwords cannot be stored on this instance")
+		log.Println("note: MIKROTIK_NMS_ENCRYPTION_KEY is not set — this instance cannot encrypt a device password itself " +
+			"(an edge that takes its configuration from it does that for it)")
 	}
 	// A wrong key must be loud: those devices are not logged in to at all
 	// (no empty-password attempts) until the key or the passwords are fixed.
@@ -90,11 +91,11 @@ func main() {
 			// and never uses them.
 			log.Printf("note: %d device login(s) are stored encrypted under a key this instance does not have. It reads no devices, "+
 				"so they are kept as they are, and an edge that takes its configuration from here is given them unopened. "+
-				"A device's password can be changed here once MIKROTIK_NMS_ENCRYPTION_KEY is set to that key", n)
+				"A login entered here — a new device, a changed password — is encrypted by that edge before it is stored", n)
 		default:
 			log.Printf("WARNING: %d device login(s) cannot be decrypted with the configured MIKROTIK_NMS_ENCRYPTION_KEY: it is not the key "+
-				"they were encrypted under. A password entered here is encrypted under this instance's key — one an edge that "+
-				"holds the other key cannot read: set this instance's key to the edge's first", n)
+				"they were encrypted under. While an edge takes its configuration from here, a login entered here is encrypted by "+
+				"that edge; without one it is encrypted under this instance's key, which an edge that holds the other cannot read", n)
 		}
 	}
 	for _, gone := range []string{"MIKROTIK_NMS_DEFAULT_ROS_USER", "MIKROTIK_NMS_DEFAULT_ROS_PASS"} {
@@ -365,6 +366,11 @@ func main() {
 	}
 	pool.CloseAll()
 
+	if link != nil {
+		// An edge's held question for work would keep the server from
+		// finishing until its time is up.
+		link.Stop()
+	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {

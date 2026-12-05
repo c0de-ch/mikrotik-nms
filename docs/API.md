@@ -1419,7 +1419,9 @@ its own host.
 ### Device actions on an instance that reads no devices
 
 Some requests can only be answered by the instance that reads the devices:
-`GET /devices/{id}/addresses`, `GET /connectivity/prober`,
+`POST /devices` (the login test of a new device) and a password in
+`PUT /devices/{id}` (see below), `GET /devices/{id}/addresses`,
+`GET /connectivity/prober`,
 `POST /connectivity/targets/{id}/run`, `…/traceroute`,
 `POST /connectivity/speedtests/{id}/run`, `POST /devices/{id}/hardening/test`
 and `POST /devices/{id}/hygiene/audit|diagnose`. On a central whose edge takes
@@ -1439,6 +1441,21 @@ edge decides its own configuration these requests answer `503` as before.
 `GET /system` says which it is: `device_actions` is `here` (this instance
 reads the devices), `edge` or `none`, and `edge_link.actions` —
 `{edge_id, connected}` — names the edge.
+
+**Adding a device on central.** `POST /devices` is central's — the device
+list is its configuration — but the login is tried by the edge, on the
+edge's network and within the subnets the edge may reach, and the password
+is encrypted under the edge's key before central stores it. Central keeps
+that ciphertext without being able to read it and gives it back to the edge
+with the configuration, so a central needs no `MIKROTIK_NMS_ENCRYPTION_KEY`
+for device logins. The answers are those of `POST /devices` anywhere —
+`201` with the device, `400 cannot connect to …` for a login the device
+refuses, `403` for an address outside the edge's allowed subnets, `409` for
+an address that exists — plus `503 edge_away` / `504 edge_timeout` when the
+edge cannot be asked; nothing is stored then. A `password` in
+`PUT /devices/{id}` is sealed by the edge the same way (no login is tried,
+as an edit never tried one). The edge's side of it,
+`POST /devices/login-test`, answers central only: `404` for a browser.
 
 `GET /system` (any logged-in user) shows where the link stands as
 `edge_link`: on an edge `outbox` — `{edge_id, epoch, acked_seq, last_seq,

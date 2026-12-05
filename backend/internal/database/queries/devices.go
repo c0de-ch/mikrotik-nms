@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"github.com/mikrotik-nms/backend/internal/crypto"
 	"time"
 
 	"github.com/mikrotik-nms/backend/internal/devclass"
@@ -182,6 +183,24 @@ func CreateDevice(db *sql.DB, d *Device) error {
 	if err != nil {
 		return err
 	}
+	return insertDevice(db, d, secret)
+}
+
+// CreateDeviceSealed is CreateDevice for a device whose password was sealed
+// elsewhere — by the edge that will log in with it (SealSecret there):
+// d.PasswordEnc is stored as it is given, and must be a sealed secret. An
+// instance that reads no devices need not hold the key its edge's logins
+// are encrypted under; it stores what the edge sealed and gives it back in
+// the configuration.
+func CreateDeviceSealed(db *sql.DB, d *Device) error {
+	if !crypto.IsEncrypted(d.PasswordEnc) {
+		return fmt.Errorf("%w: the password given is not sealed", ErrSecretStorage)
+	}
+	return insertDevice(db, d, d.PasswordEnc)
+}
+
+// insertDevice stores d with secret as its stored password.
+func insertDevice(db *sql.DB, d *Device, secret string) error {
 	// The device and its first tenure land together: a device the NMS has is
 	// always owned by its own pollers until it is handed to an edge.
 	return inOwnTx(db, func(tx DBTX) error {
@@ -314,6 +333,17 @@ func SetDevicePassword(db *sql.DB, id, password string) error {
 		return err
 	}
 	_, err = db.Exec(`UPDATE devices SET password_enc=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`, secret, id)
+	return err
+}
+
+// SetDevicePasswordSealed is SetDevicePassword for a password sealed
+// elsewhere (CreateDeviceSealed): stored as given, and refused unless it is
+// a sealed secret.
+func SetDevicePasswordSealed(db *sql.DB, id, sealed string) error {
+	if !crypto.IsEncrypted(sealed) {
+		return fmt.Errorf("%w: the password given is not sealed", ErrSecretStorage)
+	}
+	_, err := db.Exec(`UPDATE devices SET password_enc=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`, sealed, id)
 	return err
 }
 

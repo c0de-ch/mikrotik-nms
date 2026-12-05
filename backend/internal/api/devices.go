@@ -135,32 +135,31 @@ func (s *Server) handleCreateDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Test connection before adding, on a one-shot connection that goes
-	// through the same dial as every other device session: polling off, or
-	// an address outside the allowed subnets, is refused before anything is
-	// sent, and a TLS device must present the pinned certificate before the
-	// login is.
-	target := rosutil.Target{Address: req.Address, Port: req.APIPort, UseTLS: req.UseTLS, Pin: pin}
-	testClient, testErr := rosutil.DialOnce(target, req.Username, password)
-	if testErr != nil {
-		if writeDialPolicyError(w, testErr) {
+	// The login is tried before the device is added — by the instance that
+	// reads the devices. Here, on a one-shot connection that goes through
+	// the same dial as every other device session; or, on a central whose
+	// edge reads them, on the edge, which also seals the password under its
+	// key (device_login.go).
+	var facts loginFacts
+	sealed := ""
+	if where, edge, connected := s.deviceActions(); where == ActionsOnEdge {
+		got, ok := s.loginOnEdge(w, r, edge, connected, loginTestRequest{Address: req.Address, APIPort: req.APIPort, UseTLS: req.UseTLS,
+			Pin: pin, Username: req.Username, Password: password, NeedIdentity: req.Identity == ""})
+		if !ok {
 			return
 		}
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("cannot connect to %s: %v", req.Address, testErr))
-		return
-	}
-
-	// Get device identity from the device itself
-	res, err := rosutil.GetSystemResource(testClient)
-	if err == nil && req.Identity == "" {
-		// Try to get identity
-		if reply, err2 := rosutil.RunCommand(testClient, "/system/identity/print"); err2 == nil && len(reply.Re) > 0 {
-			if name, ok := reply.Re[0].Map["name"]; ok {
-				req.Identity = name
-			}
+		facts, sealed = got.loginFacts, got.PasswordSealed
+	} else {
+		got, err := tryLogin(rosutil.Target{Address: req.Address, Port: req.APIPort, UseTLS: req.UseTLS, Pin: pin}, req.Username, password, req.Identity == "")
+		if err != nil {
+			writeLoginFailure(w, req.Address, err)
+			return
 		}
+		facts = got
 	}
-	testClient.Close()
+	if req.Identity == "" {
+		req.Identity = facts.Identity
+	}
 
 	device := &queries.Device{
 		ID:            uuid.NewString(),
@@ -179,14 +178,14 @@ func (s *Server) handleCreateDevice(w http.ResponseWriter, r *http.Request) {
 		device.Tags = "[]"
 	}
 	// Pre-fill device info if we got it
-	if res != nil {
-		device.Platform = res.Platform
-		device.Board = res.Board
-		device.ROSVersion = res.Version
-		device.Architecture = res.Architecture
-	}
+	device.Platform, device.Board, device.ROSVersion, device.Architecture = facts.Platform, facts.Board, facts.ROSVersion, facts.Architecture
 
-	if err := queries.CreateDevice(s.db, device); err != nil {
+	store := queries.CreateDevice
+	if sealed != "" {
+		// The edge sealed the login: it is stored as the edge gave it.
+		device.PasswordEnc, store = sealed, queries.CreateDeviceSealed
+	}
+	if err := store(s.db, device); err != nil {
 		if errors.Is(err, queries.ErrSecretStorage) {
 			// Never stored in plaintext instead: the device is not added.
 			log.Printf("devices: add %s: %v", req.Address, err)
@@ -261,7 +260,16 @@ func (s *Server) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
 	// The password is stored only when the edit carries a new one; an edit
 	// without it leaves the stored (encrypted) value untouched.
 	if req.Password != "" {
-		if err := queries.SetDevicePassword(s.db, id, req.Password); err != nil {
+		store := func() error { return queries.SetDevicePassword(s.db, id, req.Password) }
+		if where, edge, connected := s.deviceActions(); where == ActionsOnEdge {
+			// The edge logs in with it: the edge seals it (device_login.go).
+			got, ok := s.loginOnEdge(w, r, edge, connected, loginTestRequest{Password: req.Password, SealOnly: true})
+			if !ok {
+				return
+			}
+			store = func() error { return queries.SetDevicePasswordSealed(s.db, id, got.PasswordSealed) }
+		}
+		if err := store(); err != nil {
 			log.Printf("devices: store credentials of %s: %v", id, err)
 			writeError(w, http.StatusInternalServerError, "failed to store the device credentials: "+err.Error())
 			return
