@@ -141,6 +141,7 @@ var notConfiguration = map[string]string{
 	"POST /api/v1/connectivity/speedtests/{id}/run":     "a measurement, asked for now",
 	"POST /api/v1/devices/{id}/hardening/test":          "a login test: it changes neither the device nor its row",
 	"POST /api/v1/devices/login-test":                   "central's test of a new device's login: it stores nothing here",
+	"POST /api/v1/devices/{id}/address-move/verify":     "central's check of a move it was asked to approve: it changes nothing here",
 	"POST /api/v1/devices/{id}/hygiene/audit":           "an audit pass, asked for now",
 	"POST /api/v1/devices/{id}/hygiene/diagnose":        "a diagnose pass, asked for now",
 	"POST /api/v1/dns/resolve":                          "a lookup",
