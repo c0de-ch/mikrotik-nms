@@ -153,6 +153,36 @@ func TestAnActionThatFails(t *testing.T) {
 	}
 }
 
+// An action that names its time — a network scan — is run that long on the
+// edge, not the time an action is given otherwise; and no action for longer
+// than the edge allows, whatever central says.
+func TestAnActionIsRunForTheTimeItNames(t *testing.T) {
+	hub, _, _ := actionLink(t, func(ctx context.Context, a Action) ActionResult {
+		left := time.Duration(0)
+		if at, ok := ctx.Deadline(); ok {
+			left = time.Until(at)
+		}
+		return ActionResult{Status: 200, Body: []byte(left.Round(time.Second).String())}
+	})
+	for _, tc := range []struct {
+		seconds int
+		lo, hi  time.Duration
+	}{
+		{0, actionTime - 2*time.Second, actionTime},
+		{65, 63 * time.Second, 65 * time.Second},
+		{3600, actionTimeMax - 2*time.Second, actionTimeMax},
+	} {
+		res, err := hub.Do(context.Background(), edgehub.Action{Method: "GET", Path: "/scan", TimeoutSeconds: tc.seconds})
+		if err != nil {
+			t.Fatal(err)
+		}
+		left, err := time.ParseDuration(string(res.Body))
+		if err != nil || left < tc.lo || left > tc.hi {
+			t.Errorf("an action that names %d s was given %q on the edge (%v), want %v to %v", tc.seconds, res.Body, err, tc.lo, tc.hi)
+		}
+	}
+}
+
 // waits runs RunActions against a central that answers every question with
 // status, and returns the pauses it took before the test ended it.
 func waits(t *testing.T, url string, status int) []time.Duration {

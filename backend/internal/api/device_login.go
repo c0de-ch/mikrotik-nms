@@ -157,8 +157,8 @@ func (s *Server) loginOnEdge(w http.ResponseWriter, r *http.Request, edge string
 		writeError(w, http.StatusInternalServerError, "the login could not be handed to edge "+edge)
 		return loginTestResult{}, false
 	}
-	waitsForEdge(w)
-	res, err := s.askEdge(r, http.MethodPost, apiPrefix+loginTestPath, "", "application/json", body)
+	waitsForEdge(w, 0)
+	res, err := s.askEdge(r, http.MethodPost, apiPrefix+loginTestPath, "", "application/json", body, 0)
 	if s.writeEdgeFailure(w, r, edge, err) {
 		return loginTestResult{}, false
 	}

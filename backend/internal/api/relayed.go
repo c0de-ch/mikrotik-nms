@@ -85,11 +85,20 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 // runs its actions, is answered by the edge (onEdge), and that an edge runs
 // for its central (ServeRelayed). pattern is relative to /api/v1.
 func (s *Server) action(r chi.Router, method, pattern string, h http.HandlerFunc) {
+	s.actionWithin(r, method, pattern, 0, h)
+}
+
+// actionWithin registers a device action that may take longer than a
+// request is given otherwise — a network scan: within is the time it may
+// take wherever it runs. Here the answer is given that long (the server's
+// write timeout would cut it off); across the link central waits that long
+// for the edge, and the edge runs it no longer.
+func (s *Server) actionWithin(r chi.Router, method, pattern string, within time.Duration, h http.HandlerFunc) {
 	if s.actions == nil {
 		s.actions = map[string]bool{}
 	}
 	s.actions[method+" "+apiPrefix+pattern] = true
-	r.With(s.onEdge).Method(method, pattern, h)
+	r.With(s.onEdge(within)).Method(method, pattern, h)
 }
 
 // Where a device action asked of this instance runs.
@@ -123,49 +132,67 @@ const apiPrefix = "/api/v1"
 // instance, and answers with what the edge answered. It does nothing — the
 // handler runs here — where this instance reads its devices itself, where
 // no edge takes actions from it, and for a request that was relayed here.
-func (s *Server) onEdge(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.edgeActions == nil || s.pollersMode() == "local" || r.Context().Value(relayedUserKey{}) != nil {
+// within is the time an action that says so may take (0: a request's usual
+// time), wherever it runs.
+func (s *Server) onEdge(within time.Duration) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		here := func(w http.ResponseWriter, r *http.Request) {
+			if within > 0 {
+				answersWithin(w, within)
+			}
 			next.ServeHTTP(w, r)
-			return
 		}
-		edge, takes, connected := s.edgeActions.ActionEdge()
-		if !takes {
-			next.ServeHTTP(w, r)
-			return
-		}
-		if !connected {
-			s.writeEdgeFailure(w, r, edge, edgehub.ErrEdgeAway)
-			return
-		}
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, edgehub.MaxActionBody))
-		if err != nil {
-			writeError(w, http.StatusRequestEntityTooLarge, "the request is too large to hand to the edge")
-			return
-		}
-		waitsForEdge(w)
-		res, err := s.askEdge(r, r.Method, r.URL.Path, r.URL.RawQuery, r.Header.Get("Content-Type"), body)
-		if errors.Is(err, edgehub.ErrNoActionEdge) {
-			// It stopped taking actions between the look and the hand-over.
-			next.ServeHTTP(w, r)
-			return
-		}
-		if s.writeEdgeFailure(w, r, edge, err) {
-			return
-		}
-		writeEdgeAnswer(w, res)
-	})
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if s.edgeActions == nil || s.pollersMode() == "local" || r.Context().Value(relayedUserKey{}) != nil {
+				here(w, r)
+				return
+			}
+			edge, takes, connected := s.edgeActions.ActionEdge()
+			if !takes {
+				here(w, r)
+				return
+			}
+			if !connected {
+				s.writeEdgeFailure(w, r, edge, edgehub.ErrEdgeAway)
+				return
+			}
+			body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, edgehub.MaxActionBody))
+			if err != nil {
+				writeError(w, http.StatusRequestEntityTooLarge, "the request is too large to hand to the edge")
+				return
+			}
+			waitsForEdge(w, within)
+			res, err := s.askEdge(r, r.Method, r.URL.Path, r.URL.RawQuery, r.Header.Get("Content-Type"), body, within)
+			if errors.Is(err, edgehub.ErrNoActionEdge) {
+				// It stopped taking actions between the look and the hand-over.
+				here(w, r)
+				return
+			}
+			if s.writeEdgeFailure(w, r, edge, err) {
+				return
+			}
+			writeEdgeAnswer(w, res)
+		})
+	}
+}
+
+// answersWithin gives a request's answer the time its handler may take:
+// longer than the server gives one otherwise.
+func answersWithin(w http.ResponseWriter, within time.Duration) {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(within + 10*time.Second))
 }
 
 // waitsForEdge gives a browser's request the time the edge's answer may
-// take: longer than a request is given here otherwise.
-func waitsForEdge(w http.ResponseWriter) {
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(edgehub.ActionAnswerTime + 10*time.Second))
+// take — within, or what an action is given when it names none: longer than
+// a request is given here otherwise.
+func waitsForEdge(w http.ResponseWriter, within time.Duration) {
+	answersWithin(w, max(within, edgehub.ActionAnswerTime))
 }
 
 // askEdge hands the edge that runs this instance's device actions one, in
-// the name of r's user, and returns the edge's answer.
-func (s *Server) askEdge(r *http.Request, method, path, query, contentType string, body []byte) (edgehub.ActionResult, error) {
+// the name of r's user, and returns the edge's answer. within is how long
+// the action may take (0: what an action is given, edgehub.ActionAnswerTime).
+func (s *Server) askEdge(r *http.Request, method, path, query, contentType string, body []byte, within time.Duration) (edgehub.ActionResult, error) {
 	user := auth.UserFromContext(r.Context())
 	if user == nil {
 		return edgehub.ActionResult{}, errNoUser
@@ -173,6 +200,7 @@ func (s *Server) askEdge(r *http.Request, method, path, query, contentType strin
 	return s.edgeActions.Do(r.Context(), edgehub.Action{
 		Method: method, Path: path, Query: query, ContentType: contentType, Body: body,
 		User: user.Username, Role: user.Role, AuthTime: user.AuthTime,
+		TimeoutSeconds: int(within / time.Second),
 	})
 }
 

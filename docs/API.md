@@ -437,8 +437,8 @@ Plain-API devices (`use_tls: false`) ignore the pin.
 
 | Method | Path | Role | Description |
 |---|---|---|---|
-| GET | `/discovery` | any | MNDP broadcast scan (UDP 5678). Query `duration` (1–30s, default 10). |
-| GET | `/discovery/deep` | admin | Merge unmanaged neighbors with an optional subnet port-scan. Query `cidr` (e.g. `10.0.0.0/24`) probes ports 8728/8729/8291. |
+| GET | `/discovery` | any | MNDP broadcast scan (UDP 5678). Query `duration` (1–30s, default 10). Run by the instance that reads the devices (a device action, see "Device actions on an instance that reads no devices"). |
+| GET | `/discovery/deep` | admin | Merge unmanaged neighbors with an optional subnet port-scan. Query `cidr` (e.g. `10.0.0.0/24`, at most a /22) probes ports 8728/8729/8291; the sweep is given up to 60 s. Run by the instance that reads the devices. |
 
 Deep-scan results carry a `source` of `neighbor`, `port-scan`, or `both`.
 
@@ -1423,8 +1423,11 @@ Some requests can only be answered by the instance that reads the devices:
 `PUT /devices/{id}` (see below), `GET /devices/{id}/addresses`,
 `GET /connectivity/prober`,
 `POST /connectivity/targets/{id}/run`, `…/traceroute`,
-`POST /connectivity/speedtests/{id}/run`, `POST /devices/{id}/hardening/test`
-and `POST /devices/{id}/hygiene/audit|diagnose`. On a central whose edge takes
+`POST /connectivity/speedtests/{id}/run`, `POST /devices/{id}/hardening/test`,
+`POST /devices/{id}/hygiene/audit|diagnose`, the network scans
+(`GET /discovery`, `GET /discovery/deep` — run from the edge, on the edge's
+network and within the subnets it may reach) and `GET /debug/wifi`. On a
+central whose edge takes
 its configuration from it, central hands such a request to the edge and
 answers with the edge's answer — the same status, body and `Retry-After` the
 edge's own API would give. Two answers are central's own:
@@ -1432,7 +1435,7 @@ edge's own API would give. Two answers are central's own:
 | Status | `code` | Meaning |
 |---|---|---|
 | `503` | `edge_away` | The edge that reads the devices is not connected to this instance (or too many actions wait for it). `Retry-After` says when to try again. |
-| `504` | `edge_timeout` | The edge did not answer within 20 s. It may still finish what was asked. |
+| `504` | `edge_timeout` | The edge did not answer in time: 20 s, or the time a scan may take (35 s for `GET /discovery`, 65 s for `GET /discovery/deep`). It may still finish what was asked. |
 
 A measurement an action takes (a ping sample, a traceroute, a speed sample)
 is stored by the edge and reaches central in its stream a moment later; the
