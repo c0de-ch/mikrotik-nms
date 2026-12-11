@@ -104,7 +104,10 @@ export default function ClientsPage() {
       setLoaded(true);
       setLoadError(null);
       const running = !!result.refresh?.running;
-      if (wasRunning.current && !running && result.refresh) {
+      // "Not running" alone is not "done": a central whose edge could not be
+      // asked for a moment reports no state at all. Only a refresh that says
+      // when it ended has a result to show.
+      if (wasRunning.current && !running && result.refresh?.finished_at) {
         const r = result.refresh;
         toast.success(
           `Refreshed: ${r.clients} client(s) from ${r.devices_read} device(s)` +

@@ -1085,9 +1085,10 @@ Channel/routerboard responses summarize per-device outcomes, e.g.
 
 | Method | Path | Role | Description |
 |---|---|---|---|
-| GET | `/clients` | any | The client list from the cache (`mac_lookup`) the scheduled pollers keep: deduped by MAC, DNS-enriched. Each carries `active` and `last_seen`; a client no bridge table or wifi registration has listed for over 24 h (see **A client that is away**, under Connectivity) is `active: false` with `last_seen` when it was last listed, although ARP entries may still name it. **No device is contacted.** (This endpoint used to scan the whole fleet on every call; its `limit` and `timeout` parameters are ignored now.) |
+| GET | `/clients` | any | The client list from the cache (`mac_lookup`) the scheduled pollers keep: deduped by MAC, DNS-enriched. Each carries `active` and `last_seen`; a client no bridge table or wifi registration has listed for over 24 h (see **A client that is away**, under Connectivity) is `active: false` with `last_seen` when it was last listed, although ARP entries may still name it. **No device is contacted.** (This endpoint used to scan the whole fleet on every call; its `limit` and `timeout` parameters are ignored now.) `refresh` is the state of the on-demand refresh; `refresh.available` says whether one can be asked for here. On a central whose edge runs its device actions it is the edge's state — `available: false` while the edge cannot be asked — and a refresh the edge has finished stays `running` until what it found has arrived on central (a minute at most), so the list read when `running` turns false is the refreshed one. |
 | GET | `/clients/cached` | any | The same response as `/clients`. |
-| POST | `/clients/refresh` | any | Start an on-demand refresh of the cache: the ARP, DHCP-lease and wifi-registration reads the pollers make anyway, pulled forward once. Rate-limited **fleet-wide to one per 5 minutes**, one at a time. Answers at once: `202 {refresh}`; `409 {error, refresh}` while one is running; `429 {error, refresh}` with a `Retry-After` header inside the interval; `503` with `MIKROTIK_NMS_POLLERS=off`. Poll the list until `refresh.running` is false. |
+| POST | `/clients/refresh` | any | Start an on-demand refresh of the cache: the ARP, DHCP-lease and wifi-registration reads the pollers make anyway, pulled forward once. Rate-limited **fleet-wide to one per 5 minutes**, one at a time. Answers at once: `202 {refresh}`; `409 {error, refresh}` while one is running; `429 {error, refresh}` with a `Retry-After` header inside the interval; `503` with `MIKROTIK_NMS_POLLERS=off`. Poll the list until `refresh.running` is false. Run by the instance that reads the devices (a device action, see "Device actions on an instance that reads no devices"). |
+| GET | `/clients/refresh` | any | `{refresh}`: how the on-demand refresh stands on the instance that runs it — what the list carries as `refresh` (a device action too). `refresh.stream` (`epoch`, `seq`), where that instance keeps its reads for a central, is where the last refresh's records end in its stream. |
 | GET | `/debug/wifi` | any | Raw WiFi/CAPsMAN registration-table rows for one device. **Requires** query `device_id`. |
 
 The list response is `{clients: [...], total, active, cached: true, updated_at,
@@ -1427,7 +1428,8 @@ Some requests can only be answered by the instance that reads the devices:
 `POST /connectivity/speedtests/{id}/run`, `POST /devices/{id}/hardening/test`,
 `POST /devices/{id}/hygiene/audit|diagnose`, the network scans
 (`GET /discovery`, `GET /discovery/deep` — run from the edge, on the edge's
-network and within the subnets it may reach) and `GET /debug/wifi`. On a
+network and within the subnets it may reach), `GET /debug/wifi` and the
+client refresh (`POST /clients/refresh`, `GET /clients/refresh`). On a
 central whose edge takes
 its configuration from it, central hands such a request to the edge and
 answers with the edge's answer — the same status, body and `Retry-After` the

@@ -112,11 +112,13 @@ func TestTheDeviceActionsAreTheseRoutes(t *testing.T) {
 	}
 	sort.Strings(got)
 	want := []string{
+		"GET /api/v1/clients/refresh",
 		"GET /api/v1/connectivity/prober",
 		"GET /api/v1/debug/wifi",
 		"GET /api/v1/devices/{id}/addresses",
 		"GET /api/v1/discovery",
 		"GET /api/v1/discovery/deep",
+		"POST /api/v1/clients/refresh",
 		"POST /api/v1/connectivity/speedtests/{id}/run",
 		"POST /api/v1/connectivity/targets/{id}/run",
 		"POST /api/v1/connectivity/targets/{id}/traceroute",

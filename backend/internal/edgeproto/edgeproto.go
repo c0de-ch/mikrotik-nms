@@ -37,7 +37,7 @@ type Kind string
 
 // Kinds lists every stored kind: what goes through Sink.Emit.
 func Kinds() []Kind {
-	return []Kind{KindClientSeen, KindNeighborSeen, KindUplinksSeen,
+	return []Kind{KindClientSeen, KindClientRefreshed, KindNeighborSeen, KindUplinksSeen,
 		KindPortHostsSeen, KindBridgePresenceSeen, KindRelationsSeen, KindDeviceLoadSeen, KindSpeedTestRun,
 		KindProbePing, KindProbeSignal, KindTracerouteRun, KindDeviceInfoSeen, KindFirmwareSeen, KindLivenessChecked,
 		KindBridgesSeen, KindBridgeVLANsSeen, KindPortStatesSeen, KindLoopEvent, KindDeviceFindingSeen, KindNetworkHealthSummary,
