@@ -18,9 +18,14 @@ import (
 // status, and records what it was asked.
 func edgeRefresh(status *poller.ClientRefreshStatus) *fakeEdge {
 	edge := &fakeEdge{takes: true, connected: true}
-	edge.run = func(_ context.Context, a edgehub.Action) edgehub.ActionResult {
+	edge.run = func(ctx context.Context, a edgehub.Action) edgehub.ActionResult {
 		if a.Method != http.MethodGet || a.Path != "/api/v1/clients/refresh" {
 			return edgehub.ActionResult{Status: http.StatusAccepted, ContentType: "application/json", Body: []byte(`{"refresh":{"running":true,"available":true}}`)}
+		}
+		// The list's question has an end of its own: it does not wait as
+		// long as an action may.
+		if at, ok := ctx.Deadline(); !ok || time.Until(at) > clientRefreshAskTime {
+			return edgehub.ActionResult{Status: http.StatusInternalServerError, Body: []byte(`{"error":"asked without the list's own deadline"}`)}
 		}
 		body, _ := json.Marshal(map[string]any{"refresh": clientRefreshView{ClientRefreshStatus: *status, Available: true}})
 		return edgehub.ActionResult{Status: http.StatusOK, ContentType: "application/json", Body: body}

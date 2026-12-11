@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log"
@@ -151,7 +152,11 @@ func (s *Server) clientRefreshFor(r *http.Request) clientRefreshView {
 	if !connected {
 		return noClientRefresh()
 	}
-	res, err := s.askEdge(r, http.MethodGet, apiPrefix+"/clients/refresh", "", "", nil, clientRefreshAskTime)
+	// The list waits no longer than this, whatever an action is given on
+	// top for its answer's way back.
+	ctx, cancel := context.WithTimeout(r.Context(), clientRefreshAskTime)
+	defer cancel()
+	res, err := s.askEdge(r.WithContext(ctx), http.MethodGet, apiPrefix+"/clients/refresh", "", "", nil, clientRefreshAskTime)
 	if err != nil || res.Status != http.StatusOK {
 		return noClientRefresh()
 	}
