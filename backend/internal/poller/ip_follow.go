@@ -3,6 +3,7 @@ package poller
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -386,6 +387,12 @@ func (e *MoveError) Unwrap() error { return e.Err }
 // after the staleness check is also written to loop_events, and the address
 // is left untouched.
 //
+// It is the two halves of an approval in one process: the check on the
+// device (VerifyAddressMove) and the decision in the database
+// (CommitAddressMove, RecordMoveRefusal). Where the devices are read by
+// another instance, central asks its edge for the first and does the second
+// itself.
+//
 // turn (nil: none) makes the verification's reads interactive work of the
 // device in the per-device scheduler, bounded by ctx. A read that was never
 // put to the device — the scheduler turned it down (devsched.IsRefusal: the
@@ -414,13 +421,32 @@ func VerifyAndCommitAddressMove(ctx context.Context, db *sql.DB, pool *routeros.
 		return "", &MoveError{Category: MoveStale,
 			Reason: fmt.Sprintf("the device is now polled at %s, not %s", dev.Address, mv.OldAddr)}
 	}
-	reject := func(category, reason string, cause error) error {
-		recordMoveRejection(db, mv, reason)
-		log.Printf("poller: auto-follow: %s %s → %s refused: %s", dev.Identity, mv.OldAddr, mv.NewAddr, reason)
+	board, err := VerifyAddressMove(ctx, pool, dev, mv, turn)
+	if err != nil {
+		var refused *MoveError
+		if errors.As(err, &refused) {
+			RecordMoveRefusal(db, dev.Identity, mv, refused.Reason)
+		}
+		return "", err
+	}
+	return CommitAddressMove(db, pool, hub, dev, mv, board)
+}
+
+// VerifyAddressMove is the device side of an approved move: it logs in at
+// mv.NewAddr with dev's stored credential and checks that the device
+// answering there is dev — its board and RouterOS version, and the MAC the
+// sighting was matched on. It returns the board that answered, or a
+// *MoveError that says why the move is refused (a verdict: the caller
+// records it), or — for a read that was never put to the device, see
+// VerifyAndCommitAddressMove — that read's error as it is, which is no
+// verdict. It changes nothing: not the device's row, and nothing of the
+// one-off session stays in the pool.
+func VerifyAddressMove(ctx context.Context, pool *routeros.Pool, dev *queries.Device, mv AddressMove, turn SessionTurn) (string, error) {
+	refuse := func(category, reason string, cause error) error {
 		return &MoveError{Category: category, Reason: reason, Err: cause}
 	}
 	if dev.PasswordEnc == "" {
-		return "", reject(MoveNoCredentials, "no usable credentials (encryption key unset or decrypt failed)", nil)
+		return "", refuse(MoveNoCredentials, "no usable credentials (encryption key unset or decrypt failed)", nil)
 	}
 
 	// Authenticated dial to the NEW ip under a separate pool key so it never
@@ -437,7 +463,7 @@ func VerifyAndCommitAddressMove(ctx context.Context, db *sql.DB, pool *routeros.
 	// not the session, and not the address and credential it was made with.
 	defer pool.Forget(verifyKey)
 	if err != nil {
-		return "", reject(MoveDialFailed, fmt.Sprintf("verify dial failed: %v", err), err)
+		return "", refuse(MoveDialFailed, fmt.Sprintf("verify dial failed: %v", err), err)
 	}
 
 	run := routeros.Runner(routeros.ClientRunner{Client: client})
@@ -456,10 +482,10 @@ func VerifyAndCommitAddressMove(ctx context.Context, db *sql.DB, pool *routeros.
 		if notAsked(err) {
 			return "", err
 		}
-		return "", reject(MoveReadFailed, fmt.Sprintf("read system resource failed: %v", err), err)
+		return "", refuse(MoveReadFailed, fmt.Sprintf("read system resource failed: %v", err), err)
 	}
 	if !verifyIdentity(*dev, res) {
-		return "", reject(MoveIdentityMismatch, fmt.Sprintf("identity mismatch (stored board=%q version=%q; live board=%q version=%q)",
+		return "", refuse(MoveIdentityMismatch, fmt.Sprintf("identity mismatch (stored board=%q version=%q; live board=%q version=%q)",
 			dev.Board, dev.ROSVersion, res.Board, res.Version), nil)
 	}
 
@@ -476,16 +502,28 @@ func VerifyAndCommitAddressMove(ctx context.Context, db *sql.DB, pool *routeros.
 		} else if ierr != nil {
 			log.Printf("poller: auto-follow: %s could not list interfaces at %s to confirm MAC: %v (proceeding on board/version)", dev.Identity, mv.NewAddr, ierr)
 		} else if !interfacesContainMAC(ifaces, mv.MAC) {
-			return "", reject(MoveMACMismatch, fmt.Sprintf("matched MAC %s not present on the device answering at %s", mv.MAC, mv.NewAddr), nil)
+			return "", refuse(MoveMACMismatch, fmt.Sprintf("matched MAC %s not present on the device answering at %s", mv.MAC, mv.NewAddr), nil)
 		}
 	}
+	return res.Board, nil
+}
 
+// CommitAddressMove is the database side of an approved move that was
+// verified (board: what VerifyAddressMove returned): it re-points dev to
+// mv.NewAddr, records and announces the change, and returns its one-line
+// summary. A write that fails is a *MoveError (MoveCommitFailed, recorded);
+// an address that changed since the move was planned is one too (MoveStale),
+// and the device is left where the edit put it. pool is this instance's
+// (nil where it holds none): its session at the old address is dropped.
+func CommitAddressMove(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, dev *queries.Device, mv AddressMove, board string) (string, error) {
 	// Commit address only, atomically, and only if it hasn't changed since we
 	// planned (a manual edit wins). This avoids a read-modify-write race and
 	// never rewrites the encrypted credential column.
 	committed, err := queries.UpdateDeviceAddressIfUnchanged(db, dev.ID, mv.OldAddr, mv.NewAddr)
 	if err != nil {
-		return "", reject(MoveCommitFailed, fmt.Sprintf("commit failed: %v", err), err)
+		reason := fmt.Sprintf("commit failed: %v", err)
+		RecordMoveRefusal(db, dev.Identity, mv, reason)
+		return "", &MoveError{Category: MoveCommitFailed, Reason: reason, Err: err}
 	}
 	if !committed {
 		return "", &MoveError{Category: MoveStale, Reason: "the device address changed while the move was being verified"}
@@ -494,9 +532,11 @@ func VerifyAndCommitAddressMove(ctx context.Context, db *sql.DB, pool *routeros.
 	// Close keeps the spec, so the next GetLive would redial the old address
 	// with the stored credential — whoever holds that address now. The
 	// pollers redial from the device row, which carries the new address.
-	pool.Forget(mv.DeviceID)
+	if pool != nil {
+		pool.Forget(mv.DeviceID)
+	}
 
-	summary := fmt.Sprintf("%s → %s (verified board=%s)", mv.OldAddr, mv.NewAddr, res.Board)
+	summary := fmt.Sprintf("%s → %s (verified board=%s)", mv.OldAddr, mv.NewAddr, board)
 	if _, err := queries.InsertLoopEvent(db, &queries.LoopEvent{
 		DeviceID:   dev.ID,
 		EventType:  "ip_address_changed",
@@ -506,14 +546,23 @@ func VerifyAndCommitAddressMove(ctx context.Context, db *sql.DB, pool *routeros.
 	}, queries.Stamp{}); err != nil {
 		log.Printf("poller: record the address move of %s: %v", dev.ID, err)
 	}
-	hub.Publish("network.health.event", map[string]any{
-		"device_id":  dev.ID,
-		"event_type": "ip_address_changed",
-		"severity":   "warn",
-		"message":    fmt.Sprintf("%s → %s", mv.OldAddr, mv.NewAddr),
-	})
+	if hub != nil {
+		hub.Publish("network.health.event", map[string]any{
+			"device_id":  dev.ID,
+			"event_type": "ip_address_changed",
+			"severity":   "warn",
+			"message":    fmt.Sprintf("%s → %s", mv.OldAddr, mv.NewAddr),
+		})
+	}
 	log.Printf("poller: auto-follow: %s %s [approved]", dev.Identity, summary)
 	return summary, nil
+}
+
+// RecordMoveRefusal writes down that an approved move was refused, and why:
+// in the log, and in the network-health history (recordMoveRejection).
+func RecordMoveRefusal(db *sql.DB, identity string, mv AddressMove, reason string) {
+	recordMoveRejection(db, mv, reason)
+	log.Printf("poller: auto-follow: %s %s → %s refused: %s", identity, mv.OldAddr, mv.NewAddr, reason)
 }
 
 // recordMoveRejection writes the audit row for a move verification refused,
