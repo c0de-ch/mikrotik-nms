@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
@@ -111,13 +112,88 @@ type clientRefreshView struct {
 	Available bool `json:"available"`
 }
 
+// noClientRefresh is the state of a refresh that cannot be asked for here.
+func noClientRefresh() clientRefreshView {
+	return clientRefreshView{ClientRefreshStatus: poller.ClientRefreshStatus{
+		MinIntervalSeconds: int(poller.ClientRefreshMinInterval / time.Second),
+	}}
+}
+
+// clientRefreshView is the state of this instance's own refresh.
 func (s *Server) clientRefreshView() clientRefreshView {
 	if s.clients == nil {
-		return clientRefreshView{ClientRefreshStatus: poller.ClientRefreshStatus{
-			MinIntervalSeconds: int(poller.ClientRefreshMinInterval / time.Second),
-		}}
+		return noClientRefresh()
 	}
 	return clientRefreshView{ClientRefreshStatus: s.clients.Status(), Available: routeros.PollingAllowed() == nil}
+}
+
+const (
+	// clientRefreshAskTime is how long a client list waits for the edge to
+	// say how its refresh stands: the list is not to hang on a slow edge.
+	clientRefreshAskTime = 2 * time.Second
+	// clientRefreshArrives bounds how long a central shows a refresh the
+	// edge has finished as still running because what it found has not
+	// arrived yet: a stream that stands still is not a refresh that runs.
+	clientRefreshArrives = time.Minute
+)
+
+// clientRefreshFor is the refresh state a client list shows: this
+// instance's own — or, on a central whose edge runs its device actions, the
+// edge's, asked now in the name of r's user (the refresh runs there; the
+// list itself is central's own, fed by the edge's stream). An edge that is
+// away, does not answer in time or knows no such question has no refresh to
+// offer: the list is shown without the control.
+func (s *Server) clientRefreshFor(r *http.Request) clientRefreshView {
+	where, edge, connected := s.deviceActions()
+	if where != ActionsOnEdge {
+		return s.clientRefreshView()
+	}
+	if !connected {
+		return noClientRefresh()
+	}
+	res, err := s.askEdge(r, http.MethodGet, apiPrefix+"/clients/refresh", "", "", nil, clientRefreshAskTime)
+	if err != nil || res.Status != http.StatusOK {
+		return noClientRefresh()
+	}
+	var answer struct {
+		Refresh *clientRefreshView `json:"refresh"`
+	}
+	if err := json.Unmarshal(res.Body, &answer); err != nil || answer.Refresh == nil {
+		return noClientRefresh()
+	}
+	view := *answer.Refresh
+	s.untilArrived(&view, edge, time.Now())
+	return view
+}
+
+// untilArrived keeps a refresh the edge has finished shown as running here
+// until what it found is here too: the edge's stream is applied up to the
+// point the refresh's records end at (ClientRefreshStatus.Stream). The list
+// a browser reads when the refresh is over is then the refreshed one. It
+// holds no longer than clientRefreshArrives after the refresh ended.
+func (s *Server) untilArrived(view *clientRefreshView, edge string, now time.Time) {
+	at := view.Stream
+	if view.Running || at == nil || view.FinishedAt == nil || now.Sub(*view.FinishedAt) > clientRefreshArrives {
+		return
+	}
+	streams, err := queries.ListEdgeStreams(s.db)
+	if err != nil {
+		log.Printf("clients: edge streams: %v", err)
+		return
+	}
+	for _, st := range streams {
+		if st.EdgeID == edge && st.Epoch == at.Epoch && st.AppliedSeq >= at.Seq {
+			return
+		}
+	}
+	view.Running, view.FinishedAt = true, nil
+}
+
+// handleClientRefreshState answers how the on-demand refresh stands on the
+// instance that runs it (GET /clients/refresh): what the client list
+// carries as "refresh", on its own — a central asks its edge this way.
+func (s *Server) handleClientRefreshState(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"refresh": s.clientRefreshView()})
 }
 
 // handleRefreshClients starts the on-demand refresh of the client cache —
@@ -159,7 +235,7 @@ const clientGoneAfter = 24 * time.Hour
 
 // handleListClients serves the client list from the cache (mac_lookup) the
 // scheduled pollers keep — no device is contacted — with the age of its
-// newest entry and the state of the on-demand refresh. It answers both
+// newest entry and the state of the on-demand refresh (clientRefreshFor). It answers both
 // GET /clients and GET /clients/cached: /clients used to scan the whole
 // fleet on every call, so its scan fields (limited, timed_out) are still
 // present for a browser tab running the previous frontend.
@@ -228,7 +304,7 @@ func (s *Server) handleListClients(w http.ResponseWriter, r *http.Request) {
 		"cached":    true,
 		"limited":   false,
 		"timed_out": false,
-		"refresh":   s.clientRefreshView(),
+		"refresh":   s.clientRefreshFor(r),
 	}
 	// The cache is as old as its newest entry: every scheduled read and
 	// every refresh re-stamps the clients it saw.

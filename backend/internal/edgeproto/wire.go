@@ -38,6 +38,7 @@ var ErrUnknownKind = errors.New("edgeproto: unknown kind")
 // bodyTypes is the body type of every stored kind (Kinds), by value.
 var bodyTypes = map[Kind]reflect.Type{
 	KindClientSeen:            reflect.TypeFor[ClientSeen](),
+	KindClientRefreshed:       reflect.TypeFor[ClientRefreshed](),
 	KindNeighborSeen:          reflect.TypeFor[NeighborSeen](),
 	KindUplinksSeen:           reflect.TypeFor[UplinksSeen](),
 	KindPortHostsSeen:         reflect.TypeFor[PortHostsSeen](),

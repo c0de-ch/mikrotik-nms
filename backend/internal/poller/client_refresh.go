@@ -5,12 +5,15 @@ import (
 	"database/sql"
 	"errors"
 	"log"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/mikrotik-nms/backend/internal/config"
 	"github.com/mikrotik-nms/backend/internal/database/queries"
 	"github.com/mikrotik-nms/backend/internal/devclass"
+	"github.com/mikrotik-nms/backend/internal/edgeproto"
 	"github.com/mikrotik-nms/backend/internal/leasesource"
 	"github.com/mikrotik-nms/backend/internal/resolver"
 	"github.com/mikrotik-nms/backend/internal/routeros"
@@ -49,12 +52,25 @@ type ClientRefreshStatus struct {
 	DevicesRead    int  `json:"devices_read"`
 	DevicesSkipped int  `json:"devices_skipped"`
 	TimedOut       bool `json:"timed_out,omitempty"`
+	// Stream is where the last finished refresh's records end in what this
+	// instance keeps for central (the edge outbox): a central that shows
+	// this state knows by it when what the refresh found has arrived there.
+	// Absent where no outbox is kept, and when the refresh stored nothing.
+	Stream *ClientRefreshStream `json:"stream,omitempty"`
+}
+
+// ClientRefreshStream is a point in an edge's stream to central: every
+// record up to Seq of the outbox's Epoch.
+type ClientRefreshStream struct {
+	Epoch string `json:"epoch"`
+	Seq   int64  `json:"seq"`
 }
 
 // clientRefreshResult is what one pass did.
 type clientRefreshResult struct {
 	clients, read, skipped int
 	timedOut               bool
+	stream                 *ClientRefreshStream
 }
 
 // ClientRefresher runs the on-demand refresh of the client cache
@@ -66,6 +82,11 @@ type clientRefreshResult struct {
 // from the menus the capability probe found, so a switch is never asked for
 // a table it does not have. One refresh runs at a time, and at most one
 // starts per ClientRefreshMinInterval.
+//
+// What a pass found is stored as the loops' reads are: one observation per
+// client (edgeproto.KindClientRefreshed), applied by ingest in one
+// transaction — so that an instance that keeps an outbox keeps the pass for
+// central too, and a refresh asked for on central shows there.
 type ClientRefresher struct {
 	db       *sql.DB
 	resolver *resolver.Resolver
@@ -80,6 +101,11 @@ type ClientRefresher struct {
 
 	minInterval time.Duration
 	timeout     time.Duration
+
+	// ingestV2 and outbox are how a pass is stored (UseConfig): as the
+	// loops' sink stores, and kept for central where they keep theirs.
+	ingestV2 bool
+	outbox   bool
 
 	mu        sync.Mutex
 	running   bool
@@ -119,6 +145,16 @@ func (cr *ClientRefresher) UseDeviceLink(link DeviceLink) {
 	cr.runner = func(deviceID string) routeros.Runner { return link(context.Background(), deviceID) }
 }
 
+// UseConfig makes a pass store what it found as cfg has the loops' sink
+// store their reads: the ingest semantics, and — with the edge outbox on —
+// kept for central too. A nil cfg changes nothing. It returns cr.
+func (cr *ClientRefresher) UseConfig(cfg *config.Config) *ClientRefresher {
+	if cfg != nil {
+		cr.ingestV2, cr.outbox = cfg.IngestV2(), cfg.EdgeOutboxEnabled()
+	}
+	return cr
+}
+
 // Status reports the refresh state as of now.
 func (cr *ClientRefresher) Status() ClientRefreshStatus {
 	cr.mu.Lock()
@@ -134,6 +170,10 @@ func (cr *ClientRefresher) statusLocked(now time.Time) ClientRefreshStatus {
 		DevicesRead:        cr.last.read,
 		DevicesSkipped:     cr.last.skipped,
 		TimedOut:           cr.last.timedOut,
+	}
+	if cr.last.stream != nil {
+		at := *cr.last.stream
+		st.Stream = &at
 	}
 	if !cr.lastStart.IsZero() {
 		t := cr.lastStart.UTC()
@@ -202,7 +242,7 @@ func (cr *ClientRefresher) safePass(ctx context.Context) (res clientRefreshResul
 }
 
 // pass reads every device the plan allows, merges what they report by MAC
-// and writes it to the cache.
+// and stores it (store).
 func (cr *ClientRefresher) pass(ctx context.Context) clientRefreshResult {
 	var res clientRefreshResult
 	devices, err := queries.ListDevices(cr.db)
@@ -262,8 +302,15 @@ func (cr *ClientRefresher) pass(ctx context.Context) clientRefreshResult {
 		}
 	}
 
-	cr.store(found)
+	if err := cr.store(found); err != nil {
+		// Nothing of the pass is stored: it is one transaction.
+		log.Printf("client refresh: store %d clients: %v", len(found), err)
+		return res
+	}
 	res.clients = len(found)
+	if len(found) > 0 {
+		res.stream = cr.streamPoint()
+	}
 	return res
 }
 
@@ -384,10 +431,15 @@ func wirelessRegistration(reg routeros.WifiRegistration) bool {
 	return true
 }
 
-// store resolves the clients' DNS names and writes them to the cache.
-func (cr *ClientRefresher) store(found map[string]*queries.MACLookup) {
+// store resolves the clients' DNS names and stores the pass: one
+// observation per client, in MAC order, applied by ingest in one transaction
+// (applyNow) — the cache rows, and with them the records for central where
+// this instance keeps an outbox. A pass that cannot be stored leaves
+// nothing behind (under ingest semantics v2 a record the database cannot
+// take is set aside alone, as in every Emit).
+func (cr *ClientRefresher) store(found map[string]*queries.MACLookup) error {
 	if len(found) == 0 {
-		return
+		return nil
 	}
 	var dnsNames map[string]string
 	if cr.resolver != nil {
@@ -399,15 +451,44 @@ func (cr *ClientRefresher) store(found map[string]*queries.MACLookup) {
 		}
 		dnsNames = cr.resolver.ResolveMany(ips)
 	}
-	for _, c := range found {
-		if name := dnsNames[c.IPAddress]; name != "" {
-			c.DNSName = name
-			if c.HostName == "" {
-				c.HostName = name
-			}
-		}
-		if err := queries.UpsertMACLookup(cr.db, c, queries.Stamp{}); err != nil {
-			log.Printf("client refresh: store %s: %v", c.MACAddress, err)
-		}
+	macs := make([]string, 0, len(found))
+	for mac := range found {
+		macs = append(macs, mac)
 	}
+	sort.Strings(macs)
+	at := cr.now()
+	obs := make([]edgeproto.Observation, 0, len(macs))
+	for _, mac := range macs {
+		c := found[mac]
+		obs = append(obs, edgeproto.Observation{Kind: edgeproto.KindClientRefreshed, Subject: c.MACAddress, ObservedAt: at,
+			Body: edgeproto.ClientRefreshed{
+				IP: c.IPAddress, HostName: c.HostName, DNSName: dnsNames[c.IPAddress], Source: c.Source,
+				DeviceID: c.DeviceID, DeviceName: c.DeviceName, Interface: c.InterfaceName,
+				AP: c.AP, SSID: c.SSID, Band: c.Band, Channel: c.Channel, Frequency: c.Frequency,
+				Signal: c.Signal, TxRate: c.TxRate, RxRate: c.RxRate, Uptime: c.Uptime,
+			}})
+	}
+	return applyNow(cr.db, nil, cr.ingestV2, cr.outbox, obs...)
+}
+
+// streamPoint is where this instance's stream to central stands now, after
+// a pass was stored: the pass's records are at or below it. nil where no
+// outbox is kept.
+func (cr *ClientRefresher) streamPoint() *ClientRefreshStream {
+	if !cr.outbox {
+		return nil
+	}
+	meta, ok, err := queries.GetOutboxMeta(cr.db)
+	if err != nil || !ok {
+		if err != nil {
+			log.Printf("client refresh: outbox: %v", err)
+		}
+		return nil
+	}
+	seq, err := queries.OutboxLastSeq(cr.db)
+	if err != nil {
+		log.Printf("client refresh: outbox: %v", err)
+		return nil
+	}
+	return &ClientRefreshStream{Epoch: meta.Epoch, Seq: seq}
 }

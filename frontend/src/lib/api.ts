@@ -1957,8 +1957,11 @@ export interface DNSServer {
 
 // State of the on-demand client refresh (POST /clients/refresh).
 export interface ClientRefreshStatus {
-  // false on an instance that polls nothing: there is nothing to refresh from.
+  // false where there is nothing to refresh from: an instance that polls
+  // nothing — unless its edge runs the refresh for it and can be asked now.
   available: boolean;
+  // On a central also while the edge is done and what it found is still on
+  // its way: the list read when this turns false is the refreshed one.
   running: boolean;
   started_at?: string;
   finished_at?: string;

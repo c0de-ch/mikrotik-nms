@@ -48,6 +48,7 @@ var scopes = map[Kind]Scope{
 	KindDeviceMinutesSeen: ScopeRows,
 
 	KindClientSeen:           ScopeEdge, // a client merged from every device's ARP and leases
+	KindClientRefreshed:      ScopeEdge, // the same, from the on-demand refresh
 	KindWifiEvent:            ScopeEdge, // a client's join, roam or leave
 	KindWifiClientSeen:       ScopeEdge, // a client's cache refresh
 	KindProbePing:            ScopeEdge, // a target's sample
