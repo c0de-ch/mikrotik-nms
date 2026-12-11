@@ -252,7 +252,11 @@ func NewRouter(db *sql.DB, hub *ws.Hub, cfg *config.Config, pool *routeros.Pool,
 			s.actionWithin(r, http.MethodGet, "/discovery", mndpScanTime, s.handleDiscoverDevices)
 			r.Get("/clients", s.handleListClients)
 			r.Get("/clients/cached", s.handleListClients)
-			r.Post("/clients/refresh", s.handleRefreshClients)
+			// The on-demand refresh reads the devices: asking for one, and
+			// asking how it stands, are device actions (relayed.go). What it
+			// finds comes back in the stream, as every read does.
+			s.action(r, http.MethodPost, "/clients/refresh", s.handleRefreshClients)
+			s.action(r, http.MethodGet, "/clients/refresh", s.handleClientRefreshState)
 			// A live read of the device's registration tables: a device action.
 			s.action(r, http.MethodGet, "/debug/wifi", s.handleDebugWifiRaw)
 

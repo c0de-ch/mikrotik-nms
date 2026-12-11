@@ -21,6 +21,9 @@ var streamRowWriters = map[string]string{
 	"InsertTracerouteRun":      "traceroute.run",
 	"InsertSpeedSample":        "speed_test.run",
 	"InsertClientSignalSample": "probe.signal",
+	// The client cache: the scheduled discovery's client.seen, the wifi
+	// tracker's wifi_client.seen, and the on-demand refresh's.
+	"UpsertMACLookup": "client.refreshed",
 }
 
 // TestOnlyIngestWritesTheRowsThatTravel: outside internal/ingest (and the

@@ -173,7 +173,7 @@ user), **admin** (admin role required).
 | PUT | `/devices/{id}` | admin | Update device fields (only non-empty fields override; `use_tls` and `pin_cert_sha256` change only when the body carries them, and an empty `pin_cert_sha256` clears the pin). The stored password changes only when the body carries a new `password`. `400` for a malformed fingerprint (nothing is changed). A change of address, port, TLS flag, pin, username or password closes the device's pooled API session and forgets its reconnect backoff, so the next poll connects with the new values. |
 | DELETE | `/devices/{id}` | admin | Remove a device (and its pooled API session). |
 | GET | `/devices/address-proposals` | any | IP auto-follow proposals (see below), newest sighting first. Pending only by default; `?status=all` or one status. `[{id, device_id, device_identity, old_address, new_address, mac, first_seen, last_seen, status, decided_by?, decided_at?, result?}]`. Database only. |
-| POST | `/devices/address-proposals/{id}/approve` | admin + fresh login | Log in at `new_address` with the device's **stored** credential (a separate one-off session; for a device on API-TLS only after the certificate presented there matched its pin), check board, RouterOS version and the matched MAC, and re-point the device when all hold. `200` with the proposal — `status` `approved`, or `failed` with the reason in `result` (the address is untouched). `409` when the proposal is no longer pending, the device's address changed since (the proposal becomes `superseded`) or its polling is paused; `503`/`403` from the polling fence (the proposal stays pending). Audited (`address_move_approved` / `address_move_refused`). |
+| POST | `/devices/address-proposals/{id}/approve` | admin + fresh login | Log in at `new_address` with the device's **stored** credential (a separate one-off session; for a device on API-TLS only after the certificate presented there matched its pin), check board, RouterOS version and the matched MAC, and re-point the device when all hold. `200` with the proposal — `status` `approved`, or `failed` with the reason in `result` (the address is untouched). `409` when the proposal is no longer pending, the device's address changed since (the proposal becomes `superseded`) or its polling is paused; `503`/`403` from the polling fence (the proposal stays pending). Audited (`address_move_approved` / `address_move_refused`). On a central whose edge reads the devices the login and the checks are the edge's and the move is central's (see "Approving an address move on central"). |
 | POST | `/devices/address-proposals/{id}/dismiss` | admin | Close a pending proposal without contacting anything. Audited (`address_move_dismissed`). The same move (device, old → new address) is not proposed again for 7 days; after a failed approval, for 24 h. A sighting at another address opens a new proposal. |
 | POST | `/devices/{id}/polling/pause` | admin | Pause every poller but liveness for `{"hours": 1…168}` (the UI offers 1 h and 24 h). Returns the device. |
 | POST | `/devices/{id}/polling/resume` | admin | Clear a pause. Returns the device. |
@@ -1085,9 +1085,10 @@ Channel/routerboard responses summarize per-device outcomes, e.g.
 
 | Method | Path | Role | Description |
 |---|---|---|---|
-| GET | `/clients` | any | The client list from the cache (`mac_lookup`) the scheduled pollers keep: deduped by MAC, DNS-enriched. Each carries `active` and `last_seen`; a client no bridge table or wifi registration has listed for over 24 h (see **A client that is away**, under Connectivity) is `active: false` with `last_seen` when it was last listed, although ARP entries may still name it. **No device is contacted.** (This endpoint used to scan the whole fleet on every call; its `limit` and `timeout` parameters are ignored now.) |
+| GET | `/clients` | any | The client list from the cache (`mac_lookup`) the scheduled pollers keep: deduped by MAC, DNS-enriched. Each carries `active` and `last_seen`; a client no bridge table or wifi registration has listed for over 24 h (see **A client that is away**, under Connectivity) is `active: false` with `last_seen` when it was last listed, although ARP entries may still name it. **No device is contacted.** (This endpoint used to scan the whole fleet on every call; its `limit` and `timeout` parameters are ignored now.) `refresh` is the state of the on-demand refresh; `refresh.available` says whether one can be asked for here. On a central whose edge runs its device actions it is the edge's state — `available: false` while the edge cannot be asked — and a refresh the edge has finished stays `running` until what it found has arrived on central (a minute at most), so the list read when `running` turns false is the refreshed one. |
 | GET | `/clients/cached` | any | The same response as `/clients`. |
-| POST | `/clients/refresh` | any | Start an on-demand refresh of the cache: the ARP, DHCP-lease and wifi-registration reads the pollers make anyway, pulled forward once. Rate-limited **fleet-wide to one per 5 minutes**, one at a time. Answers at once: `202 {refresh}`; `409 {error, refresh}` while one is running; `429 {error, refresh}` with a `Retry-After` header inside the interval; `503` with `MIKROTIK_NMS_POLLERS=off`. Poll the list until `refresh.running` is false. |
+| POST | `/clients/refresh` | any | Start an on-demand refresh of the cache: the ARP, DHCP-lease and wifi-registration reads the pollers make anyway, pulled forward once. Rate-limited **fleet-wide to one per 5 minutes**, one at a time. Answers at once: `202 {refresh}`; `409 {error, refresh}` while one is running; `429 {error, refresh}` with a `Retry-After` header inside the interval; `503` with `MIKROTIK_NMS_POLLERS=off`. Poll the list until `refresh.running` is false. Run by the instance that reads the devices (a device action, see "Device actions on an instance that reads no devices"). |
+| GET | `/clients/refresh` | any | `{refresh}`: how the on-demand refresh stands on the instance that runs it — what the list carries as `refresh` (a device action too). `refresh.stream` (`epoch`, `seq`), where that instance keeps its reads for a central, is where the last refresh's records end in its stream. |
 | GET | `/debug/wifi` | any | Raw WiFi/CAPsMAN registration-table rows for one device. **Requires** query `device_id`. |
 
 The list response is `{clients: [...], total, active, cached: true, updated_at,
@@ -1419,14 +1420,16 @@ its own host.
 ### Device actions on an instance that reads no devices
 
 Some requests can only be answered by the instance that reads the devices:
-`POST /devices` (the login test of a new device) and a password in
-`PUT /devices/{id}` (see below), `GET /devices/{id}/addresses`,
+`POST /devices` (the login test of a new device), a password in
+`PUT /devices/{id}` and the check of an approved address move (see below),
+`GET /devices/{id}/addresses`,
 `GET /connectivity/prober`,
 `POST /connectivity/targets/{id}/run`, `…/traceroute`,
 `POST /connectivity/speedtests/{id}/run`, `POST /devices/{id}/hardening/test`,
 `POST /devices/{id}/hygiene/audit|diagnose`, the network scans
 (`GET /discovery`, `GET /discovery/deep` — run from the edge, on the edge's
-network and within the subnets it may reach) and `GET /debug/wifi`. On a
+network and within the subnets it may reach), `GET /debug/wifi` and the
+client refresh (`POST /clients/refresh`, `GET /clients/refresh`). On a
 central whose edge takes
 its configuration from it, central hands such a request to the edge and
 answers with the edge's answer — the same status, body and `Retry-After` the
@@ -1435,7 +1438,7 @@ edge's own API would give. Two answers are central's own:
 | Status | `code` | Meaning |
 |---|---|---|
 | `503` | `edge_away` | The edge that reads the devices is not connected to this instance (or too many actions wait for it). `Retry-After` says when to try again. |
-| `504` | `edge_timeout` | The edge did not answer in time: 20 s, or the time a scan may take (35 s for `GET /discovery`, 65 s for `GET /discovery/deep`), and 3 s on top for the answer's way back — the edge ends an action at its time and answers then, so this is an edge that did not answer at all. It may still finish what was asked. |
+| `504` | `edge_timeout` | The edge did not answer in time: 20 s, or the time a longer action may take (35 s for `GET /discovery`, 65 s for `GET /discovery/deep`, 45 s for the check of an address move), and 3 s on top for the answer's way back — the edge ends an action at its time and answers then, so this is an edge that did not answer at all. It may still finish what was asked. |
 
 A measurement an action takes (a ping sample, a traceroute, a speed sample)
 is stored by the edge and reaches central in its stream a moment later; the
@@ -1459,6 +1462,23 @@ edge cannot be asked; nothing is stored then. A `password` in
 `PUT /devices/{id}` is sealed by the edge the same way (no login is tried,
 as an edit never tried one). The edge's side of it,
 `POST /devices/login-test`, answers central only: `404` for a browser.
+
+**Approving an address move on central.**
+`POST /devices/address-proposals/{id}/approve` is central's too — it moves a
+device in central's list — but the check is the edge's: the edge logs in at
+the proposed address with the login it holds and compares board, RouterOS
+version and MAC. Central then re-points the device, or records the refusal;
+the edge takes the new address from the configuration a few seconds later.
+The answers are those of the approval anywhere — `200` with the proposal,
+`approved` or `failed` with the reason — and the proposal stays pending
+whenever the edge gave no verdict: `503 edge_away`, `504 edge_timeout`
+(45 s), or the edge's own `409` (the device is paused there, or central's
+list has not reached the edge yet), `429` (the device's budget or protect
+mode) and `403` (the address is outside the edge's allowed subnets). The
+edge's side of it, `POST /devices/{id}/address-move/verify` — body
+`{old_address, new_address, mac}`, answer `{verified, board}` or
+`{verified: false, category, reason}` — answers central only (`404` for a
+browser) and changes nothing on the edge.
 
 `GET /system` (any logged-in user) shows where the link stands as
 `edge_link`: on an edge `outbox` — `{edge_id, epoch, acked_seq, last_seq,

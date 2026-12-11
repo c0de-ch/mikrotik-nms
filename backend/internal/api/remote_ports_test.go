@@ -53,6 +53,31 @@ func TestTheAPIServesWhatAnEdgeSends(t *testing.T) {
 		t.Errorf("GET /traffic/summary = %s (%v), want sw at its bridge's 4000 bps", rec.Body.String(), err)
 	}
 
+	// A device's faceplate is its inventory — which the stream brings — with
+	// the state and rates the edge sent a moment ago.
+	if err := queries.CreateDevice(db, &queries.Device{ID: "sw", Identity: "sw", Address: "192.0.2.20", Username: "u", PasswordEnc: "p", Status: "online"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := queries.SyncInterfaces(db, "sw", []queries.Interface{{DeviceID: "sw", Name: "ether1", Type: "ether"}}, nil, queries.Stamp{}); err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/devices/sw/ports", nil)
+	req.SetPathValue("id", "sw")
+	s.handleGetDevicePorts(rec, req)
+	var faceplate struct {
+		AgeSeconds *int `json:"age_seconds"`
+		Ports      []struct {
+			Name    string `json:"name"`
+			Running bool   `json:"running"`
+			RxBps   int64  `json:"rx_bps"`
+		} `json:"ports"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &faceplate); err != nil || len(faceplate.Ports) != 1 || faceplate.Ports[0].Name != "ether1" ||
+		!faceplate.Ports[0].Running || faceplate.Ports[0].RxBps != 3000 || faceplate.AgeSeconds == nil || *faceplate.AgeSeconds < 3 || *faceplate.AgeSeconds > 10 {
+		t.Errorf("GET /devices/sw/ports = %s (%v), want ether1 running at 3000 bps, read about 4 s ago", rec.Body.String(), err)
+	}
+
 	// The edge's minutes reach two minutes back: so does the history.
 	newest := now.Truncate(time.Minute).Add(-2 * time.Minute)
 	if _, err := db.Exec(`INSERT INTO device_minutes (device_id, bucket, polled_s) VALUES ('sw', ?, 60)`, newest.Unix()); err != nil {

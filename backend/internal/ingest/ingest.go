@@ -90,6 +90,7 @@ type applyFunc func(tx queries.DBTX, o edgeproto.Observation, at queries.Stamp) 
 // only times the observation carries — the same under either semantics.
 var applyFuncs = map[edgeproto.Kind]applyFunc{
 	edgeproto.KindClientSeen:            silentAt(ApplyClientSeen),
+	edgeproto.KindClientRefreshed:       silentAt(ApplyClientRefreshed),
 	edgeproto.KindNeighborSeen:          silentAt(ApplyNeighborSeen),
 	edgeproto.KindUplinksSeen:           silentAt(ApplyUplinksSeen),
 	edgeproto.KindPortHostsSeen:         silent(ApplyPortHostsSeen),

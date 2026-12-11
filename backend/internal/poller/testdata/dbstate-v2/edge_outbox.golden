@@ -43,6 +43,7 @@ all                             3049
 ## Kinds the hour does not emit
 
 addresses.seen
+client.refreshed
 device_finding.seen
 loop_event
 speed_test.run

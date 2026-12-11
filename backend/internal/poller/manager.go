@@ -214,7 +214,9 @@ func NewManager(db *sql.DB, pool *routeros.Pool, hub *ws.Hub, cfg *config.Config
 	// and it keeps their VLAN rows for the flow ifIndex sync. A panic in a
 	// read closes the device's pooled session.
 	m.hostReads = NewHostsPoller(hostsSeams(m.seamsAt(devsched.L2State), m.portStats), m.portStats, m.portStats, closePooledSession(pool), m.clock)
-	m.clients = NewClientRefresher(db, pool, resolver.New(db), m.caps, m.cadence)
+	// What a refresh finds is stored as the loops' reads are, and kept for
+	// central where they are.
+	m.clients = NewClientRefresher(db, pool, resolver.New(db), m.caps, m.cadence).UseConfig(cfg)
 	// The refresh pulls the scheduled client reads forward: with the
 	// scheduler on, at their priority and within the device's budget.
 	m.clients.UseDeviceLink(m.Link(devsched.L2State))
