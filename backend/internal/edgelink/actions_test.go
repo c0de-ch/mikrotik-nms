@@ -139,9 +139,11 @@ func TestAnActionThatFails(t *testing.T) {
 	if res, err := hub.Do(context.Background(), edgehub.Action{Method: "GET", Path: "/next"}); err != nil || res.Status != 200 {
 		t.Fatalf("the action after a panic: %+v, %v", res, err)
 	}
-	// Central gives it a second; the edge ends it then.
-	if _, err := hub.Do(context.Background(), edgehub.Action{Method: "GET", Path: "/long", TimeoutSeconds: 1}); !errors.Is(err, edgehub.ErrNoAnswer) {
-		t.Fatalf("an action that takes too long = %v, want ErrNoAnswer", err)
+	// Central gives it a second; the edge ends it then, and what it answers
+	// at that moment is the answer central gets.
+	res, err = hub.Do(context.Background(), edgehub.Action{Method: "GET", Path: "/long", TimeoutSeconds: 1})
+	if err != nil || res.Status != http.StatusGatewayTimeout {
+		t.Fatalf("an action that takes too long = %+v, %v; want the edge's answer once it ended it", res, err)
 	}
 	select {
 	case err := <-ended:
