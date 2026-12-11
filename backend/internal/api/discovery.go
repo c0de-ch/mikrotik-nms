@@ -10,10 +10,25 @@ import (
 	"github.com/mikrotik-nms/backend/internal/routeros"
 )
 
+// The network scans are device actions (relayed.go): they look at the
+// network the devices are on, which only the instance that reads the devices
+// is on — asked on a central whose edge runs its actions, they run there.
+// Both take longer than a request is given otherwise, so each names its time.
+const (
+	// mndpScanMax is the longest an MNDP scan listens.
+	mndpScanMax = 30 * time.Second
+	// deepScanMax bounds the deep scan's subnet sweep.
+	deepScanMax = 60 * time.Second
+	// mndpScanTime and deepScanTime are what the two requests may take: the
+	// scan, and a little for what is around it.
+	mndpScanTime = mndpScanMax + 5*time.Second
+	deepScanTime = deepScanMax + 5*time.Second
+)
+
 func (s *Server) handleDiscoverDevices(w http.ResponseWriter, r *http.Request) {
 	durationSec := 10
 	if v := r.URL.Query().Get("duration"); v != "" {
-		if d, err := strconv.Atoi(v); err == nil && d >= 1 && d <= 30 {
+		if d, err := strconv.Atoi(v); err == nil && d >= 1 && d <= int(mndpScanMax/time.Second) {
 			durationSec = d
 		}
 	}
@@ -60,7 +75,7 @@ var deepScanPorts = []int{8728, 8729, 8291}
 // reported with Source "both", keeping the richer neighbor metadata plus the
 // scanned open ports.
 func (s *Server) handleDeepScan(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), deepScanMax)
 	defer cancel()
 
 	merged := make(map[string]*DeepDiscoveredDevice)

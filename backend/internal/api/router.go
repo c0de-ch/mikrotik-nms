@@ -246,12 +246,15 @@ func NewRouter(db *sql.DB, hub *ws.Hub, cfg *config.Config, pool *routeros.Pool,
 				r.Delete("/{id}", s.handleDeleteUser)
 			})
 
-			// Discovery
-			r.Get("/discovery", s.handleDiscoverDevices)
+			// Discovery: a scan of the network the devices are on, by the
+			// instance that is on it — a device action (relayed.go), and one
+			// that takes longer than a request is given otherwise.
+			s.actionWithin(r, http.MethodGet, "/discovery", mndpScanTime, s.handleDiscoverDevices)
 			r.Get("/clients", s.handleListClients)
 			r.Get("/clients/cached", s.handleListClients)
 			r.Post("/clients/refresh", s.handleRefreshClients)
-			r.Get("/debug/wifi", s.handleDebugWifiRaw)
+			// A live read of the device's registration tables: a device action.
+			s.action(r, http.MethodGet, "/debug/wifi", s.handleDebugWifiRaw)
 
 			// WiFi tracking & MAC lookup
 			r.Get("/wifi/current", s.handleWifiCurrent)
@@ -300,7 +303,8 @@ func NewRouter(db *sql.DB, hub *ws.Hub, cfg *config.Config, pool *routeros.Pool,
 				// "Audit now" / "Diagnose now": one of each per device and hour.
 				s.action(r, http.MethodPost, "/devices/{id}/hygiene/audit", s.handleAuditNow)
 				s.action(r, http.MethodPost, "/devices/{id}/hygiene/diagnose", s.handleDiagnoseNow)
-				r.Get("/discovery/deep", s.handleDeepScan)
+				// The subnet sweep: run from the instance that reads the devices.
+				s.actionWithin(r, http.MethodGet, "/discovery/deep", deepScanTime, s.handleDeepScan)
 			})
 
 			// Topology

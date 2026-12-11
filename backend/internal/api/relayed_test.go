@@ -21,6 +21,7 @@ import (
 	"github.com/mikrotik-nms/backend/internal/edgehub"
 	"github.com/mikrotik-nms/backend/internal/icmpprobe"
 	"github.com/mikrotik-nms/backend/internal/poller"
+	"github.com/mikrotik-nms/backend/internal/routeros"
 )
 
 const relaySecret = "relay-test-secret-relay-test-secret"
@@ -112,7 +113,10 @@ func TestTheDeviceActionsAreTheseRoutes(t *testing.T) {
 	sort.Strings(got)
 	want := []string{
 		"GET /api/v1/connectivity/prober",
+		"GET /api/v1/debug/wifi",
 		"GET /api/v1/devices/{id}/addresses",
+		"GET /api/v1/discovery",
+		"GET /api/v1/discovery/deep",
 		"POST /api/v1/connectivity/speedtests/{id}/run",
 		"POST /api/v1/connectivity/targets/{id}/run",
 		"POST /api/v1/connectivity/targets/{id}/traceroute",
@@ -575,5 +579,118 @@ func TestAPingAskedOnCentralIsMeasuredAndKeptOnTheEdge(t *testing.T) {
 	// Central measured and stored nothing itself.
 	if err := center.s.db.QueryRow(`SELECT COUNT(*) FROM ping_samples`).Scan(&stored); err != nil || stored != 0 {
 		t.Errorf("%d samples on central before the stream brings it (%v), want 0", stored, err)
+	}
+}
+
+// A network scan asked on central runs on the edge — the instance that is
+// on the devices' network — and is given the time a scan takes: central
+// waits that long for the edge, not the few seconds of another action.
+func TestANetworkScanAskedOnCentralRunsOnTheEdge(t *testing.T) {
+	// Polling is off for the test: no scan leaves this machine, and the
+	// edge's refusal is what shows the scan was its to run.
+	routeros.SetDialPolicy(&routeros.DialPolicy{Enabled: false})
+	t.Cleanup(func() { routeros.SetDialPolicy(nil) })
+	edge := newRelayInstance(t, followingEdge())
+	if err := queries.CreateDevice(edge.s.db, &queries.Device{ID: "sw", Identity: "switch", Address: "192.0.2.1", Username: "u", APIPort: 8728, Status: "online", Tags: "[]"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := queries.UpsertNeighbor(edge.s.db, &queries.Neighbor{ID: "n1", DeviceID: "sw", LocalInterface: "ether2", NeighborAddress: "192.0.2.77",
+		NeighborMAC: "02:00:00:00:00:77", NeighborIdentity: "new-ap", NeighborBoard: "cAP ax", DiscoveredBy: "mndp"}, queries.Stamp{}); err != nil {
+		t.Fatal(err)
+	}
+	link := &fakeEdge{takes: true, connected: true, run: edge.run}
+	center := newRelayInstance(t, central(), WithEdgeActions(link))
+
+	// The deep scan: what the edge's database and the edge's sweep find.
+	rec := center.do("admin", http.MethodGet, "/api/v1/discovery/deep", "")
+	var found []DeepDiscoveredDevice
+	if err := json.Unmarshal(rec.Body.Bytes(), &found); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("the deep scan asked on central: %d %s", rec.Code, rec.Body.String())
+	}
+	if len(found) != 1 || found[0].Address != "192.0.2.77" || found[0].Identity != "new-ap" || found[0].SeenFrom != "switch" {
+		t.Errorf("central answered %+v, want the edge's unmanaged neighbor", found)
+	}
+	if len(link.got) != 1 || link.got[0].Path != "/api/v1/discovery/deep" || link.got[0].TimeoutSeconds != int(deepScanTime/time.Second) {
+		t.Fatalf("the edge was handed %+v, want the deep scan with %v to answer", link.got, deepScanTime)
+	}
+	// It is an admin's: a viewer is stopped on central.
+	if rec := center.do("viewer", http.MethodGet, "/api/v1/discovery/deep", ""); rec.Code != http.StatusForbidden || len(link.got) != 1 {
+		t.Errorf("a viewer's deep scan: %d, %d actions handed over in all", rec.Code, len(link.got))
+	}
+
+	// The MNDP scan: the edge's answer — here its refusal — with the query
+	// and the scan's time.
+	link.got = nil
+	rec = center.do("viewer", http.MethodGet, "/api/v1/discovery?duration=1", "")
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("the MNDP scan asked on central: %d %s, want the edge's 503", rec.Code, rec.Body.String())
+	}
+	if len(link.got) != 1 || link.got[0].Path != "/api/v1/discovery" || link.got[0].Query != "duration=1" || link.got[0].Role != "viewer" ||
+		link.got[0].TimeoutSeconds != int(mndpScanTime/time.Second) {
+		t.Errorf("the edge was handed %+v, want the MNDP scan with %v to answer", link.got, mndpScanTime)
+	}
+
+	// The raw wifi read is the edge's too, in an action's usual time.
+	link.got = nil
+	rec = center.do("viewer", http.MethodGet, "/api/v1/debug/wifi?device_id=sw", "")
+	if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "device not connected") {
+		t.Errorf("the raw wifi read asked on central: %d %s, want the edge's answer", rec.Code, rec.Body.String())
+	}
+	if len(link.got) != 1 || link.got[0].Query != "device_id=sw" || link.got[0].TimeoutSeconds != 0 {
+		t.Errorf("the edge was handed %+v", link.got)
+	}
+}
+
+// deadlineRecorder is a response that notes the write deadline it is given.
+type deadlineRecorder struct {
+	*httptest.ResponseRecorder
+	deadline time.Time
+}
+
+func (d *deadlineRecorder) SetWriteDeadline(t time.Time) error { d.deadline = t; return nil }
+
+// A scan may take longer than the server gives a request's answer: where it
+// runs — here, or on the edge with central waiting — the answer is given the
+// scan's time. An action that names no time is given no more than any
+// request here, and an action's usual time when it waits for the edge.
+func TestAScanIsGivenItsTimeWhereItRuns(t *testing.T) {
+	// No scan leaves this machine: the deep scan is asked without a subnet,
+	// and the MNDP scan only where the (fake) edge answers it.
+	routeros.SetDialPolicy(&routeros.DialPolicy{Enabled: false})
+	t.Cleanup(func() { routeros.SetDialPolicy(nil) })
+	ask := func(in *relayInstance, role, path string) time.Duration {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer "+in.tokens[role])
+		rec := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+		asked := time.Now()
+		in.h.ServeHTTP(rec, req)
+		if rec.Code >= 500 {
+			t.Fatalf("GET %s = %d %s", path, rec.Code, rec.Body.String())
+		}
+		if rec.deadline.IsZero() {
+			return 0
+		}
+		return rec.deadline.Sub(asked)
+	}
+	// An instance that reads its devices: the scan runs here.
+	polling := newRelayInstance(t, &config.Config{Pollers: config.PollersLocal})
+	if got := ask(polling, "admin", "/api/v1/discovery/deep"); got < deepScanTime {
+		t.Errorf("the deep scan's answer is given %v here, want at least the %v it may take", got, deepScanTime)
+	}
+	if got := ask(polling, "viewer", "/api/v1/connectivity/prober"); got != 0 {
+		t.Errorf("an action that names no time is given %v here, want the server's usual", got)
+	}
+	// A central whose edge runs it: the browser's request waits as long.
+	link := &fakeEdge{takes: true, connected: true, result: edgehub.ActionResult{Status: http.StatusOK, Body: []byte("[]")}}
+	center := newRelayInstance(t, central(), WithEdgeActions(link))
+	if got := ask(center, "admin", "/api/v1/discovery/deep"); got < deepScanTime {
+		t.Errorf("the deep scan's answer is given %v on central, want at least the %v the edge may take", got, deepScanTime)
+	}
+	if got := ask(center, "viewer", "/api/v1/discovery"); got < mndpScanTime {
+		t.Errorf("the MNDP scan's answer is given %v on central, want at least %v", got, mndpScanTime)
+	}
+	if got := ask(center, "viewer", "/api/v1/connectivity/prober"); got < edgehub.ActionAnswerTime || got >= mndpScanTime {
+		t.Errorf("an action that names no time is given %v on central, want an action's usual %v", got, edgehub.ActionAnswerTime)
 	}
 }
