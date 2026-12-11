@@ -80,8 +80,9 @@ func (s *Server) mountAddressProposalRoutes(r chi.Router) {
 		// For central only: the check of a move it was asked to approve,
 		// by the instance that reads the devices. Whether the password was
 		// typed just now is central's to check, on its approve route: an
-		// edge takes who asked from central, as for every relayed action.
-		s.actionWithin(r, http.MethodPost, moveVerifyPath, moveVerifyTime, s.handleVerifyAddressMove)
+		// edge takes who asked from central, as for every relayed action —
+		// so a browser's request for it is never relayed (relayedOnly).
+		s.relayedOnly(r, http.MethodPost, moveVerifyPath, s.handleVerifyAddressMove)
 	})
 }
 

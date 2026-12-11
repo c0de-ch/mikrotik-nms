@@ -1,0 +1,150 @@
+package api
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/mikrotik-nms/backend/internal/auth"
+	"github.com/mikrotik-nms/backend/internal/config"
+	"github.com/mikrotik-nms/backend/internal/database/queries"
+	"github.com/mikrotik-nms/backend/internal/edgehub"
+)
+
+// The routes only central asks for — the edge's check of an address move and
+// its login test of a new device — are reached through central's own
+// handlers alone (askEdge). A browser's request for one is answered 404 on
+// central and handed to no edge: relayed, it would have the edge log in with
+// a device's stored login at an address the browser names, with no fresh
+// password, no pending proposal and nothing in the audit log.
+func TestABrowserCannotHaveCentralRelayARouteOnlyCentralAsksFor(t *testing.T) {
+	m := newMoveLink(t)
+	m.fake.Reply("/system/resource/print", map[string]string{"board-name": "cAP ax", "version": "7.16"})
+	m.fake.Reply("/interface/print", map[string]string{"name": "ether1", "type": "ether", "mac-address": "04:F4:1C:00:00:56"})
+
+	verify := `{"old_address":"192.0.2.56","new_address":"` + m.fake.Host + `","mac":""}`
+	login := fmt.Sprintf(`{"address":%q,"api_port":%d,"username":"nms","password":"typed-Passw0rd"}`, m.fake.Host, m.fake.Port)
+	for path, body := range map[string]string{
+		"/api/v1/devices/d1/address-move/verify": verify,
+		"/api/v1/devices/login-test":             login,
+	} {
+		if rec := m.center.do("admin", http.MethodPost, path, body); rec.Code != http.StatusNotFound {
+			t.Errorf("an admin's request to central for POST %s = %d %s, want 404", path, rec.Code, rec.Body.String())
+		}
+	}
+	if len(m.link.got) != 0 {
+		t.Errorf("central handed the edge %d of a browser's requests for routes only central asks for: %+v", len(m.link.got), m.link.got)
+	}
+	if m.fake.Conns() != 0 {
+		t.Errorf("the device at the address the browser named saw %d connections", m.fake.Conns())
+	}
+
+	// Central's own approval still has the edge check the move.
+	if rec := m.center.do("admin", http.MethodPost, m.approve, ""); rec.Code != http.StatusOK {
+		t.Fatalf("an approval on central = %d %s", rec.Code, rec.Body.String())
+	}
+	if len(m.link.got) != 1 || m.link.got[0].Path != "/api/v1/devices/d1/address-move/verify" || m.fake.Logins() != 1 {
+		t.Errorf("the approval handed the edge %+v; the device saw %d logins, want the check's one", m.link.got, m.fake.Logins())
+	}
+}
+
+// The routes only central asks for are these, each a device action an edge
+// runs for its central, and each answers a browser 404 wherever it is asked:
+// on central, on an edge, on an instance that reads its own devices.
+func TestTheRoutesOnlyCentralAsksForAreThese(t *testing.T) {
+	want := []string{
+		"POST /api/v1/devices/login-test",
+		"POST /api/v1/devices/{id}/address-move/verify",
+	}
+	edge := &fakeEdge{takes: true, connected: true}
+	for name, cfg := range map[string]*config.Config{
+		"central":                            central(),
+		"an edge":                            followingEdge(),
+		"an instance that reads its devices": {Pollers: config.PollersLocal},
+	} {
+		in := newRelayInstance(t, cfg, WithEdgeActions(edge))
+		var got []string
+		for route := range in.s.onlyRelayed {
+			got = append(got, route)
+		}
+		sort.Strings(got)
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: the routes only central asks for are\n  %s\nwant\n  %s", name, strings.Join(got, "\n  "), strings.Join(want, "\n  "))
+		}
+		for _, route := range want {
+			if !in.s.actions[route] {
+				t.Errorf("%s: %s is no device action: no edge would run it for its central", name, route)
+			}
+			method, pattern, _ := strings.Cut(route, " ")
+			path := strings.Replace(pattern, "{id}", "d1", 1)
+			if rec := in.do("admin", method, path, `{"old_address":"192.0.2.56","new_address":"192.0.2.57"}`); rec.Code != http.StatusNotFound {
+				t.Errorf("%s: a browser's %s %s = %d %s, want 404", name, method, path, rec.Code, rec.Body.String())
+			}
+		}
+	}
+	if len(edge.got) != 0 {
+		t.Errorf("a browser's request was handed to the edge: %+v", edge.got)
+	}
+}
+
+// relayedOnly's own guard, whatever its handler checks: a request that
+// ServeRelayed did not build never reaches the handler, and is never handed
+// to an edge — also where an edge takes this instance's actions.
+func TestARouteOnlyCentralAsksForRunsOnlyWhatWasRelayed(t *testing.T) {
+	edge := &fakeEdge{takes: true, connected: true}
+	s := &Server{cfg: central(), edgeActions: edge}
+	ran := 0
+	r := chi.NewRouter()
+	s.relayedOnly(r, http.MethodPost, "/only-central", func(w http.ResponseWriter, _ *http.Request) {
+		ran++ // checks nothing itself
+		w.WriteHeader(http.StatusNoContent)
+	})
+	browser := httptest.NewRecorder()
+	r.ServeHTTP(browser, httptest.NewRequest(http.MethodPost, "/only-central", nil))
+	if browser.Code != http.StatusNotFound || ran != 0 || len(edge.got) != 0 {
+		t.Errorf("a browser's request = %d, handler ran %d times, handed to the edge %d times; want 404, 0, 0", browser.Code, ran, len(edge.got))
+	}
+	relayed := httptest.NewRecorder()
+	ctx := context.WithValue(context.Background(), relayedUserKey{}, &auth.ContextUser{Username: "kim (via central)", Role: "admin"})
+	r.ServeHTTP(relayed, httptest.NewRequest(http.MethodPost, "/only-central", nil).WithContext(ctx))
+	if relayed.Code != http.StatusNoContent || ran != 1 || len(edge.got) != 0 {
+		t.Errorf("a relayed request = %d, handler ran %d times, handed to the edge %d times; want 204, 1, 0", relayed.Code, ran, len(edge.got))
+	}
+	if !s.actions["POST /api/v1/only-central"] || !s.onlyRelayed["POST /api/v1/only-central"] {
+		t.Errorf("the route is not registered as a device action only central asks for: actions %v, only relayed %v", s.actions, s.onlyRelayed)
+	}
+}
+
+// What an edge runs for its central is the device action its check matched,
+// whatever the path holds: a "?" or "#" in it — a browser's %3F or %23,
+// which central decodes before it hands the path over — stays part of the
+// path, instead of cutting it into a path and a query or fragment that
+// would route the request to another route than the one checked: one that
+// is no device action.
+func TestAnEdgeRunsTheActionItMatchedWhateverThePathHolds(t *testing.T) {
+	in := newRelayInstance(t, followingEdge())
+	if err := queries.CreateDevice(in.s.db, &queries.Device{ID: "d1", Identity: "sw-planted", Address: "192.0.2.5",
+		Username: "u", PasswordEnc: "p", Status: "online"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/api/v1/devices/d1?/addresses", "/api/v1/devices/d1#/addresses"} {
+		res := in.run(context.Background(), edgehub.Action{ID: "a", Method: http.MethodGet, Path: path, User: "kim", Role: "admin"})
+		if strings.Contains(string(res.Body), "sw-planted") {
+			t.Errorf("GET %s ran GET /devices/{id} for central, which is no device action: %d %s", path, res.Status, res.Body)
+		}
+	}
+	// The action itself, asked as it should be, still runs: the device's
+	// addresses (refused here only because the device is not connected).
+	res := in.run(context.Background(), edgehub.Action{ID: "b", Method: http.MethodGet, Path: "/api/v1/devices/d1/addresses",
+		Query: "x=1", User: "kim", Role: "admin"})
+	if strings.Contains(string(res.Body), CodeNotRelayed) {
+		t.Errorf("GET /devices/d1/addresses was refused as no device action: %d %s", res.Status, res.Body)
+	}
+}

@@ -245,6 +245,10 @@ const clientGoneAfter = 24 * time.Hour
 // fleet on every call, so its scan fields (limited, timed_out) are still
 // present for a browser tab running the previous frontend.
 func (s *Server) handleListClients(w http.ResponseWriter, r *http.Request) {
+	// The refresh's state first, then the cache: on central the edge's
+	// records can arrive while the edge is asked, and a list that says the
+	// refresh is over has to carry what it found (untilArrived).
+	refresh := s.clientRefreshFor(r)
 	entries, err := queries.GetAllMACLookupsSlice(s.db)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load cached clients")
@@ -309,7 +313,7 @@ func (s *Server) handleListClients(w http.ResponseWriter, r *http.Request) {
 		"cached":    true,
 		"limited":   false,
 		"timed_out": false,
-		"refresh":   s.clientRefreshFor(r),
+		"refresh":   refresh,
 	}
 	// The cache is as old as its newest entry: every scheduled read and
 	// every refresh re-stamps the clients it saw.

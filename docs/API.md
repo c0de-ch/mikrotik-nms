@@ -437,8 +437,8 @@ Plain-API devices (`use_tls: false`) ignore the pin.
 
 | Method | Path | Role | Description |
 |---|---|---|---|
-| GET | `/discovery` | any | MNDP broadcast scan (UDP 5678). Query `duration` (1–30s, default 10). Run by the instance that reads the devices (a device action, see "Device actions on an instance that reads no devices"). |
-| GET | `/discovery/deep` | admin | Merge unmanaged neighbors with an optional subnet port-scan. Query `cidr` (e.g. `10.0.0.0/24`, at most a /22) probes ports 8728/8729/8291; the sweep is given up to 60 s. Run by the instance that reads the devices. |
+| GET | `/discovery` | any | MNDP broadcast scan (UDP 5678). Query `duration` (1–30s, default 10). Run by the instance that reads the devices (a device action, see "Device actions on an instance that reads no devices"). One MNDP scan runs there at a time: another is answered `429` with code `scan_running` and a `Retry-After` of how long the running one may still take. |
+| GET | `/discovery/deep` | admin | Merge unmanaged neighbors with an optional subnet port-scan. Query `cidr` (e.g. `10.0.0.0/24`, at most a /22) probes ports 8728/8729/8291; the sweep is given up to 60 s. Run by the instance that reads the devices, one sweep at a time (`429 scan_running` with `Retry-After` while one runs; a request without `cidr` sweeps nothing and is never refused). |
 
 Deep-scan results carry a `source` of `neighbor`, `port-scan`, or `both`.
 
@@ -1461,7 +1461,7 @@ an address that exists — plus `503 edge_away` / `504 edge_timeout` when the
 edge cannot be asked; nothing is stored then. A `password` in
 `PUT /devices/{id}` is sealed by the edge the same way (no login is tried,
 as an edit never tried one). The edge's side of it,
-`POST /devices/login-test`, answers central only: `404` for a browser.
+`POST /devices/login-test`, answers central only: `404` for a browser, on every instance — also on central, which never hands a browser's request for it to the edge.
 
 **Approving an address move on central.**
 `POST /devices/address-proposals/{id}/approve` is central's too — it moves a
@@ -1478,7 +1478,9 @@ mode) and `403` (the address is outside the edge's allowed subnets). The
 edge's side of it, `POST /devices/{id}/address-move/verify` — body
 `{old_address, new_address, mac}`, answer `{verified, board}` or
 `{verified: false, category, reason}` — answers central only (`404` for a
-browser) and changes nothing on the edge.
+browser, on every instance: central never hands a browser's request for it
+to the edge, which would otherwise log in with the device's stored login at
+an address the browser names) and changes nothing on the edge.
 
 `GET /system` (any logged-in user) shows where the link stands as
 `edge_link`: on an edge `outbox` — `{edge_id, epoch, acked_seq, last_seq,

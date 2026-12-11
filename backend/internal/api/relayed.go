@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"time"
 
@@ -99,6 +100,38 @@ func (s *Server) actionWithin(r chi.Router, method, pattern string, within time.
 	}
 	s.actions[method+" "+apiPrefix+pattern] = true
 	r.With(s.onEdge(within)).Method(method, pattern, h)
+}
+
+// relayedOnly registers a device action that only central asks for, from
+// its own handlers (askEdge) — the check of an address move, the login test
+// of a new device: an edge runs it for its central (ServeRelayed), and a
+// browser's request for it is answered 404 on every instance and handed to
+// no edge. Through the relay (action) a browser on central could otherwise
+// have the edge run it: such a route trusts central to have done what its
+// own handler does before asking — a fresh password, a pending proposal,
+// the audit entry. pattern is relative to /api/v1.
+func (s *Server) relayedOnly(r chi.Router, method, pattern string, h http.HandlerFunc) {
+	if s.actions == nil {
+		s.actions = map[string]bool{}
+	}
+	if s.onlyRelayed == nil {
+		s.onlyRelayed = map[string]bool{}
+	}
+	route := method + " " + apiPrefix + pattern
+	s.actions[route], s.onlyRelayed[route] = true, true
+	r.With(refuseUnrelayed).Method(method, pattern, h)
+}
+
+// refuseUnrelayed answers 404 to a request that ServeRelayed did not build:
+// a browser's.
+func refuseUnrelayed(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Context().Value(relayedUserKey{}) == nil {
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // Where a device action asked of this instance runs.
@@ -278,18 +311,19 @@ func (s *Server) ServeRelayed(ctx context.Context, a edgehub.Action) edgehub.Act
 	if !s.mux.Match(rctx, a.Method, a.Path) || !s.actions[a.Method+" "+rctx.RoutePattern()] {
 		return refuse(http.StatusNotFound, CodeNotRelayed, "this instance runs no such action for central: "+a.Method+" "+a.Path)
 	}
-	target := a.Path
-	if a.Query != "" {
-		target += "?" + a.Query
-	}
 	user := &auth.ContextUser{Username: a.User + " (via central)", Role: a.Role, AuthTime: a.AuthTime}
 	// The request is routed from the top: a routing context the caller's
 	// context may carry (another router's) is not this request's.
 	ctx = context.WithValue(ctx, chi.RouteCtxKey, (*chi.Context)(nil))
-	req, err := http.NewRequestWithContext(context.WithValue(ctx, relayedUserKey{}, user), a.Method, target, bytes.NewReader(a.Body))
+	req, err := http.NewRequestWithContext(context.WithValue(ctx, relayedUserKey{}, user), a.Method, "/", bytes.NewReader(a.Body))
 	if err != nil {
 		return refuse(http.StatusBadRequest, CodeNotRelayed, "the action is no request")
 	}
+	// Its URL is built from its parts, not parsed: the path routed is the
+	// path checked above, as it is. Parsed, a "?" or "#" in it — a browser's
+	// %3F or %23, which central decodes — would end the path there and route
+	// the request to another route than the device action it was checked as.
+	req.URL = &url.URL{Path: a.Path, RawQuery: a.Query}
 	if a.ContentType != "" {
 		req.Header.Set("Content-Type", a.ContentType)
 	}

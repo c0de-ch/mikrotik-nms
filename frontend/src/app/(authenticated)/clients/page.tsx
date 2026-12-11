@@ -50,6 +50,9 @@ function countdown(ms: number): string {
 // to follow the scheduled discovery.
 const REFRESH_POLL_MS = 3_000;
 const CACHE_POLL_MS = 60_000;
+// How many list answers in a row may come without the state of a running
+// refresh before the page stops treating it as running: about a minute.
+const UNKNOWN_WHILE_RUNNING_MAX = 20;
 
 function formatRate(rate?: string): string | undefined {
   if (!rate) return undefined;
@@ -94,21 +97,33 @@ export default function ClientsPage() {
   // The list is the cache the scheduled discovery keeps: reading it costs
   // the devices nothing, so the page simply re-reads it.
   const wasRunning = useRef(false);
+  // Answers in a row that did not know how a running refresh stands.
+  const unknownWhileRunning = useRef(0);
   const load = useCallback(async () => {
     if (!token) return;
     try {
       const result = await api.clients.cached(token);
       setClients(result.clients ?? []);
       setUpdatedAt(result.updated_at ?? null);
-      setRefresh(result.refresh ?? null);
       setLoaded(true);
       setLoadError(null);
-      const running = !!result.refresh?.running;
+      const r = result.refresh;
+      // On a central the state is its edge's, asked for each list: an answer
+      // without it — the edge slow or reconnecting for a moment — is no news
+      // while a refresh runs. The page keeps showing it running (and keeps
+      // asking every few seconds) until a state comes back, for a minute at
+      // most.
+      if (wasRunning.current && !r?.available && unknownWhileRunning.current < UNKNOWN_WHILE_RUNNING_MAX) {
+        unknownWhileRunning.current++;
+        return;
+      }
+      unknownWhileRunning.current = 0;
+      setRefresh(r ?? null);
+      const running = !!r?.running;
       // "Not running" alone is not "done": a central whose edge could not be
-      // asked for a moment reports no state at all. Only a refresh that says
-      // when it ended has a result to show.
-      if (wasRunning.current && !running && result.refresh?.finished_at) {
-        const r = result.refresh;
+      // asked reports no state at all. Only a refresh that says when it ended
+      // has a result to show.
+      if (wasRunning.current && !running && r?.finished_at) {
         toast.success(
           `Refreshed: ${r.clients} client(s) from ${r.devices_read} device(s)` +
             (r.timed_out ? " (some devices did not answer in time)" : ""),
@@ -139,6 +154,7 @@ export default function ClientsPage() {
       const result = await api.clients.refresh(token);
       setRefresh(result.refresh);
       wasRunning.current = result.refresh.running;
+      unknownWhileRunning.current = 0;
     } catch (err) {
       // 409 (one is running) and 429 (too soon) are answers, not failures:
       // the list says which, and until when.

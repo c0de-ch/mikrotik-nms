@@ -215,3 +215,48 @@ func TestAnEdgeAnswersCentralForItsClientRefresh(t *testing.T) {
 		t.Errorf("central's POST /clients/refresh = %d %s (starts %d), want this instance's refresh started", res.Status, res.Body, refresher.starts)
 	}
 }
+
+// The list a browser reads when central says the refresh is over is the
+// refreshed one. The refresh's records may arrive while central asks the
+// edge how it stands — the stream applies a record's row and the stream's
+// point in one transaction — so the cache is read after that question: an
+// answer that says "done" carries what the refresh found.
+func TestACentralsFinishedRefreshComesWithItsRows(t *testing.T) {
+	now := time.Now().UTC()
+	started, finished := now.Add(-10*time.Second), now.Add(-2*time.Second)
+	edge := &fakeEdge{takes: true, connected: true}
+	in := newRelayInstance(t, central(), WithEdgeActions(edge))
+	if _, err := queries.OpenStream(in.s.db, "k1m", "e1", now); err != nil {
+		t.Fatal(err)
+	}
+	edge.run = func(context.Context, edgehub.Action) edgehub.ActionResult {
+		// While central asks, the refresh's record arrives.
+		tx, err := in.s.db.Begin()
+		if err != nil {
+			t.Error(err)
+			return edgehub.ActionResult{Status: http.StatusInternalServerError}
+		}
+		defer func() { _ = tx.Rollback() }()
+		if err := queries.UpsertMACLookup(tx, &queries.MACLookup{MACAddress: "02:00:00:00:00:0B", IPAddress: "192.0.2.11", Source: "arp"}, queries.Stamp{}); err != nil {
+			t.Error(err)
+		}
+		if err := queries.SetStreamApplied(tx, "k1m", "e1", 40, now); err != nil {
+			t.Error(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Error(err)
+		}
+		body, _ := json.Marshal(map[string]any{"refresh": clientRefreshView{Available: true, ClientRefreshStatus: poller.ClientRefreshStatus{
+			MinIntervalSeconds: 300, StartedAt: &started, FinishedAt: &finished, Clients: 1, DevicesRead: 1,
+			Stream: &poller.ClientRefreshStream{Epoch: "e1", Seq: 40}}}})
+		return edgehub.ActionResult{Status: http.StatusOK, ContentType: "application/json", Body: body}
+	}
+
+	body := listClients(t, in, "viewer")
+	if body.Refresh.Running || body.Refresh.FinishedAt == nil {
+		t.Fatalf("the list's refresh = %+v, want it over: its record has arrived", body.Refresh)
+	}
+	if body.Total != 1 {
+		t.Errorf("the list says the refresh is over and has %d clients, want the refreshed one", body.Total)
+	}
+}
