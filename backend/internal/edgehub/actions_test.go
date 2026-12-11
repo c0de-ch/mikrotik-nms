@@ -208,6 +208,42 @@ func TestAnEdgeThatStoppedAskingIsAway(t *testing.T) {
 	}
 }
 
+// The edge ends an action at its time and answers then: that answer, on
+// its way when the time is up on central, is the one the asker gets — not
+// "no answer".
+func TestAnAnswerGivenWhenTheTimeIsUpStillCounts(t *testing.T) {
+	h, srv, _ := actionHub(t)
+	ask(t, srv, k1mToken, 0)
+
+	type outcome struct {
+		res ActionResult
+		err error
+	}
+	done := make(chan outcome, 1)
+	asked := time.Now()
+	go func() {
+		res, err := h.Do(context.Background(), Action{Method: "GET", Path: "/api/v1/long", TimeoutSeconds: 1})
+		done <- outcome{res, err}
+	}()
+	var a Action
+	waitFor(t, "the action to be handed out", func() bool {
+		_, actions := ask(t, srv, k1mToken, 0)
+		if len(actions) == 1 {
+			a = actions[0]
+		}
+		return a.ID != ""
+	})
+	// The edge answers a moment after the action's second is over.
+	time.Sleep(time.Until(asked.Add(time.Second + 200*time.Millisecond)))
+	if code := answerAction(t, srv, k1mToken, ActionResult{ID: a.ID, Status: http.StatusGatewayTimeout, Body: []byte("ended at its time")}); code != http.StatusNoContent {
+		t.Fatalf("the edge's answer was taken with %d, want 204", code)
+	}
+	got := <-done
+	if got.err != nil || got.res.Status != http.StatusGatewayTimeout || string(got.res.Body) != "ended at its time" {
+		t.Errorf("Do = %+v, %v; want the edge's answer", got.res, got.err)
+	}
+}
+
 // An action nobody answers in time ends with ErrNoAnswer, and an answer
 // that comes after it — or after the asker left — goes nowhere.
 func TestAnActionThatIsNotAnswered(t *testing.T) {
@@ -215,6 +251,7 @@ func TestAnActionThatIsNotAnswered(t *testing.T) {
 	ask(t, srv, k1mToken, 0)
 
 	done := make(chan error, 1)
+	asked := time.Now()
 	go func() {
 		_, err := h.Do(context.Background(), Action{Method: "GET", Path: "/api/v1/slow", TimeoutSeconds: 1})
 		done <- err
@@ -232,6 +269,10 @@ func TestAnActionThatIsNotAnswered(t *testing.T) {
 	}
 	if err := <-done; !errors.Is(err, ErrNoAnswer) {
 		t.Fatalf("Do = %v, want ErrNoAnswer", err)
+	}
+	// Central waited the action's time and the way back of its answer.
+	if waited := time.Since(asked); waited < time.Second+actionWayBack || waited > time.Second+actionWayBack+2*time.Second {
+		t.Errorf("central gave up after %v, want the action's second and %v for the way back", waited.Round(100*time.Millisecond), actionWayBack)
 	}
 	if code := answerAction(t, srv, k1mToken, ActionResult{ID: a.ID, Status: 200}); code != http.StatusNotFound {
 		t.Errorf("an answer after the asker gave up was taken with %d, want 404", code)

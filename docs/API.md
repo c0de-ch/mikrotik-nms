@@ -1438,7 +1438,7 @@ edge's own API would give. Two answers are central's own:
 | Status | `code` | Meaning |
 |---|---|---|
 | `503` | `edge_away` | The edge that reads the devices is not connected to this instance (or too many actions wait for it). `Retry-After` says when to try again. |
-| `504` | `edge_timeout` | The edge did not answer in time: 20 s, or the time a longer action may take (35 s for `GET /discovery`, 65 s for `GET /discovery/deep`, 45 s for the check of an address move). It may still finish what was asked. |
+| `504` | `edge_timeout` | The edge did not answer in time: 20 s, or the time a longer action may take (35 s for `GET /discovery`, 65 s for `GET /discovery/deep`, 45 s for the check of an address move), and 3 s on top for the answer's way back — the edge ends an action at its time and answers then, so this is an edge that did not answer at all. It may still finish what was asked. |
 
 A measurement an action takes (a ping sample, a traceroute, a speed sample)
 is stored by the edge and reaches central in its stream a moment later; the

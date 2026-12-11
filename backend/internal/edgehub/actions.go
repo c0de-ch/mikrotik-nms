@@ -91,6 +91,11 @@ const (
 	// unless the action says otherwise: what a browser's request to the
 	// edge's own API is given, and a little for the way.
 	ActionAnswerTime = 20 * time.Second
+	// actionWayBack is how much longer than an action's time central waits
+	// for its answer. The edge ends an action at its time and answers then:
+	// without the margin that answer and central's giving up fall on the
+	// same instant, and which of the two the browser got was chance.
+	actionWayBack = 3 * time.Second
 	// MaxActionBody bounds an action's body, maxActionResult its answer.
 	MaxActionBody   = 1 << 20
 	maxActionResult = 8 << 20
@@ -235,7 +240,8 @@ func (h *Handler) Do(ctx context.Context, a Action) (ActionResult, error) {
 	default: // a wake-up is pending already
 	}
 
-	timer := time.NewTimer(wait)
+	// The edge is told wait; its answer may take the way back on top.
+	timer := time.NewTimer(wait + actionWayBack)
 	defer timer.Stop()
 	select {
 	case res := <-p.done:
