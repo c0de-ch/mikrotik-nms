@@ -169,9 +169,37 @@ func TestACentralShowsARefreshAsRunningUntilItsRecordsArrive(t *testing.T) {
 }
 
 // A stream that stands still is not a refresh that runs: central holds a
-// finished refresh as running for a minute at most from when it first saw
-// the point its records end at — on its own clock, whatever the edge's
-// clock (which stamped FinishedAt) says.
+// finished refresh as running for a minute at most after it ended, as the
+// edge measures it — a duration, so whatever the edge's clock (which stamped
+// FinishedAt) says; an old refresh is never held, also when central sees it
+// for the first time.
+func TestCentralHoldsAFinishedRefreshAMinuteAfterItEnded(t *testing.T) {
+	s := &Server{db: newTestDB(t)}
+	now := time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC)
+	for name, finished := range map[string]time.Time{
+		"the edge's clock agrees":       now.Add(-5 * time.Second),
+		"the edge's clock is behind 1h": now.Add(-time.Hour),
+		"the edge's clock is ahead 1h":  now.Add(time.Hour),
+	} {
+		for _, step := range []struct {
+			ago  time.Duration
+			want bool
+		}{{0, true}, {5 * time.Second, true}, {59 * time.Second, true}, {61 * time.Second, false}, {time.Hour, false}} {
+			s.refreshHold = refreshHold{} // each as if central saw the point now for the first time
+			end, ago := finished, step.ago.Milliseconds()
+			view := clientRefreshView{Available: true, ClientRefreshStatus: poller.ClientRefreshStatus{FinishedAt: &end, FinishedAgoMs: &ago,
+				Stream: &poller.ClientRefreshStream{Epoch: "e9", Seq: 5}}}
+			s.untilArrived(&view, "k1m", now)
+			if held := view.Running && view.FinishedAt == nil; held != step.want {
+				t.Errorf("%s, ended %v ago: held %v, want %v", name, step.ago, held, step.want)
+			}
+		}
+	}
+}
+
+// An edge of a release that does not say how long ago its refresh ended:
+// central holds it for a minute at most from when it first saw the point its
+// records end at — on its own clock, whatever the edge's clock says.
 func TestCentralHoldsAFinishedRefreshAMinuteOnItsOwnClock(t *testing.T) {
 	s := &Server{db: newTestDB(t)}
 	t0 := time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC)

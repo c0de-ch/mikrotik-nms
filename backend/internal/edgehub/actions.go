@@ -71,10 +71,12 @@ type Action struct {
 	TimeoutSeconds int `json:"timeout_s"`
 	// Own is set when central asks this itself, from one of its own
 	// handlers (the check of an address move it approves, the login test of
-	// a device it adds), not on behalf of a browser's request. An edge runs
-	// the routes only central asks for (api: relayedOnly) only when it is
-	// set — so a central of a release that would relay a browser's request
-	// for one is refused, not obeyed. Absent from an older central's actions.
+	// a device it adds, how the client refresh stands), not on behalf of a
+	// browser's request. An edge runs the check of a move — a login with a
+	// device's stored login — only when it is set (api: relayedOnly with
+	// storedLogin), so a central of a release that relayed a browser's
+	// request for it is refused, not obeyed. Absent from an older central's
+	// actions.
 	Own bool `json:"own,omitempty"`
 }
 

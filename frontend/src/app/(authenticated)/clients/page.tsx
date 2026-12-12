@@ -148,6 +148,7 @@ export default function ClientsPage() {
       wasRunning.current = running;
       if (!running) ourStart.current = 0;
     } catch (err) {
+      if (asked < listApplied.current) return; // a newer answer has come
       setLoadError(err instanceof Error ? err.message : "Failed to load clients");
     }
   }, [token]);
@@ -173,6 +174,10 @@ export default function ClientsPage() {
       wasRunning.current = result.refresh.running;
       ourStart.current = result.refresh.started_at ? Date.parse(result.refresh.started_at) : 0;
       noNews.current = 0;
+      // A list request sent before this answer may have read the state from
+      // before the start — on an instance that never refreshed, one without
+      // started_at, which would read as news: it counts as overtaken.
+      listApplied.current = ++listAsked.current;
     } catch (err) {
       // 409 (one is running) and 429 (too soon) are answers, not failures:
       // the list says which, and until when.

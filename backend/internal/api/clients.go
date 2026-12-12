@@ -176,14 +176,21 @@ func (s *Server) clientRefreshFor(r *http.Request) clientRefreshView {
 // until what it found is here too: the edge's stream is applied up to the
 // point the refresh's records end at (ClientRefreshStatus.Stream). The list
 // a browser reads when the refresh is over is then the refreshed one. It
-// holds no longer than clientRefreshArrives after this instance first saw
-// that point — on its own clock: the edge's times are the edge's clock's.
+// holds no longer than clientRefreshArrives after the refresh ended, as the
+// edge measures it (FinishedAgoMs: a duration, so the two clocks need not
+// agree — the edge's FinishedAt is its clock's time); for an edge of a
+// release that does not say, no longer than that after this instance first
+// saw the point, on its own clock.
 func (s *Server) untilArrived(view *clientRefreshView, edge string, now time.Time) {
 	at := view.Stream
 	if view.Running || at == nil || view.FinishedAt == nil {
 		return
 	}
-	if now.Sub(s.refreshHold.since(at.Epoch+"/"+strconv.FormatInt(at.Seq, 10), now)) > clientRefreshArrives {
+	if ago := view.FinishedAgoMs; ago != nil {
+		if time.Duration(*ago)*time.Millisecond > clientRefreshArrives {
+			return
+		}
+	} else if now.Sub(s.refreshHold.since(at.Epoch+"/"+strconv.FormatInt(at.Seq, 10), now)) > clientRefreshArrives {
 		return
 	}
 	streams, err := queries.ListEdgeStreams(s.db)
@@ -200,8 +207,9 @@ func (s *Server) untilArrived(view *clientRefreshView, edge string, now time.Tim
 }
 
 // refreshHold remembers when this instance first saw the point a finished
-// refresh's records end at (untilArrived): one refresh runs at a time, so
-// the newest point is the one to remember.
+// refresh's records end at (untilArrived), for an edge that does not say how
+// long ago its refresh finished: one refresh runs at a time, so the point
+// seen last is the one to remember.
 type refreshHold struct {
 	mu    sync.Mutex
 	point string
