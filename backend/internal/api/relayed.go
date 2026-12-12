@@ -111,15 +111,29 @@ func (s *Server) actionWithin(r chi.Router, method, pattern string, within time.
 // have the edge run it: such a route trusts central to have done what its
 // own handler does before asking — a fresh password, a pending proposal,
 // the audit entry. pattern is relative to /api/v1.
-func (s *Server) relayedOnly(r chi.Router, method, pattern string, h http.HandlerFunc) {
+//
+// storedLogin marks one that logs in with a device's stored login — the
+// check of a move: an edge runs it only for central's own question
+// (edgehub.Action.Own), so that a central of a release that relayed a
+// browser's request for it is refused, not obeyed. The login test needs no
+// mark: it logs in only with what was typed for it, and an edge runs it for
+// any central — also one rolled back to a release without the mark, which
+// could otherwise add no device anywhere.
+func (s *Server) relayedOnly(r chi.Router, method, pattern string, storedLogin bool, h http.HandlerFunc) {
 	if s.actions == nil {
 		s.actions = map[string]bool{}
 	}
 	if s.onlyRelayed == nil {
 		s.onlyRelayed = map[string]bool{}
 	}
+	if s.ownOnly == nil {
+		s.ownOnly = map[string]bool{}
+	}
 	route := method + " " + apiPrefix + pattern
 	s.actions[route], s.onlyRelayed[route] = true, true
+	if storedLogin {
+		s.ownOnly[route] = true
+	}
 	r.With(refuseUnrelayed).Method(method, pattern, h)
 }
 
@@ -335,12 +349,14 @@ func (s *Server) ServeRelayed(ctx context.Context, a edgehub.Action) edgehub.Act
 	if !s.mux.Match(rctx, a.Method, a.Path) || !s.actions[a.Method+" "+rctx.RoutePattern()] {
 		return refuse(http.StatusNotFound, CodeNotRelayed, "this instance runs no such action for central: "+a.Method+" "+a.Path)
 	}
-	// A route only central asks for runs only for central's own question —
-	// never for a browser's request a central passed on (one of a release
-	// that did): it trusts central to have checked what its own handler
-	// checks first.
-	if s.onlyRelayed[a.Method+" "+rctx.RoutePattern()] && !a.Own {
-		return refuse(http.StatusNotFound, CodeNotRelayed, "only central's own handlers ask for this, not a browser: "+a.Method+" "+a.Path)
+	// A route only central asks for that logs in with a stored login runs
+	// only for central's own question — never for a browser's request a
+	// central passed on (one of a release that did): it trusts central to
+	// have checked what its own handler checks first.
+	if s.ownOnly[a.Method+" "+rctx.RoutePattern()] && !a.Own {
+		return refuse(http.StatusNotFound, CodeNotRelayed,
+			"this instance runs "+a.Method+" "+a.Path+" only when central asks it itself, and this central did not say so: "+
+				"it may run a release from before the mark, which is to be upgraded")
 	}
 	user := &auth.ContextUser{Username: a.User + " (via central)", Role: a.Role, AuthTime: a.AuthTime}
 	// The request is routed from the top: a routing context the caller's

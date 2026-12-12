@@ -81,7 +81,7 @@ func (s *Server) mountAddressProposalRoutes(r chi.Router) {
 		// typed just now is central's to check, on its approve route: an
 		// edge takes who asked from central, as for every relayed action —
 		// so a browser's request for it is never relayed (relayedOnly).
-		s.relayedOnly(r, http.MethodPost, moveVerifyPath, s.handleVerifyAddressMove)
+		s.relayedOnly(r, http.MethodPost, moveVerifyPath, true, s.handleVerifyAddressMove)
 	})
 }
 

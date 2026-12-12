@@ -166,12 +166,45 @@ func TestACentralShowsARefreshAsRunningUntilItsRecordsArrive(t *testing.T) {
 	running("a later refresh, not yet here", true)
 	status.Stream = nil
 	running("no point named", false)
+}
 
-	// A stream that stands still is not a refresh that runs.
-	status.Stream = &poller.ClientRefreshStream{Epoch: "e1", Seq: 41}
-	old := now.Add(-clientRefreshArrives - time.Second)
-	status.FinishedAt = &old
-	running("ended more than a minute ago", false)
+// A stream that stands still is not a refresh that runs: central holds a
+// finished refresh as running for a minute at most from when it first saw
+// the point its records end at — on its own clock, whatever the edge's
+// clock (which stamped FinishedAt) says.
+func TestCentralHoldsAFinishedRefreshAMinuteOnItsOwnClock(t *testing.T) {
+	s := &Server{db: newTestDB(t)}
+	t0 := time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC)
+	for name, finished := range map[string]time.Time{
+		"the edge's clock agrees":       t0.Add(-5 * time.Second),
+		"the edge's clock is behind 1h": t0.Add(-time.Hour),
+		"the edge's clock is ahead 1h":  t0.Add(time.Hour),
+	} {
+		s.refreshHold = refreshHold{}
+		held := func(at time.Time) bool {
+			end := finished
+			view := clientRefreshView{Available: true, ClientRefreshStatus: poller.ClientRefreshStatus{FinishedAt: &end,
+				Stream: &poller.ClientRefreshStream{Epoch: "e9", Seq: 5}}}
+			s.untilArrived(&view, "k1m", at)
+			return view.Running && view.FinishedAt == nil
+		}
+		for _, step := range []struct {
+			after time.Duration
+			want  bool
+		}{{0, true}, {30 * time.Second, true}, {59 * time.Second, true}, {61 * time.Second, false}, {10 * time.Minute, false}} {
+			if got := held(t0.Add(step.after)); got != step.want {
+				t.Errorf("%s: %v after central first saw the point: held %v, want %v", name, step.after, got, step.want)
+			}
+		}
+	}
+	// Another point is another refresh: its minute starts when it is seen.
+	s.refreshHold = refreshHold{}
+	if since := s.refreshHold.since("e9/5", t0); !since.Equal(t0) {
+		t.Errorf("first sight at %v, want %v", since, t0)
+	}
+	if since := s.refreshHold.since("e9/6", t0.Add(5*time.Minute)); !since.Equal(t0.Add(5 * time.Minute)) {
+		t.Errorf("a new point's first sight = %v, want when it was seen", since)
+	}
 }
 
 // The instance that reads the devices answers for its own refresh — to its

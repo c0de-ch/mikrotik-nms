@@ -101,10 +101,18 @@ export default function ClientsPage() {
   const ourStart = useRef(0);
   // Answers in a row that brought no news of a running refresh.
   const noNews = useRef(0);
+  // List requests are numbered: an answer that arrives after the answer to a
+  // newer request says nothing new (requests overtake each other — on a
+  // central each one asks the edge), and is dropped whole.
+  const listAsked = useRef(0);
+  const listApplied = useRef(0);
   const load = useCallback(async () => {
     if (!token) return;
+    const asked = ++listAsked.current;
     try {
       const result = await api.clients.cached(token);
+      if (asked < listApplied.current) return;
+      listApplied.current = asked;
       setClients(result.clients ?? []);
       setUpdatedAt(result.updated_at ?? null);
       setLoaded(true);
@@ -117,8 +125,10 @@ export default function ClientsPage() {
       // carries the state from before it). The page keeps showing the refresh
       // running, and keeps asking every few seconds, until real news comes —
       // for a minute at most.
-      const before = !!r?.available && ourStart.current > 0 &&
-        (r.started_at ? Date.parse(r.started_at) : 0) < ourStart.current;
+      // (A state without started_at is news: the instance that runs the
+      // refresh has lost it — restarted — and the refresh is over.)
+      const before = !!r?.available && ourStart.current > 0 && !!r.started_at &&
+        Date.parse(r.started_at) < ourStart.current;
       if (wasRunning.current && (!r?.available || before) && noNews.current < NO_NEWS_MAX) {
         noNews.current++;
         return;

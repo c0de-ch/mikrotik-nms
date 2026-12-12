@@ -95,11 +95,13 @@ type Server struct {
 	// side — the edge that runs them (nil: not wired) —; mux this router and
 	// actions the routes that are device actions, for an edge that runs its
 	// central's (ServeRelayed), which relayedEntry is handed; onlyRelayed
-	// those of them only central asks for, never relayed for a browser.
+	// those of them only central asks for, never relayed for a browser, and
+	// ownOnly those an edge runs only for central's own question.
 	edgeActions  EdgeActions
 	mux          chi.Router
 	actions      map[string]bool
 	onlyRelayed  map[string]bool
+	ownOnly      map[string]bool
 	relayedEntry func(run func(ctx context.Context, a edgehub.Action) edgehub.ActionResult)
 
 	// scanMNDP and scanSubnet are the network scans (nil: routeros.ScanMNDP
@@ -109,6 +111,10 @@ type Server struct {
 	scanSubnet func(ctx context.Context, cidr string, ports []int, timeout time.Duration, concurrency int) ([]routeros.PortScanResult, error)
 	mndpScan   scanSlot
 	sweepScan  scanSlot
+
+	// refreshHold is when this instance first saw the stream point of a
+	// finished client refresh it holds as running (clients.go).
+	refreshHold refreshHold
 
 	// alertStatus says what this instance's alert engine does (the poller
 	// manager's; nil = not wired, and the alerts page goes by the polling
@@ -310,7 +316,7 @@ func NewRouter(db *sql.DB, hub *ws.Hub, cfg *config.Config, pool *routeros.Pool,
 				// password sealed, by the instance that reads the devices —
 				// asked by central's own handlers, never relayed for a
 				// browser (relayedOnly).
-				s.relayedOnly(r, http.MethodPost, loginTestPath, s.handleLoginTest)
+				s.relayedOnly(r, http.MethodPost, loginTestPath, false, s.handleLoginTest)
 				r.With(s.decidedHere).Put("/devices/{id}", s.handleUpdateDevice)
 				r.With(s.decidedHere).Delete("/devices/{id}", s.handleDeleteDevice)
 				// Polling controls: pause, profile and class override.

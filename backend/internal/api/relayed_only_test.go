@@ -63,6 +63,9 @@ func TestTheRoutesOnlyCentralAsksForAreThese(t *testing.T) {
 		"POST /api/v1/devices/login-test",
 		"POST /api/v1/devices/{id}/address-move/verify",
 	}
+	// Of them, an edge runs only the move check only for central's own
+	// question: it logs in with a device's stored login.
+	wantOwnOnly := []string{"POST /api/v1/devices/{id}/address-move/verify"}
 	edge := &fakeEdge{takes: true, connected: true}
 	for name, cfg := range map[string]*config.Config{
 		"central":                            central(),
@@ -77,6 +80,13 @@ func TestTheRoutesOnlyCentralAsksForAreThese(t *testing.T) {
 		sort.Strings(got)
 		if !slices.Equal(got, want) {
 			t.Errorf("%s: the routes only central asks for are\n  %s\nwant\n  %s", name, strings.Join(got, "\n  "), strings.Join(want, "\n  "))
+		}
+		var ownOnly []string
+		for route := range in.s.ownOnly {
+			ownOnly = append(ownOnly, route)
+		}
+		if !slices.Equal(ownOnly, wantOwnOnly) {
+			t.Errorf("%s: the routes an edge runs only for central's own question are %v, want %v", name, ownOnly, wantOwnOnly)
 		}
 		for _, route := range want {
 			if !in.s.actions[route] {
@@ -102,7 +112,7 @@ func TestARouteOnlyCentralAsksForRunsOnlyWhatWasRelayed(t *testing.T) {
 	s := &Server{cfg: central(), edgeActions: edge}
 	ran := 0
 	r := chi.NewRouter()
-	s.relayedOnly(r, http.MethodPost, "/only-central", func(w http.ResponseWriter, _ *http.Request) {
+	s.relayedOnly(r, http.MethodPost, "/only-central", false, func(w http.ResponseWriter, _ *http.Request) {
 		ran++ // checks nothing itself
 		w.WriteHeader(http.StatusNoContent)
 	})
@@ -149,12 +159,16 @@ func TestAnEdgeRunsTheActionItMatchedWhateverThePathHolds(t *testing.T) {
 	}
 }
 
-// An edge runs a route only central asks for only when central asks it
-// itself: an action without that mark — what a central of a release that
-// relayed a browser's request for one would send — is refused and reaches no
-// device. Central marks its own questions, and only those: the check of a
-// move it approves carries the mark, a browser's device action does not.
-func TestAnEdgeRunsARouteOnlyCentralAsksForOnlyForCentralsOwnQuestion(t *testing.T) {
+// An edge checks a move — a login with a device's stored login — only when
+// central asks it itself: an action without that mark, what a central of a
+// release that relayed a browser's request for it would send, is refused and
+// reaches no device. The login test, which logs in only with what was typed
+// for it, runs for any central: one rolled back to a release without the
+// mark can still add a device. Central marks its own questions, and only
+// those: the check of a move it approves carries the mark, a browser's
+// device action does not.
+func TestAnEdgeChecksAMoveOnlyForCentralsOwnQuestion(t *testing.T) {
+	installCipher(t, edgeKey)
 	m := newMoveLink(t)
 	m.fake.Reply("/system/resource/print", map[string]string{"board-name": "cAP ax", "version": "7.16"})
 	m.fake.Reply("/interface/print", map[string]string{"name": "ether1", "type": "ether", "mac-address": "04:F4:1C:00:00:56"})
@@ -166,19 +180,20 @@ func TestAnEdgeRunsARouteOnlyCentralAsksForOnlyForCentralsOwnQuestion(t *testing
 	if res.Status != http.StatusNotFound || !strings.Contains(string(res.Body), CodeNotRelayed) || m.fake.Conns() != 0 {
 		t.Errorf("an unmarked check of a move = %d %s with %d connections, want 404 %s and none", res.Status, res.Body, m.fake.Conns(), CodeNotRelayed)
 	}
+	// An older central's own login test of a new device runs.
 	res = m.edge.run(context.Background(), edgehub.Action{Method: http.MethodPost, Path: "/api/v1/devices/login-test",
-		ContentType: "application/json", Body: []byte(fmt.Sprintf(`{"address":%q,"api_port":%d,"username":"nms","password":"x"}`, m.fake.Host, m.fake.Port)),
+		ContentType: "application/json", Body: []byte(fmt.Sprintf(`{"address":%q,"api_port":%d,"username":"nms","password":"typed-Passw0rd"}`, m.fake.Host, m.fake.Port)),
 		User: "admin", Role: "admin"})
-	if res.Status != http.StatusNotFound || !strings.Contains(string(res.Body), CodeNotRelayed) || m.fake.Conns() != 0 {
-		t.Errorf("an unmarked login test = %d %s with %d connections, want 404 %s and none", res.Status, res.Body, m.fake.Conns(), CodeNotRelayed)
+	if res.Status != http.StatusOK || m.fake.Logins() != 1 {
+		t.Errorf("an unmarked login test = %d %s with %d logins, want it run", res.Status, res.Body, m.fake.Logins())
 	}
 
 	// Central's own approval is marked, and checked.
 	if rec := m.center.do("admin", http.MethodPost, m.approve, ""); rec.Code != http.StatusOK {
 		t.Fatalf("an approval on central = %d %s", rec.Code, rec.Body.String())
 	}
-	if len(m.link.got) != 1 || !m.link.got[0].Own || m.fake.Logins() != 1 {
-		t.Errorf("the approval handed the edge %+v; the device saw %d logins", m.link.got, m.fake.Logins())
+	if len(m.link.got) != 1 || !m.link.got[0].Own || m.fake.Logins() != 2 {
+		t.Errorf("the approval handed the edge %+v; the device saw %d logins in all, want the login test's and the check's", m.link.got, m.fake.Logins())
 	}
 	// A browser's device action is not.
 	m.link.got = nil

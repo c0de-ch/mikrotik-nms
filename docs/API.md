@@ -1085,7 +1085,7 @@ Channel/routerboard responses summarize per-device outcomes, e.g.
 
 | Method | Path | Role | Description |
 |---|---|---|---|
-| GET | `/clients` | any | The client list from the cache (`mac_lookup`) the scheduled pollers keep: deduped by MAC, DNS-enriched. Each carries `active` and `last_seen`; a client no bridge table or wifi registration has listed for over 24 h (see **A client that is away**, under Connectivity) is `active: false` with `last_seen` when it was last listed, although ARP entries may still name it. **No device is contacted.** (This endpoint used to scan the whole fleet on every call; its `limit` and `timeout` parameters are ignored now.) `refresh` is the state of the on-demand refresh; `refresh.available` says whether one can be asked for here. On a central whose edge runs its device actions it is the edge's state — `available: false` while the edge cannot be asked — and a refresh the edge has finished stays `running` until what it found has arrived on central (a minute at most), so the list read when `running` turns false is the refreshed one. |
+| GET | `/clients` | any | The client list from the cache (`mac_lookup`) the scheduled pollers keep: deduped by MAC, DNS-enriched. Each carries `active` and `last_seen`; a client no bridge table or wifi registration has listed for over 24 h (see **A client that is away**, under Connectivity) is `active: false` with `last_seen` when it was last listed, although ARP entries may still name it. **No device is contacted.** (This endpoint used to scan the whole fleet on every call; its `limit` and `timeout` parameters are ignored now.) `refresh` is the state of the on-demand refresh; `refresh.available` says whether one can be asked for here. On a central whose edge runs its device actions it is the edge's state — `available: false` while the edge cannot be asked — and a refresh the edge has finished stays `running` until what it found has arrived on central (a minute at most from when central first saw it finished, on central's clock), so the list read when `running` turns false is the refreshed one. |
 | GET | `/clients/cached` | any | The same response as `/clients`. |
 | POST | `/clients/refresh` | any | Start an on-demand refresh of the cache: the ARP, DHCP-lease and wifi-registration reads the pollers make anyway, pulled forward once. Rate-limited **fleet-wide to one per 5 minutes**, one at a time. Answers at once: `202 {refresh}`; `409 {error, refresh}` while one is running; `429 {error, refresh}` with a `Retry-After` header inside the interval; `503` with `MIKROTIK_NMS_POLLERS=off`. Poll the list until `refresh.running` is false. Run by the instance that reads the devices (a device action, see "Device actions on an instance that reads no devices"). |
 | GET | `/clients/refresh` | any | `{refresh}`: how the on-demand refresh stands on the instance that runs it — what the list carries as `refresh` (a device action too). `refresh.stream` (`epoch`, `seq`), where that instance keeps its reads for a central, is where the last refresh's records end in its stream. |
@@ -1406,7 +1406,7 @@ question open:
 
 | Method | Path | Answer |
 |---|---|---|
-| GET | `/api/edge/v1/actions?wait=<seconds, at most 25>` | `200 {"actions": [{"id", "method", "path", "query"?, "content_type"?, "body"? (base64), "user", "role", "auth_time"?, "timeout_s", "own"?}]}` as soon as one is asked for (`own`: central asks this itself, from one of its own handlers, not on behalf of a browser's request — the only way an edge runs a route only central asks for); `204` — nothing was asked within `wait`; `409` — central is configured with more than one edge and hands its device actions to none. |
+| GET | `/api/edge/v1/actions?wait=<seconds, at most 25>` | `200 {"actions": [{"id", "method", "path", "query"?, "content_type"?, "body"? (base64), "user", "role", "auth_time"?, "timeout_s", "own"?}]}` as soon as one is asked for (`own`: central asks this itself, from one of its own handlers, not on behalf of a browser's request — the only way an edge runs the check of an address move, which logs in with a device's stored login); `204` — nothing was asked within `wait`; `409` — central is configured with more than one edge and hands its device actions to none. |
 | POST | `/api/edge/v1/actions/result` | Body `{"id", "status", "content_type"?, "retry_after"?, "body"? (base64)}` — the edge's API's answer to that action. `204` — passed on to the browser that asked; `404` — nobody waits for it any more (central gave up, or was restarted). |
 
 An action is a request of the browsers' API. The edge runs it through its
@@ -1461,7 +1461,7 @@ an address that exists — plus `503 edge_away` / `504 edge_timeout` when the
 edge cannot be asked; nothing is stored then. A `password` in
 `PUT /devices/{id}` is sealed by the edge the same way (no login is tried,
 as an edit never tried one). The edge's side of it,
-`POST /devices/login-test`, answers central only: `404` for a browser, on every instance — also on central, which never hands a browser's request for it to the edge — and an edge runs it only for central's own question (an action with `own: true`), never for a browser's request that a central of an older release passed on.
+`POST /devices/login-test`, answers central only: `404` for a browser, on every instance — also on central, which never hands a browser's request for it to the edge. An edge runs it for any central (it logs in only with what was typed for it), so a central rolled back to an older release can still add devices.
 
 **Approving an address move on central.**
 `POST /devices/address-proposals/{id}/approve` is central's too — it moves a
@@ -1481,7 +1481,7 @@ edge's side of it, `POST /devices/{id}/address-move/verify` — body
 browser, on every instance: central never hands a browser's request for it
 to the edge, which would otherwise log in with the device's stored login at
 an address the browser names; the edge runs it only for central's own
-question, `own: true`) and changes nothing on the edge.
+question, `own: true` — never for a browser's request that a central of an older release passed on) and changes nothing on the edge.
 
 `GET /system` (any logged-in user) shows where the link stands as
 `edge_link`: on an edge `outbox` — `{edge_id, epoch, acked_seq, last_seq,

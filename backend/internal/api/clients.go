@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/mikrotik-nms/backend/internal/database/queries"
@@ -175,10 +176,14 @@ func (s *Server) clientRefreshFor(r *http.Request) clientRefreshView {
 // until what it found is here too: the edge's stream is applied up to the
 // point the refresh's records end at (ClientRefreshStatus.Stream). The list
 // a browser reads when the refresh is over is then the refreshed one. It
-// holds no longer than clientRefreshArrives after the refresh ended.
+// holds no longer than clientRefreshArrives after this instance first saw
+// that point — on its own clock: the edge's times are the edge's clock's.
 func (s *Server) untilArrived(view *clientRefreshView, edge string, now time.Time) {
 	at := view.Stream
-	if view.Running || at == nil || view.FinishedAt == nil || now.Sub(*view.FinishedAt) > clientRefreshArrives {
+	if view.Running || at == nil || view.FinishedAt == nil {
+		return
+	}
+	if now.Sub(s.refreshHold.since(at.Epoch+"/"+strconv.FormatInt(at.Seq, 10), now)) > clientRefreshArrives {
 		return
 	}
 	streams, err := queries.ListEdgeStreams(s.db)
@@ -192,6 +197,25 @@ func (s *Server) untilArrived(view *clientRefreshView, edge string, now time.Tim
 		}
 	}
 	view.Running, view.FinishedAt = true, nil
+}
+
+// refreshHold remembers when this instance first saw the point a finished
+// refresh's records end at (untilArrived): one refresh runs at a time, so
+// the newest point is the one to remember.
+type refreshHold struct {
+	mu    sync.Mutex
+	point string
+	at    time.Time
+}
+
+// since returns when point was first seen, now if it is new.
+func (h *refreshHold) since(point string, now time.Time) time.Time {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.point != point {
+		h.point, h.at = point, now
+	}
+	return h.at
 }
 
 // handleClientRefreshState answers how the on-demand refresh stands on the
