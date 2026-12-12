@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -257,7 +256,9 @@ func (s *Server) verifyMoveOnEdge(w http.ResponseWriter, r *http.Request, edge s
 		writeError(w, http.StatusInternalServerError, "the move could not be handed to edge "+edge)
 		return moveVerdict{}, false
 	}
-	path := apiPrefix + strings.Replace(moveVerifyPath, "{id}", url.PathEscape(mv.DeviceID), 1)
+	// The id as it is: an edge routes the path it is given literally, as
+	// onEdge hands over the decoded path of a browser's request.
+	path := apiPrefix + strings.Replace(moveVerifyPath, "{id}", mv.DeviceID, 1)
 	waitsForEdge(w, moveVerifyTime)
 	res, err := s.askEdge(r.WithContext(context.WithoutCancel(r.Context())), http.MethodPost, path, "", "application/json", body, moveVerifyTime)
 	if s.writeEdgeFailure(w, r, edge, err) {

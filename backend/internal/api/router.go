@@ -258,8 +258,13 @@ func NewRouter(db *sql.DB, hub *ws.Hub, cfg *config.Config, pool *routeros.Pool,
 
 			// Discovery: a scan of the network the devices are on, by the
 			// instance that is on it — a device action (relayed.go), and one
-			// that takes longer than a request is given otherwise.
-			s.actionWithin(r, http.MethodGet, "/discovery", mndpScanTime, s.handleDiscoverDevices)
+			// that takes longer than a request is given otherwise. Admins
+			// only, as the deep scan and the UI's Discover: one runs at a
+			// time (scanSlot), and nobody else is to hold that one.
+			r.Group(func(r chi.Router) {
+				r.Use(auth.RequireRole("admin"))
+				s.actionWithin(r, http.MethodGet, "/discovery", mndpScanTime, s.handleDiscoverDevices)
+			})
 			r.Get("/clients", s.handleListClients)
 			r.Get("/clients/cached", s.handleListClients)
 			// The on-demand refresh reads the devices: asking for one, and

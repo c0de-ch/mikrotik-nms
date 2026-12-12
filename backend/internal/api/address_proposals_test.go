@@ -320,6 +320,12 @@ type moveLink struct {
 
 func newMoveLink(t *testing.T) *moveLink {
 	t.Helper()
+	return newMoveLinkFor(t, "d1")
+}
+
+// newMoveLinkFor is newMoveLink for a device whose id is id.
+func newMoveLinkFor(t *testing.T, id string) *moveLink {
+	t.Helper()
 	routeros.SetDialPolicy(nil)
 	fake := routerostest.NewDevice(t)
 	edge := newRelayInstance(t, followingEdge(), func(s *Server) { s.pool = routeros.NewPool() })
@@ -327,13 +333,13 @@ func newMoveLink(t *testing.T) *moveLink {
 	center := newRelayInstance(t, central(), WithEdgeActions(link))
 	for _, in := range []*relayInstance{center, edge} {
 		if err := queries.CreateDevice(in.s.db, &queries.Device{
-			ID: "d1", Identity: "ap1", Address: "192.0.2.56", APIPort: fake.Port,
+			ID: id, Identity: "ap1", Address: "192.0.2.56", APIPort: fake.Port,
 			Username: "nms", PasswordEnc: "secret", Board: "cAP ax", ROSVersion: "7.16", Status: "offline",
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := queries.UpsertAddressProposal(center.s.db, "d1", "192.0.2.56", fake.Host, "04:F4:1C:00:00:56", time.Now()); err != nil {
+	if _, err := queries.UpsertAddressProposal(center.s.db, id, "192.0.2.56", fake.Host, "04:F4:1C:00:00:56", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	ps, err := queries.ListAddressProposals(center.s.db, queries.ProposalPending, 0)
@@ -532,12 +538,12 @@ func TestTheMoveCheckAnswersCentralOnly(t *testing.T) {
 	if rec := m.edge.do("admin", http.MethodPost, "/api/v1/devices/d1/address-move/verify", body); rec.Code != http.StatusNotFound {
 		t.Errorf("a browser's request to the edge's check = %d %s, want 404", rec.Code, rec.Body.String())
 	}
-	res := m.edge.run(context.Background(), edgehub.Action{Method: http.MethodPost, Path: "/api/v1/devices/d1/address-move/verify",
+	res := m.edge.run(context.Background(), edgehub.Action{Own: true, Method: http.MethodPost, Path: "/api/v1/devices/d1/address-move/verify",
 		ContentType: "application/json", Body: []byte(body), User: "guest", Role: "viewer"})
 	if res.Status != http.StatusForbidden {
 		t.Errorf("the check asked in a viewer's name = %d %s, want 403", res.Status, res.Body)
 	}
-	res = m.edge.run(context.Background(), edgehub.Action{Method: http.MethodPost, Path: "/api/v1/devices/d1/address-move/verify",
+	res = m.edge.run(context.Background(), edgehub.Action{Own: true, Method: http.MethodPost, Path: "/api/v1/devices/d1/address-move/verify",
 		ContentType: "application/json", Body: []byte(`{"new_address":"` + m.fake.Host + `"}`), User: "kim", Role: "admin"})
 	if res.Status != http.StatusBadRequest {
 		t.Errorf("a check that names no old address = %d %s, want 400", res.Status, res.Body)
@@ -546,7 +552,7 @@ func TestTheMoveCheckAnswersCentralOnly(t *testing.T) {
 		t.Fatalf("the device was contacted %d times by requests that were refused", m.fake.Conns())
 	}
 	// Asked by central in an admin's name, it is run — and changes nothing here.
-	res = m.edge.run(context.Background(), edgehub.Action{Method: http.MethodPost, Path: "/api/v1/devices/d1/address-move/verify",
+	res = m.edge.run(context.Background(), edgehub.Action{Own: true, Method: http.MethodPost, Path: "/api/v1/devices/d1/address-move/verify",
 		ContentType: "application/json", Body: []byte(body), User: "kim", Role: "admin"})
 	var verdict moveVerdict
 	if err := json.Unmarshal(res.Body, &verdict); err != nil || res.Status != http.StatusOK || !verdict.Verified || verdict.Board != "cAP ax" {

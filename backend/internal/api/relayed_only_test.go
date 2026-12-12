@@ -148,3 +148,86 @@ func TestAnEdgeRunsTheActionItMatchedWhateverThePathHolds(t *testing.T) {
 		t.Errorf("GET /devices/d1/addresses was refused as no device action: %d %s", res.Status, res.Body)
 	}
 }
+
+// An edge runs a route only central asks for only when central asks it
+// itself: an action without that mark — what a central of a release that
+// relayed a browser's request for one would send — is refused and reaches no
+// device. Central marks its own questions, and only those: the check of a
+// move it approves carries the mark, a browser's device action does not.
+func TestAnEdgeRunsARouteOnlyCentralAsksForOnlyForCentralsOwnQuestion(t *testing.T) {
+	m := newMoveLink(t)
+	m.fake.Reply("/system/resource/print", map[string]string{"board-name": "cAP ax", "version": "7.16"})
+	m.fake.Reply("/interface/print", map[string]string{"name": "ether1", "type": "ether", "mac-address": "04:F4:1C:00:00:56"})
+
+	// A browser's request, as an older central relays it.
+	res := m.edge.run(context.Background(), edgehub.Action{Method: http.MethodPost, Path: "/api/v1/devices/d1/address-move/verify",
+		ContentType: "application/json", Body: []byte(`{"old_address":"192.0.2.56","new_address":"` + m.fake.Host + `","mac":""}`),
+		User: "admin", Role: "admin"})
+	if res.Status != http.StatusNotFound || !strings.Contains(string(res.Body), CodeNotRelayed) || m.fake.Conns() != 0 {
+		t.Errorf("an unmarked check of a move = %d %s with %d connections, want 404 %s and none", res.Status, res.Body, m.fake.Conns(), CodeNotRelayed)
+	}
+	res = m.edge.run(context.Background(), edgehub.Action{Method: http.MethodPost, Path: "/api/v1/devices/login-test",
+		ContentType: "application/json", Body: []byte(fmt.Sprintf(`{"address":%q,"api_port":%d,"username":"nms","password":"x"}`, m.fake.Host, m.fake.Port)),
+		User: "admin", Role: "admin"})
+	if res.Status != http.StatusNotFound || !strings.Contains(string(res.Body), CodeNotRelayed) || m.fake.Conns() != 0 {
+		t.Errorf("an unmarked login test = %d %s with %d connections, want 404 %s and none", res.Status, res.Body, m.fake.Conns(), CodeNotRelayed)
+	}
+
+	// Central's own approval is marked, and checked.
+	if rec := m.center.do("admin", http.MethodPost, m.approve, ""); rec.Code != http.StatusOK {
+		t.Fatalf("an approval on central = %d %s", rec.Code, rec.Body.String())
+	}
+	if len(m.link.got) != 1 || !m.link.got[0].Own || m.fake.Logins() != 1 {
+		t.Errorf("the approval handed the edge %+v; the device saw %d logins", m.link.got, m.fake.Logins())
+	}
+	// A browser's device action is not.
+	m.link.got = nil
+	_ = m.center.do("admin", http.MethodGet, "/api/v1/devices/d1/addresses", "")
+	if len(m.link.got) != 1 || m.link.got[0].Own {
+		t.Errorf("a browser's device action was handed over as %+v, want it unmarked", m.link.got)
+	}
+}
+
+// A path whose escapes decode to a "?" or "#" is no device action's, and
+// central does not hand it to an edge: one of a release before the URL
+// change cuts it there and routes the rest to another route — the login
+// test, say.
+func TestCentralRelaysNoPathThatDecodesToAQueryOrFragment(t *testing.T) {
+	edge := &fakeEdge{takes: true, connected: true, result: edgehub.ActionResult{Status: http.StatusOK, Body: []byte("{}")}}
+	in := newRelayInstance(t, central(), WithEdgeActions(edge))
+	for _, path := range []string{
+		"/api/v1/devices/login-test%3F/hygiene/audit",
+		"/api/v1/devices/login-test%23/hygiene/audit",
+		"/api/v1/devices/d1%3F/addresses",
+	} {
+		method := http.MethodPost
+		if strings.HasSuffix(path, "/addresses") {
+			method = http.MethodGet
+		}
+		if rec := in.do("admin", method, path, `{"address":"192.0.2.9","username":"u","password":"p"}`); rec.Code != http.StatusNotFound {
+			t.Errorf("%s %s = %d %s, want 404", method, path, rec.Code, rec.Body.String())
+		}
+	}
+	if len(edge.got) != 0 {
+		t.Errorf("central handed the edge %+v", edge.got)
+	}
+	// An ordinary device action is still handed over.
+	if rec := in.do("admin", http.MethodGet, "/api/v1/devices/d1/addresses", ""); rec.Code != http.StatusOK || len(edge.got) != 1 {
+		t.Errorf("an ordinary device action = %d with %d handed over, want the edge's 200", rec.Code, len(edge.got))
+	}
+}
+
+// A device whose id an escape would change — an import can bring one — is
+// approved across the link as any other: central hands the edge the id as it
+// is, and the edge routes the path literally.
+func TestAMoveOfADeviceWithAnOddIdIsCheckedByItsEdge(t *testing.T) {
+	for _, id := range []string{"d 1", "dé1", "d+1"} {
+		m := newMoveLinkFor(t, id)
+		m.fake.Reply("/system/resource/print", map[string]string{"board-name": "cAP ax", "version": "7.16"})
+		m.fake.Reply("/interface/print", map[string]string{"name": "ether1", "type": "ether", "mac-address": "04:F4:1C:00:00:56"})
+		rec := m.center.do("admin", http.MethodPost, m.approve, "")
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"approved"`) || m.fake.Logins() != 1 {
+			t.Errorf("device %q: approval = %d %s with %d logins at the new address, want approved after one", id, rec.Code, rec.Body.String(), m.fake.Logins())
+		}
+	}
+}
