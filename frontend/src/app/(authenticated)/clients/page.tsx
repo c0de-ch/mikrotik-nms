@@ -101,6 +101,9 @@ export default function ClientsPage() {
   const ourStart = useRef(0);
   // Answers in a row that brought no news of a running refresh.
   const noNews = useRef(0);
+  // When the refresh last announced began (ms; 0: none): each is announced
+  // once.
+  const announcedStart = useRef(0);
   // List requests are numbered: an answer that arrives after the answer to a
   // newer request says nothing new (requests overtake each other — on a
   // central each one asks the edge), and is dropped whole.
@@ -139,7 +142,9 @@ export default function ClientsPage() {
       // "Not running" alone is not "done": a central whose edge could not be
       // asked reports no state at all. Only a refresh that says when it ended
       // has a result to show.
-      if (wasRunning.current && !running && r?.finished_at) {
+      const startedMs = r?.started_at ? Date.parse(r.started_at) : 0;
+      if (wasRunning.current && !running && r?.finished_at && (startedMs === 0 || startedMs !== announcedStart.current)) {
+        announcedStart.current = startedMs;
         toast.success(
           `Refreshed: ${r.clients} client(s) from ${r.devices_read} device(s)` +
             (r.timed_out ? " (some devices did not answer in time)" : ""),
@@ -170,6 +175,10 @@ export default function ClientsPage() {
     setStarting(true);
     try {
       const result = await api.clients.refresh(token);
+      // The start's answer can come later than lists that already followed
+      // this refresh to its end and announced it: it does not reopen it.
+      const began = result.refresh.started_at ? Date.parse(result.refresh.started_at) : 0;
+      if (began > 0 && began === announcedStart.current) return;
       setRefresh(result.refresh);
       wasRunning.current = result.refresh.running;
       ourStart.current = result.refresh.started_at ? Date.parse(result.refresh.started_at) : 0;
