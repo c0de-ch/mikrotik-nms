@@ -6,7 +6,9 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -101,6 +103,52 @@ func (s *Server) actionWithin(r chi.Router, method, pattern string, within time.
 	r.With(s.onEdge(within)).Method(method, pattern, h)
 }
 
+// relayedOnly registers a device action that only central asks for, from
+// its own handlers (askEdge) — the check of an address move, the login test
+// of a new device: an edge runs it for its central (ServeRelayed), and a
+// browser's request for it is answered 404 on every instance and handed to
+// no edge. Through the relay (action) a browser on central could otherwise
+// have the edge run it: such a route trusts central to have done what its
+// own handler does before asking — a fresh password, a pending proposal,
+// the audit entry. pattern is relative to /api/v1.
+//
+// storedLogin marks one that logs in with a device's stored login — the
+// check of a move: an edge runs it only for central's own question
+// (edgehub.Action.Own), so that a central of a release that relayed a
+// browser's request for it is refused, not obeyed. The login test needs no
+// mark: it logs in only with what was typed for it, and an edge runs it for
+// any central — also one rolled back to a release without the mark, which
+// could otherwise add no device anywhere.
+func (s *Server) relayedOnly(r chi.Router, method, pattern string, storedLogin bool, h http.HandlerFunc) {
+	if s.actions == nil {
+		s.actions = map[string]bool{}
+	}
+	if s.onlyRelayed == nil {
+		s.onlyRelayed = map[string]bool{}
+	}
+	if s.ownOnly == nil {
+		s.ownOnly = map[string]bool{}
+	}
+	route := method + " " + apiPrefix + pattern
+	s.actions[route], s.onlyRelayed[route] = true, true
+	if storedLogin {
+		s.ownOnly[route] = true
+	}
+	r.With(refuseUnrelayed).Method(method, pattern, h)
+}
+
+// refuseUnrelayed answers 404 to a request that ServeRelayed did not build:
+// a browser's.
+func refuseUnrelayed(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Context().Value(relayedUserKey{}) == nil {
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // Where a device action asked of this instance runs.
 const (
 	// ActionsHere: this instance reads the devices itself.
@@ -152,6 +200,14 @@ func (s *Server) onEdge(within time.Duration) func(http.Handler) http.Handler {
 				here(w, r)
 				return
 			}
+			// The path is handed over decoded: one whose escapes decode to a
+			// "?" or "#" is no device action's (their parameters are ids),
+			// and an edge of a release before this one would cut it there
+			// and route the rest to another route.
+			if strings.ContainsAny(r.URL.Path, "?#") {
+				writeError(w, http.StatusNotFound, "not found")
+				return
+			}
 			if !connected {
 				s.writeEdgeFailure(w, r, edge, edgehub.ErrEdgeAway)
 				return
@@ -162,7 +218,7 @@ func (s *Server) onEdge(within time.Duration) func(http.Handler) http.Handler {
 				return
 			}
 			waitsForEdge(w, within)
-			res, err := s.askEdge(r, r.Method, r.URL.Path, r.URL.RawQuery, r.Header.Get("Content-Type"), body, within)
+			res, err := s.relayToEdge(r, within, body)
 			if errors.Is(err, edgehub.ErrNoActionEdge) {
 				// It stopped taking actions between the look and the hand-over.
 				here(w, r)
@@ -189,10 +245,25 @@ func waitsForEdge(w http.ResponseWriter, within time.Duration) {
 	answersWithin(w, max(within, edgehub.ActionAnswerTime))
 }
 
-// askEdge hands the edge that runs this instance's device actions one, in
-// the name of r's user, and returns the edge's answer. within is how long
-// the action may take (0: what an action is given, edgehub.ActionAnswerTime).
+// askEdge asks the edge that runs this instance's device actions a question
+// of this instance's own — one of its handlers needs the answer: the check
+// of an address move, the login test of a new device, how the client refresh
+// stands — in the name of r's user, and returns the edge's answer. within is
+// how long the action may take (0: what an action is given,
+// edgehub.ActionAnswerTime).
 func (s *Server) askEdge(r *http.Request, method, path, query, contentType string, body []byte, within time.Duration) (edgehub.ActionResult, error) {
+	return s.handEdge(r, method, path, query, contentType, body, within, true)
+}
+
+// relayToEdge hands the edge a browser's request for a device action
+// (onEdge), as the browser sent it.
+func (s *Server) relayToEdge(r *http.Request, within time.Duration, body []byte) (edgehub.ActionResult, error) {
+	return s.handEdge(r, r.Method, r.URL.Path, r.URL.RawQuery, r.Header.Get("Content-Type"), body, within, false)
+}
+
+// handEdge hands the edge an action in the name of r's user; own says
+// whether it is this instance's own question (edgehub.Action.Own).
+func (s *Server) handEdge(r *http.Request, method, path, query, contentType string, body []byte, within time.Duration, own bool) (edgehub.ActionResult, error) {
 	user := auth.UserFromContext(r.Context())
 	if user == nil {
 		return edgehub.ActionResult{}, errNoUser
@@ -200,7 +271,7 @@ func (s *Server) askEdge(r *http.Request, method, path, query, contentType strin
 	return s.edgeActions.Do(r.Context(), edgehub.Action{
 		Method: method, Path: path, Query: query, ContentType: contentType, Body: body,
 		User: user.Username, Role: user.Role, AuthTime: user.AuthTime,
-		TimeoutSeconds: int(within / time.Second),
+		TimeoutSeconds: int(within / time.Second), Own: own,
 	})
 }
 
@@ -278,18 +349,28 @@ func (s *Server) ServeRelayed(ctx context.Context, a edgehub.Action) edgehub.Act
 	if !s.mux.Match(rctx, a.Method, a.Path) || !s.actions[a.Method+" "+rctx.RoutePattern()] {
 		return refuse(http.StatusNotFound, CodeNotRelayed, "this instance runs no such action for central: "+a.Method+" "+a.Path)
 	}
-	target := a.Path
-	if a.Query != "" {
-		target += "?" + a.Query
+	// A route only central asks for that logs in with a stored login runs
+	// only for central's own question — never for a browser's request a
+	// central passed on (one of a release that did): it trusts central to
+	// have checked what its own handler checks first.
+	if s.ownOnly[a.Method+" "+rctx.RoutePattern()] && !a.Own {
+		return refuse(http.StatusNotFound, CodeNotRelayed,
+			"this instance runs "+a.Method+" "+a.Path+" only when central asks it itself, and this central did not say so: "+
+				"it may run a release from before the mark, which is to be upgraded")
 	}
 	user := &auth.ContextUser{Username: a.User + " (via central)", Role: a.Role, AuthTime: a.AuthTime}
 	// The request is routed from the top: a routing context the caller's
 	// context may carry (another router's) is not this request's.
 	ctx = context.WithValue(ctx, chi.RouteCtxKey, (*chi.Context)(nil))
-	req, err := http.NewRequestWithContext(context.WithValue(ctx, relayedUserKey{}, user), a.Method, target, bytes.NewReader(a.Body))
+	req, err := http.NewRequestWithContext(context.WithValue(ctx, relayedUserKey{}, user), a.Method, "/", bytes.NewReader(a.Body))
 	if err != nil {
 		return refuse(http.StatusBadRequest, CodeNotRelayed, "the action is no request")
 	}
+	// Its URL is built from its parts, not parsed: the path routed is the
+	// path checked above, as it is. Parsed, a "?" or "#" in it — a browser's
+	// %3F or %23, which central decodes — would end the path there and route
+	// the request to another route than the device action it was checked as.
+	req.URL = &url.URL{Path: a.Path, RawQuery: a.Query}
 	if a.ContentType != "" {
 		req.Header.Set("Content-Type", a.ContentType)
 	}

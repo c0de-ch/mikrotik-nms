@@ -2,6 +2,7 @@ package edgelink
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -77,8 +78,48 @@ func TestTheEdgeRunsWhatCentralHandsIt(t *testing.T) {
 	}
 	a := ran[0]
 	if a.ID == "" || a.Method != "POST" || a.Path != "/api/v1/connectivity/targets/isp/run" || a.Query != "x=1" ||
-		a.ContentType != "application/json" || string(a.Body) != `{"count":3}` || a.User != "kim" || a.Role != "admin" || !a.AuthTime.Equal(at) {
+		a.ContentType != "application/json" || string(a.Body) != `{"count":3}` || a.User != "kim" || a.Role != "admin" || !a.AuthTime.Equal(at) || a.Own {
 		t.Errorf("the edge was handed %+v", a)
+	}
+}
+
+// Central's mark of its own question survives the way to the edge — its JSON
+// and the edge's — and an action without it, as an older central sends, is
+// unmarked on the edge.
+func TestTheMarkOfCentralsOwnQuestionTravels(t *testing.T) {
+	var mu sync.Mutex
+	var ran []Action
+	hub, _, _ := actionLink(t, func(_ context.Context, a Action) ActionResult {
+		mu.Lock()
+		ran = append(ran, a)
+		mu.Unlock()
+		return ActionResult{Status: 200}
+	})
+	for _, own := range []bool{true, false} {
+		if _, err := hub.Do(context.Background(), edgehub.Action{Method: "POST", Path: "/api/v1/devices/d1/address-move/verify",
+			User: "kim", Role: "admin", Own: own}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(ran) != 2 || !ran[0].Own || ran[1].Own {
+		t.Errorf("the edge was handed %+v, want the first marked and the second not", ran)
+	}
+	// What an older central writes: no "own" at all.
+	var older struct {
+		Actions []Action `json:"actions"`
+	}
+	if err := json.Unmarshal([]byte(`{"actions":[{"id":"a1","method":"POST","path":"/api/v1/devices/login-test","user":"kim","role":"admin","timeout_s":20}]}`), &older); err != nil {
+		t.Fatal(err)
+	}
+	if len(older.Actions) != 1 || older.Actions[0].Own {
+		t.Errorf("an older central's action decodes as %+v, want it unmarked", older.Actions)
+	}
+	// The edge hands its API the action as an edgehub.Action (main.go):
+	// the two types must stay convertible, the mark included.
+	if converted := edgehub.Action(Action{Own: true}); !converted.Own {
+		t.Error("the mark is lost converting an edgelink.Action to an edgehub.Action")
 	}
 }
 

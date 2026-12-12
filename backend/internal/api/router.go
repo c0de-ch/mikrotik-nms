@@ -94,11 +94,27 @@ type Server struct {
 	// The relay of device actions (relayed.go): edgeActions is central's
 	// side — the edge that runs them (nil: not wired) —; mux this router and
 	// actions the routes that are device actions, for an edge that runs its
-	// central's (ServeRelayed), which relayedEntry is handed.
+	// central's (ServeRelayed), which relayedEntry is handed; onlyRelayed
+	// those of them only central asks for, never relayed for a browser, and
+	// ownOnly those an edge runs only for central's own question.
 	edgeActions  EdgeActions
 	mux          chi.Router
 	actions      map[string]bool
+	onlyRelayed  map[string]bool
+	ownOnly      map[string]bool
 	relayedEntry func(run func(ctx context.Context, a edgehub.Action) edgehub.ActionResult)
+
+	// scanMNDP and scanSubnet are the network scans (nil: routeros.ScanMNDP
+	// and ScanSubnet; tests substitute them); mndpScan and sweepScan let one
+	// of each kind run at a time (discovery.go).
+	scanMNDP   func(time.Duration) ([]routeros.DiscoveredDevice, error)
+	scanSubnet func(ctx context.Context, cidr string, ports []int, timeout time.Duration, concurrency int) ([]routeros.PortScanResult, error)
+	mndpScan   scanSlot
+	sweepScan  scanSlot
+
+	// refreshHold is when this instance first saw the stream point of a
+	// finished client refresh it holds as running (clients.go).
+	refreshHold refreshHold
 
 	// alertStatus says what this instance's alert engine does (the poller
 	// manager's; nil = not wired, and the alerts page goes by the polling
@@ -248,8 +264,13 @@ func NewRouter(db *sql.DB, hub *ws.Hub, cfg *config.Config, pool *routeros.Pool,
 
 			// Discovery: a scan of the network the devices are on, by the
 			// instance that is on it — a device action (relayed.go), and one
-			// that takes longer than a request is given otherwise.
-			s.actionWithin(r, http.MethodGet, "/discovery", mndpScanTime, s.handleDiscoverDevices)
+			// that takes longer than a request is given otherwise. Admins
+			// only, as the deep scan and the UI's Discover: one runs at a
+			// time (scanSlot), and nobody else is to hold that one.
+			r.Group(func(r chi.Router) {
+				r.Use(auth.RequireRole("admin"))
+				s.actionWithin(r, http.MethodGet, "/discovery", mndpScanTime, s.handleDiscoverDevices)
+			})
 			r.Get("/clients", s.handleListClients)
 			r.Get("/clients/cached", s.handleListClients)
 			// The on-demand refresh reads the devices: asking for one, and
@@ -292,8 +313,10 @@ func NewRouter(db *sql.DB, hub *ws.Hub, cfg *config.Config, pool *routeros.Pool,
 				// configuration from it (decidedHere).
 				r.With(s.decidedHere).Post("/devices", s.handleCreateDevice)
 				// For central only: a new device's login is tried, and its
-				// password sealed, by the instance that reads the devices.
-				s.action(r, http.MethodPost, loginTestPath, s.handleLoginTest)
+				// password sealed, by the instance that reads the devices —
+				// asked by central's own handlers, never relayed for a
+				// browser (relayedOnly).
+				s.relayedOnly(r, http.MethodPost, loginTestPath, false, s.handleLoginTest)
 				r.With(s.decidedHere).Put("/devices/{id}", s.handleUpdateDevice)
 				r.With(s.decidedHere).Delete("/devices/{id}", s.handleDeleteDevice)
 				// Polling controls: pause, profile and class override.

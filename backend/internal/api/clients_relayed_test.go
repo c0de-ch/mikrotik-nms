@@ -166,12 +166,73 @@ func TestACentralShowsARefreshAsRunningUntilItsRecordsArrive(t *testing.T) {
 	running("a later refresh, not yet here", true)
 	status.Stream = nil
 	running("no point named", false)
+}
 
-	// A stream that stands still is not a refresh that runs.
-	status.Stream = &poller.ClientRefreshStream{Epoch: "e1", Seq: 41}
-	old := now.Add(-clientRefreshArrives - time.Second)
-	status.FinishedAt = &old
-	running("ended more than a minute ago", false)
+// A stream that stands still is not a refresh that runs: central holds a
+// finished refresh as running for a minute at most after it ended, as the
+// edge measures it — a duration, so whatever the edge's clock (which stamped
+// FinishedAt) says; an old refresh is never held, also when central sees it
+// for the first time.
+func TestCentralHoldsAFinishedRefreshAMinuteAfterItEnded(t *testing.T) {
+	s := &Server{db: newTestDB(t)}
+	now := time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC)
+	for name, finished := range map[string]time.Time{
+		"the edge's clock agrees":       now.Add(-5 * time.Second),
+		"the edge's clock is behind 1h": now.Add(-time.Hour),
+		"the edge's clock is ahead 1h":  now.Add(time.Hour),
+	} {
+		for _, step := range []struct {
+			ago  time.Duration
+			want bool
+		}{{0, true}, {5 * time.Second, true}, {59 * time.Second, true}, {61 * time.Second, false}, {time.Hour, false}} {
+			s.refreshHold = refreshHold{} // each as if central saw the point now for the first time
+			end, ago := finished, step.ago.Milliseconds()
+			view := clientRefreshView{Available: true, ClientRefreshStatus: poller.ClientRefreshStatus{FinishedAt: &end, FinishedAgoMs: &ago,
+				Stream: &poller.ClientRefreshStream{Epoch: "e9", Seq: 5}}}
+			s.untilArrived(&view, "k1m", now)
+			if held := view.Running && view.FinishedAt == nil; held != step.want {
+				t.Errorf("%s, ended %v ago: held %v, want %v", name, step.ago, held, step.want)
+			}
+		}
+	}
+}
+
+// An edge of a release that does not say how long ago its refresh ended:
+// central holds it for a minute at most from when it first saw the point its
+// records end at — on its own clock, whatever the edge's clock says.
+func TestCentralHoldsAFinishedRefreshAMinuteOnItsOwnClock(t *testing.T) {
+	s := &Server{db: newTestDB(t)}
+	t0 := time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC)
+	for name, finished := range map[string]time.Time{
+		"the edge's clock agrees":       t0.Add(-5 * time.Second),
+		"the edge's clock is behind 1h": t0.Add(-time.Hour),
+		"the edge's clock is ahead 1h":  t0.Add(time.Hour),
+	} {
+		s.refreshHold = refreshHold{}
+		held := func(at time.Time) bool {
+			end := finished
+			view := clientRefreshView{Available: true, ClientRefreshStatus: poller.ClientRefreshStatus{FinishedAt: &end,
+				Stream: &poller.ClientRefreshStream{Epoch: "e9", Seq: 5}}}
+			s.untilArrived(&view, "k1m", at)
+			return view.Running && view.FinishedAt == nil
+		}
+		for _, step := range []struct {
+			after time.Duration
+			want  bool
+		}{{0, true}, {30 * time.Second, true}, {59 * time.Second, true}, {61 * time.Second, false}, {10 * time.Minute, false}} {
+			if got := held(t0.Add(step.after)); got != step.want {
+				t.Errorf("%s: %v after central first saw the point: held %v, want %v", name, step.after, got, step.want)
+			}
+		}
+	}
+	// Another point is another refresh: its minute starts when it is seen.
+	s.refreshHold = refreshHold{}
+	if since := s.refreshHold.since("e9/5", t0); !since.Equal(t0) {
+		t.Errorf("first sight at %v, want %v", since, t0)
+	}
+	if since := s.refreshHold.since("e9/6", t0.Add(5*time.Minute)); !since.Equal(t0.Add(5 * time.Minute)) {
+		t.Errorf("a new point's first sight = %v, want when it was seen", since)
+	}
 }
 
 // The instance that reads the devices answers for its own refresh — to its
@@ -213,5 +274,50 @@ func TestAnEdgeAnswersCentralForItsClientRefresh(t *testing.T) {
 	res = in.run(context.Background(), edgehub.Action{ID: "a2", Method: http.MethodPost, Path: "/api/v1/clients/refresh", User: "kim", Role: "viewer"})
 	if res.Status != http.StatusAccepted || refresher.starts != 1 || !decode(res.Body).Running {
 		t.Errorf("central's POST /clients/refresh = %d %s (starts %d), want this instance's refresh started", res.Status, res.Body, refresher.starts)
+	}
+}
+
+// The list a browser reads when central says the refresh is over is the
+// refreshed one. The refresh's records may arrive while central asks the
+// edge how it stands — the stream applies a record's row and the stream's
+// point in one transaction — so the cache is read after that question: an
+// answer that says "done" carries what the refresh found.
+func TestACentralsFinishedRefreshComesWithItsRows(t *testing.T) {
+	now := time.Now().UTC()
+	started, finished := now.Add(-10*time.Second), now.Add(-2*time.Second)
+	edge := &fakeEdge{takes: true, connected: true}
+	in := newRelayInstance(t, central(), WithEdgeActions(edge))
+	if _, err := queries.OpenStream(in.s.db, "k1m", "e1", now); err != nil {
+		t.Fatal(err)
+	}
+	edge.run = func(context.Context, edgehub.Action) edgehub.ActionResult {
+		// While central asks, the refresh's record arrives.
+		tx, err := in.s.db.Begin()
+		if err != nil {
+			t.Error(err)
+			return edgehub.ActionResult{Status: http.StatusInternalServerError}
+		}
+		defer func() { _ = tx.Rollback() }()
+		if err := queries.UpsertMACLookup(tx, &queries.MACLookup{MACAddress: "02:00:00:00:00:0B", IPAddress: "192.0.2.11", Source: "arp"}, queries.Stamp{}); err != nil {
+			t.Error(err)
+		}
+		if err := queries.SetStreamApplied(tx, "k1m", "e1", 40, now); err != nil {
+			t.Error(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Error(err)
+		}
+		body, _ := json.Marshal(map[string]any{"refresh": clientRefreshView{Available: true, ClientRefreshStatus: poller.ClientRefreshStatus{
+			MinIntervalSeconds: 300, StartedAt: &started, FinishedAt: &finished, Clients: 1, DevicesRead: 1,
+			Stream: &poller.ClientRefreshStream{Epoch: "e1", Seq: 40}}}})
+		return edgehub.ActionResult{Status: http.StatusOK, ContentType: "application/json", Body: body}
+	}
+
+	body := listClients(t, in, "viewer")
+	if body.Refresh.Running || body.Refresh.FinishedAt == nil {
+		t.Fatalf("the list's refresh = %+v, want it over: its record has arrived", body.Refresh)
+	}
+	if body.Total != 1 {
+		t.Errorf("the list says the refresh is over and has %d clients, want the refreshed one", body.Total)
 	}
 }

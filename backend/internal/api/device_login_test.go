@@ -267,7 +267,7 @@ func TestTheLoginTestAnswersCentralOnly(t *testing.T) {
 	}
 
 	ask := func(role, body string) edgehub.ActionResult {
-		return edge.run(context.Background(), edgehub.Action{Method: http.MethodPost, Path: "/api/v1/devices/login-test",
+		return edge.run(context.Background(), edgehub.Action{Own: true, Method: http.MethodPost, Path: "/api/v1/devices/login-test",
 			ContentType: "application/json", Body: []byte(body), User: "kim", Role: role})
 	}
 	if res := ask("viewer", deviceBody(fake, "")); res.Status != http.StatusForbidden {

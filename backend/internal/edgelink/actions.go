@@ -61,6 +61,9 @@ type Action struct {
 	AuthTime    time.Time `json:"auth_time,omitzero"`
 	// TimeoutSeconds is how long central waits for the answer.
 	TimeoutSeconds int `json:"timeout_s"`
+	// Own: central asks this itself, not on behalf of a browser
+	// (edgehub.Action.Own).
+	Own bool `json:"own,omitempty"`
 }
 
 // ActionResult is this instance's answer to an action

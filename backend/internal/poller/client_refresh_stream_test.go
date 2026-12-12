@@ -247,3 +247,30 @@ func TestManagerKeepsWhatItsClientRefreshFinds(t *testing.T) {
 		}
 	}
 }
+
+// The state says how long ago the last refresh finished, on this instance's
+// clock as of the answer — a duration another instance can use whatever its
+// own clock says — and nothing while one runs or before the first.
+func TestClientRefreshSaysHowLongAgoItFinished(t *testing.T) {
+	gate := make(chan struct{})
+	slow := &blockingRunner{fakeRunner: fakeRunner{byCmd: map[string]fakeReply{"/ip/arp/print": rep()}}, gate: gate}
+	cr, clock := newTestRefresher(t, nil)
+	cr.runner = func(string) routeros.Runner { return slow }
+	classFleet(t, cr.db, map[string]devclass.Class{"s1": devclass.C1})
+
+	if st := cr.Status(); st.FinishedAgoMs != nil {
+		t.Errorf("before any refresh: finished %d ms ago, want nothing", *st.FinishedAgoMs)
+	}
+	if _, err := cr.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if st := cr.Status(); !st.Running || st.FinishedAgoMs != nil {
+		t.Errorf("while it runs: %+v (finished %v ms ago), want running and nothing", st, st.FinishedAgoMs)
+	}
+	close(gate)
+	cr.jobs.Wait()
+	clock.set(at(12, 0, 30))
+	if st := cr.Status(); st.FinishedAgoMs == nil || *st.FinishedAgoMs != 30000 {
+		t.Errorf("30 s after it finished: finished %v ms ago, want 30000", st.FinishedAgoMs)
+	}
+}

@@ -50,6 +50,9 @@ function countdown(ms: number): string {
 // to follow the scheduled discovery.
 const REFRESH_POLL_MS = 3_000;
 const CACHE_POLL_MS = 60_000;
+// How many list answers in a row may bring no news of a running refresh
+// before the page stops treating it as running: about a minute.
+const NO_NEWS_MAX = 20;
 
 function formatRate(rate?: string): string | undefined {
   if (!rate) return undefined;
@@ -94,28 +97,63 @@ export default function ClientsPage() {
   // The list is the cache the scheduled discovery keeps: reading it costs
   // the devices nothing, so the page simply re-reads it.
   const wasRunning = useRef(false);
+  // When the refresh this page started began (ms, server's clock; 0: none).
+  const ourStart = useRef(0);
+  // Answers in a row that brought no news of a running refresh.
+  const noNews = useRef(0);
+  // When the refresh last announced began (ms; 0: none): each is announced
+  // once.
+  const announcedStart = useRef(0);
+  // List requests are numbered: an answer that arrives after the answer to a
+  // newer request says nothing new (requests overtake each other — on a
+  // central each one asks the edge), and is dropped whole.
+  const listAsked = useRef(0);
+  const listApplied = useRef(0);
   const load = useCallback(async () => {
     if (!token) return;
+    const asked = ++listAsked.current;
     try {
       const result = await api.clients.cached(token);
+      if (asked < listApplied.current) return;
+      listApplied.current = asked;
       setClients(result.clients ?? []);
       setUpdatedAt(result.updated_at ?? null);
-      setRefresh(result.refresh ?? null);
       setLoaded(true);
       setLoadError(null);
-      const running = !!result.refresh?.running;
+      const r = result.refresh;
+      // No news while a refresh runs: an answer without a state (on a central
+      // the state is its edge's, asked for each list, and the edge may be
+      // slow or reconnecting for a moment), or one whose refresh began before
+      // the one this page started (a list request that raced the click and
+      // carries the state from before it). The page keeps showing the refresh
+      // running, and keeps asking every few seconds, until real news comes —
+      // for a minute at most.
+      // (A state without started_at is news: the instance that runs the
+      // refresh has lost it — restarted — and the refresh is over.)
+      const before = !!r?.available && ourStart.current > 0 && !!r.started_at &&
+        Date.parse(r.started_at) < ourStart.current;
+      if (wasRunning.current && (!r?.available || before) && noNews.current < NO_NEWS_MAX) {
+        noNews.current++;
+        return;
+      }
+      noNews.current = 0;
+      setRefresh(r ?? null);
+      const running = !!r?.running;
       // "Not running" alone is not "done": a central whose edge could not be
-      // asked for a moment reports no state at all. Only a refresh that says
-      // when it ended has a result to show.
-      if (wasRunning.current && !running && result.refresh?.finished_at) {
-        const r = result.refresh;
+      // asked reports no state at all. Only a refresh that says when it ended
+      // has a result to show.
+      const startedMs = r?.started_at ? Date.parse(r.started_at) : 0;
+      if (wasRunning.current && !running && r?.finished_at && (startedMs === 0 || startedMs !== announcedStart.current)) {
+        announcedStart.current = startedMs;
         toast.success(
           `Refreshed: ${r.clients} client(s) from ${r.devices_read} device(s)` +
             (r.timed_out ? " (some devices did not answer in time)" : ""),
         );
       }
       wasRunning.current = running;
+      if (!running) ourStart.current = 0;
     } catch (err) {
+      if (asked < listApplied.current) return; // a newer answer has come
       setLoadError(err instanceof Error ? err.message : "Failed to load clients");
     }
   }, [token]);
@@ -137,8 +175,18 @@ export default function ClientsPage() {
     setStarting(true);
     try {
       const result = await api.clients.refresh(token);
+      // The start's answer can come later than lists that already followed
+      // this refresh to its end and announced it: it does not reopen it.
+      const began = result.refresh.started_at ? Date.parse(result.refresh.started_at) : 0;
+      if (began > 0 && began === announcedStart.current) return;
       setRefresh(result.refresh);
       wasRunning.current = result.refresh.running;
+      ourStart.current = result.refresh.started_at ? Date.parse(result.refresh.started_at) : 0;
+      noNews.current = 0;
+      // A list request sent before this answer may have read the state from
+      // before the start — on an instance that never refreshed, one without
+      // started_at, which would read as news: it counts as overtaken.
+      listApplied.current = ++listAsked.current;
     } catch (err) {
       // 409 (one is running) and 429 (too soon) are answers, not failures:
       // the list says which, and until when.

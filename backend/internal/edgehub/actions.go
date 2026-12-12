@@ -69,6 +69,15 @@ type Action struct {
 	AuthTime time.Time `json:"auth_time,omitzero"`
 	// TimeoutSeconds is how long central waits for the answer.
 	TimeoutSeconds int `json:"timeout_s"`
+	// Own is set when central asks this itself, from one of its own
+	// handlers (the check of an address move it approves, the login test of
+	// a device it adds, how the client refresh stands), not on behalf of a
+	// browser's request. An edge runs the check of a move — a login with a
+	// device's stored login — only when it is set (api: relayedOnly with
+	// storedLogin), so a central of a release that relayed a browser's
+	// request for it is refused, not obeyed. Absent from an older central's
+	// actions.
+	Own bool `json:"own,omitempty"`
 }
 
 // ActionResult is the edge's answer to an action: its API's answer.

@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/mikrotik-nms/backend/internal/database/queries"
@@ -175,10 +176,21 @@ func (s *Server) clientRefreshFor(r *http.Request) clientRefreshView {
 // until what it found is here too: the edge's stream is applied up to the
 // point the refresh's records end at (ClientRefreshStatus.Stream). The list
 // a browser reads when the refresh is over is then the refreshed one. It
-// holds no longer than clientRefreshArrives after the refresh ended.
+// holds no longer than clientRefreshArrives after the refresh ended, as the
+// edge measures it (FinishedAgoMs: a duration, so the two clocks need not
+// agree — the edge's FinishedAt is its clock's time); for an edge of a
+// release that does not say, no longer than that after this instance first
+// saw the point, on its own clock.
 func (s *Server) untilArrived(view *clientRefreshView, edge string, now time.Time) {
 	at := view.Stream
-	if view.Running || at == nil || view.FinishedAt == nil || now.Sub(*view.FinishedAt) > clientRefreshArrives {
+	if view.Running || at == nil || view.FinishedAt == nil {
+		return
+	}
+	if ago := view.FinishedAgoMs; ago != nil {
+		if time.Duration(*ago)*time.Millisecond > clientRefreshArrives {
+			return
+		}
+	} else if now.Sub(s.refreshHold.since(at.Epoch+"/"+strconv.FormatInt(at.Seq, 10), now)) > clientRefreshArrives {
 		return
 	}
 	streams, err := queries.ListEdgeStreams(s.db)
@@ -192,6 +204,26 @@ func (s *Server) untilArrived(view *clientRefreshView, edge string, now time.Tim
 		}
 	}
 	view.Running, view.FinishedAt = true, nil
+}
+
+// refreshHold remembers when this instance first saw the point a finished
+// refresh's records end at (untilArrived), for an edge that does not say how
+// long ago its refresh finished: one refresh runs at a time, so the point
+// seen last is the one to remember.
+type refreshHold struct {
+	mu    sync.Mutex
+	point string
+	at    time.Time
+}
+
+// since returns when point was first seen, now if it is new.
+func (h *refreshHold) since(point string, now time.Time) time.Time {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.point != point {
+		h.point, h.at = point, now
+	}
+	return h.at
 }
 
 // handleClientRefreshState answers how the on-demand refresh stands on the
@@ -245,6 +277,10 @@ const clientGoneAfter = 24 * time.Hour
 // fleet on every call, so its scan fields (limited, timed_out) are still
 // present for a browser tab running the previous frontend.
 func (s *Server) handleListClients(w http.ResponseWriter, r *http.Request) {
+	// The refresh's state first, then the cache: on central the edge's
+	// records can arrive while the edge is asked, and a list that says the
+	// refresh is over has to carry what it found (untilArrived).
+	refresh := s.clientRefreshFor(r)
 	entries, err := queries.GetAllMACLookupsSlice(s.db)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load cached clients")
@@ -309,7 +345,7 @@ func (s *Server) handleListClients(w http.ResponseWriter, r *http.Request) {
 		"cached":    true,
 		"limited":   false,
 		"timed_out": false,
-		"refresh":   s.clientRefreshFor(r),
+		"refresh":   refresh,
 	}
 	// The cache is as old as its newest entry: every scheduled read and
 	// every refresh re-stamps the clients it saw.

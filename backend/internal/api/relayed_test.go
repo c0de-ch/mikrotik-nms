@@ -622,14 +622,17 @@ func TestANetworkScanAskedOnCentralRunsOnTheEdge(t *testing.T) {
 	}
 
 	// The MNDP scan: the edge's answer — here its refusal — with the query
-	// and the scan's time.
+	// and the scan's time. An admin's too: a viewer is stopped on central.
 	link.got = nil
-	rec = center.do("viewer", http.MethodGet, "/api/v1/discovery?duration=1", "")
+	if rec := center.do("viewer", http.MethodGet, "/api/v1/discovery?duration=1", ""); rec.Code != http.StatusForbidden || len(link.got) != 0 {
+		t.Errorf("a viewer's MNDP scan: %d, %d actions handed over", rec.Code, len(link.got))
+	}
+	rec = center.do("admin", http.MethodGet, "/api/v1/discovery?duration=1", "")
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Errorf("the MNDP scan asked on central: %d %s, want the edge's 503", rec.Code, rec.Body.String())
 	}
-	if len(link.got) != 1 || link.got[0].Path != "/api/v1/discovery" || link.got[0].Query != "duration=1" || link.got[0].Role != "viewer" ||
-		link.got[0].TimeoutSeconds != int(mndpScanTime/time.Second) {
+	if len(link.got) != 1 || link.got[0].Path != "/api/v1/discovery" || link.got[0].Query != "duration=1" || link.got[0].Role != "admin" ||
+		link.got[0].Own || link.got[0].TimeoutSeconds != int(mndpScanTime/time.Second) {
 		t.Errorf("the edge was handed %+v, want the MNDP scan with %v to answer", link.got, mndpScanTime)
 	}
 
@@ -690,7 +693,7 @@ func TestAScanIsGivenItsTimeWhereItRuns(t *testing.T) {
 	if got := ask(center, "admin", "/api/v1/discovery/deep"); got < deepScanTime {
 		t.Errorf("the deep scan's answer is given %v on central, want at least the %v the edge may take", got, deepScanTime)
 	}
-	if got := ask(center, "viewer", "/api/v1/discovery"); got < mndpScanTime {
+	if got := ask(center, "admin", "/api/v1/discovery"); got < mndpScanTime {
 		t.Errorf("the MNDP scan's answer is given %v on central, want at least %v", got, mndpScanTime)
 	}
 	if got := ask(center, "viewer", "/api/v1/connectivity/prober"); got < edgehub.ActionAnswerTime || got >= mndpScanTime {

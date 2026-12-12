@@ -57,6 +57,11 @@ type ClientRefreshStatus struct {
 	// this state knows by it when what the refresh found has arrived there.
 	// Absent where no outbox is kept, and when the refresh stored nothing.
 	Stream *ClientRefreshStream `json:"stream,omitempty"`
+	// FinishedAgoMs is how long ago the last refresh finished, in
+	// milliseconds on this instance's clock as of the answer: a duration
+	// another instance can use whatever its own clock says (FinishedAt is
+	// this clock's time). Absent while one runs and before the first.
+	FinishedAgoMs *int64 `json:"finished_ago_ms,omitempty"`
 }
 
 // ClientRefreshStream is a point in an edge's stream to central: every
@@ -186,6 +191,8 @@ func (cr *ClientRefresher) statusLocked(now time.Time) ClientRefreshStatus {
 	if !cr.running && !cr.lastEnd.IsZero() {
 		t := cr.lastEnd.UTC()
 		st.FinishedAt = &t
+		ago := max(now.Sub(cr.lastEnd), 0).Milliseconds()
+		st.FinishedAgoMs = &ago
 	}
 	return st
 }

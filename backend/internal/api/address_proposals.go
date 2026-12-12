@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -80,8 +79,9 @@ func (s *Server) mountAddressProposalRoutes(r chi.Router) {
 		// For central only: the check of a move it was asked to approve,
 		// by the instance that reads the devices. Whether the password was
 		// typed just now is central's to check, on its approve route: an
-		// edge takes who asked from central, as for every relayed action.
-		s.actionWithin(r, http.MethodPost, moveVerifyPath, moveVerifyTime, s.handleVerifyAddressMove)
+		// edge takes who asked from central, as for every relayed action —
+		// so a browser's request for it is never relayed (relayedOnly).
+		s.relayedOnly(r, http.MethodPost, moveVerifyPath, true, s.handleVerifyAddressMove)
 	})
 }
 
@@ -256,7 +256,9 @@ func (s *Server) verifyMoveOnEdge(w http.ResponseWriter, r *http.Request, edge s
 		writeError(w, http.StatusInternalServerError, "the move could not be handed to edge "+edge)
 		return moveVerdict{}, false
 	}
-	path := apiPrefix + strings.Replace(moveVerifyPath, "{id}", url.PathEscape(mv.DeviceID), 1)
+	// The id as it is: an edge routes the path it is given literally, as
+	// onEdge hands over the decoded path of a browser's request.
+	path := apiPrefix + strings.Replace(moveVerifyPath, "{id}", mv.DeviceID, 1)
 	waitsForEdge(w, moveVerifyTime)
 	res, err := s.askEdge(r.WithContext(context.WithoutCancel(r.Context())), http.MethodPost, path, "", "application/json", body, moveVerifyTime)
 	if s.writeEdgeFailure(w, r, edge, err) {
