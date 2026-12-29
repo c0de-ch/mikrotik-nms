@@ -3,7 +3,8 @@
 This is the contributor / developer guide for **MikroTik NMS** — a web-based
 read-only monitoring tool for MikroTik RouterOS devices (Go backend + Next.js
 frontend, REST + WebSocket). For deployment and feature docs see the
-[README](../README.md) and [`CLAUDE.md`](../CLAUDE.md).
+[README](../README.md); for how each subsystem works, and why,
+[`docs/architecture/`](architecture/). The project's rules are in [`CLAUDE.md`](../CLAUDE.md).
 
 ## 1. Prerequisites & first-time setup
 
@@ -319,7 +320,7 @@ func (m *Manager) myLoop(ctx context.Context) {
 Add `go m.myLoop(ctx)` to `Start()`. Interval source matters: env-driven
 intervals (read from `cfg`) need a backend restart; `app_settings`-driven
 intervals are picked up on the next cycle (see the per-poller notes in
-[`CLAUDE.md`](../CLAUDE.md)). Wrap per-device work in a `recover()` guard like
+[`architecture/pollers.md`](architecture/pollers.md)). Wrap per-device work in a `recover()` guard like
 `safePollDevice` so one bad device can't crash the loop.
 
 ### Add a WebSocket topic

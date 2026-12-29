@@ -10,6 +10,7 @@ A web-based network management system for MikroTik devices. Provides real-time t
 | Doc | What's in it |
 |---|---|
 | [ARCHITECTURE.md](ARCHITECTURE.md) | System overview, components, polling model, WebSocket topics, data flow, schema, design tradeoffs |
+| [docs/architecture/](docs/architecture/) | Subsystem reference: how each part works in detail and why (pollers, scheduling, ingest, edge/central link, flows, alerts, …) |
 | [docs/API.md](docs/API.md) | Complete REST + WebSocket API reference (auth, every endpoint, topic catalog, examples) |
 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | Docker, Kubernetes, LXC/bare-metal, continuous deploy, config reference, backups, hardening |
 | [docs/CI-CD.md](docs/CI-CD.md) | GitHub Actions workflows (CI, multi-arch image build, LXC deploy), GHCR packages/tags/visibility, releases, troubleshooting |
