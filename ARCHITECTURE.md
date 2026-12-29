@@ -219,6 +219,7 @@ Tables grouped by domain:
 
 ## See also
 
+- [Subsystem reference: each part in detail](./docs/architecture/)
 - [REST + WebSocket API reference](./docs/API.md)
 - [Deployment guide (Docker, Kubernetes, LXC, CHR)](./docs/DEPLOYMENT.md)
 - [Development setup and workflow](./docs/DEVELOPMENT.md)
